@@ -1,0 +1,9 @@
+# Build artifacts
+/target/
+*.pdb
+*.tmp
+last_run.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
