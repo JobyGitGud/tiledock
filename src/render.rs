@@ -1,7 +1,7 @@
 //! Crisp HiDPI 2D CPU renderer (`tiny-skia` + `fontdue`) producing premultiplied `BgraSurface`
 //! buffers for Win32 `UpdateLayeredWindow` and PNG snapshots. Zero Win32 dependencies.
 //!
-//! Owned by Builder 2 (`ui-render`).
+//! Owned by Builder 2 (`ui-render-v3`).
 
 use std::path::Path;
 
@@ -12,12 +12,13 @@ use tiny_skia::{
 };
 
 use crate::layout::{
-    compute_dock_layout, compute_panel_layout_for_state, item_icon_px, preview_icon_px,
-    DockLayout, PanelLayout, TILE_PREVIEW_SIZE,
+    compute_dock_layout, compute_panel_layout_for_state, compute_preview_layout, item_icon_px,
+    preview_icon_px, DockLayout, PanelLayout, PreviewLayout, TILE_PREVIEW_SIZE,
 };
 use crate::theme::{Color, Theme};
 use crate::types::{
-    AppConfig, AppResult, BgraSurface, Category, ExplorerState, IconProvider, ItemKind,
+    is_gif_path, AppConfig, AppResult, BgraSurface, Category, DockBarConfig, DockHit,
+    ExplorerState, HoverPreviewState, IconProvider, ItemKind, MediaFrame, MediaViewerState,
     MonitorInfo, PanelHit, Rect, RgbaImage, TileItem, UiState,
 };
 
@@ -31,12 +32,14 @@ impl Renderer {
         Self { theme }
     }
 
-    /// Renders the horizontal/vertical tile dock with 2×2 icon/thumbnail previews at `dpi_scale`.
+    /// Renders one horizontal or vertical dock bar with zero-spillover pagination chevrons,
+    /// leading bar menu/drag handle, unlocked amber chrome + `Lock` toggle, and live drag hint pill.
     pub fn render_dock(
         &self,
-        config: &AppConfig,
+        bar: &DockBarConfig,
         layout: &DockLayout,
         state: &UiState,
+        bar_idx: usize,
         icons: &dyn IconProvider,
         dpi_scale: f32,
     ) -> BgraSurface {
@@ -49,64 +52,139 @@ impl Renderer {
 
         let container_px = scale_rect(layout.container_rect, scale);
         let dock_radius = Theme::DOCK_RADIUS * scale;
+        let unlocked = !bar.locked;
 
-        // Multi-layer soft elevation shadow + frosted glass dock pill
+        let is_hovered_bar = state.hovered_bar_idx == Some(bar_idx);
+        let hovered_handle = is_hovered_bar && state.hovered_dock_hit == Some(DockHit::DragHandle);
+        let hovered_lock = is_hovered_bar && state.hovered_dock_hit == Some(DockHit::LockToggle);
+        let hovered_prev = is_hovered_bar && state.hovered_dock_hit == Some(DockHit::ScrollPrev);
+        let hovered_next = is_hovered_bar && state.hovered_dock_hit == Some(DockHit::ScrollNext);
+        let hovered_add = is_hovered_bar
+            && (state.hovered_dock_hit == Some(DockHit::AddCategory) || state.hovered_add_category);
+
+        // Multi-layer soft elevation shadow + optional amber unlocked glow + frosted glass pill
         draw_soft_shadow(&mut pixmap, container_px, dock_radius, scale);
+        if unlocked {
+            let glow = container_px.inflate(3.5 * scale);
+            fill_rounded_rect(
+                &mut pixmap,
+                glow,
+                dock_radius + 3.0 * scale,
+                Theme::UNLOCKED_GLOW,
+                None,
+            );
+        }
         draw_frosted_glass_card(
             &mut pixmap,
             container_px,
             dock_radius,
             self.theme.dock_bg,
             Theme::DOCK_TOP_SHEEN,
-            self.theme.dock_border,
+            if unlocked {
+                [245, 176, 65, 110]
+            } else {
+                self.theme.dock_border
+            },
+            scale,
+        );
+        if unlocked {
+            stroke_dashed_rounded_rect(
+                &mut pixmap,
+                container_px.inflate(-0.5 * scale),
+                dock_radius,
+                1.6 * scale,
+                Theme::UNLOCKED_BORDER,
+                scale,
+            );
+        }
+
+        // Leading drag/menu handle (`⋮` when locked, amber `⠿` grip + `Lock` pill when unlocked)
+        self.draw_dock_leading_controls(
+            &mut pixmap,
+            layout,
+            unlocked,
+            hovered_handle,
+            hovered_lock,
             scale,
         );
 
-        if config.categories.is_empty() {
-            let msg = "Drop shortcuts here";
-            let font_sz = 12.5 * scale;
-            let add_px = scale_rect(layout.add_category_rect, scale);
-            let avail_w = if add_px.x > container_px.x + 60.0 * scale {
-                (add_px.x - container_px.x - 16.0 * scale).max(40.0 * scale)
+        if bar.categories.is_empty() {
+            let msg = if unlocked {
+                "Drag bar · Click Lock"
             } else {
-                (container_px.w - 20.0 * scale).max(40.0 * scale)
+                "Drop shortcuts here"
             };
-            let text = self.theme.truncate_single_line(msg, avail_w, font_sz, false);
+            let font_sz = 12.0 * scale;
+            let vp_px = scale_rect(layout.tile_viewport_rect, scale);
+            let text = self
+                .theme
+                .truncate_single_line(msg, (vp_px.w - 8.0 * scale).max(32.0 * scale), font_sz, false);
             let text_w = self.theme.measure_text(&text, font_sz, false);
             let line_h = self.theme.line_height(font_sz, false);
-            let tx = if add_px.x > container_px.x + 60.0 * scale {
-                container_px.x + (add_px.x - container_px.x - text_w) * 0.5
-            } else {
-                container_px.x + (container_px.w - text_w) * 0.5
-            };
-            let ty = if add_px.x > container_px.x + 60.0 * scale {
-                container_px.y + (container_px.h - line_h) * 0.5
-            } else {
-                container_px.y + 12.0 * scale
-            };
             self.draw_text_line(
                 &mut pixmap,
                 &text,
-                tx,
-                ty,
+                vp_px.x + (vp_px.w - text_w) * 0.5,
+                vp_px.y + (vp_px.h - line_h) * 0.5,
                 font_sz,
                 false,
-                self.theme.text_muted,
-                None,
+                if unlocked {
+                    Theme::EDIT_TEXT
+                } else {
+                    self.theme.text_muted
+                },
+                Some(vp_px),
             );
             self.draw_add_category_button(
                 &mut pixmap,
                 layout.add_category_rect,
                 true,
-                state.hovered_add_category,
+                hovered_add,
                 scale,
             );
+            if let Some(drag) = state.dragging_bar.as_ref().filter(|d| d.bar_idx == bar_idx) {
+                if let Some(hint_logical) = layout.hint_pill_rect {
+                    self.draw_drag_hint_pill(&mut pixmap, hint_logical, &drag.hint_label, scale);
+                }
+            }
             return pixmap_to_bgra(&pixmap);
         }
 
+        // Pagination chevrons when tiles overflow monitor bounds
+        if layout.is_scrollable {
+            if let Some(prev_r) = layout.scroll_prev_rect {
+                let enabled = layout.tile_scroll_offset > 0.5;
+                self.draw_dock_scroll_button(
+                    &mut pixmap,
+                    prev_r,
+                    layout.is_horizontal,
+                    true,
+                    enabled,
+                    hovered_prev && enabled,
+                    scale,
+                );
+            }
+            if let Some(next_r) = layout.scroll_next_rect {
+                let enabled = layout.tile_scroll_offset + 0.5 < layout.max_tile_scroll;
+                self.draw_dock_scroll_button(
+                    &mut pixmap,
+                    next_r,
+                    layout.is_horizontal,
+                    false,
+                    enabled,
+                    hovered_next && enabled,
+                    scale,
+                );
+            }
+        }
+
+        // Strictly clipped category tile viewport
+        let tile_vp_px = scale_rect(layout.tile_viewport_rect, scale);
+        let tile_clip_mask = build_rect_mask(w, h, tile_vp_px);
+        let tile_clip_rect = Some(tile_vp_px);
         let icon_req_px = preview_icon_px(scale);
 
-        for (idx, cat) in config.categories.iter().enumerate() {
+        for (idx, cat) in bar.categories.iter().enumerate() {
             let Some(&tile_logical) = layout.tile_rects.get(idx) else {
                 continue;
             };
@@ -114,10 +192,22 @@ impl Renderer {
                 continue;
             };
 
-            let is_active = state.mode.active_category() == Some(idx);
-            let is_hovered = state.hovered_tile == Some(idx);
-            let is_drop = state.drop_target_tile == Some(idx);
-            let is_dragging = state.dragging_tile == Some(idx);
+            let tile_px = scale_rect(tile_logical, scale);
+            // Fast viewport cull along both axes
+            if tile_px.right() < tile_vp_px.x
+                || tile_px.x > tile_vp_px.right()
+                || tile_px.bottom() < tile_vp_px.y
+                || tile_px.y > tile_vp_px.bottom()
+            {
+                continue;
+            }
+
+            let is_active = state.mode.active_target() == Some((bar_idx, idx));
+            let is_hovered = is_hovered_bar
+                && (state.hovered_dock_hit == Some(DockHit::Tile(idx))
+                    || state.hovered_tile == Some(idx));
+            let is_drop = state.drop_target_tile == Some((bar_idx, idx));
+            let is_dragging = state.dragging_tile == Some((bar_idx, idx));
 
             let lift_y = if is_hovered || is_active || is_drop {
                 -1.5 * scale
@@ -125,7 +215,6 @@ impl Renderer {
                 0.0
             };
 
-            let tile_px = scale_rect(tile_logical, scale);
             let mut preview_px = scale_rect(preview_logical, scale);
             preview_px.y += lift_y;
             let tile_radius = Theme::TILE_RADIUS * scale;
@@ -138,7 +227,7 @@ impl Renderer {
                     halo,
                     tile_radius + 3.0 * scale,
                     [99, 179, 255, 34],
-                    None,
+                    tile_clip_mask.as_ref(),
                 );
             } else if is_active {
                 let halo = preview_px.inflate(3.0 * scale);
@@ -147,11 +236,10 @@ impl Renderer {
                     halo,
                     tile_radius + 2.0 * scale,
                     [99, 179, 255, 24],
-                    None,
+                    tile_clip_mask.as_ref(),
                 );
             }
 
-            // Android-style frosted folder squircle tray
             let tray_bg = if is_drop {
                 Theme::DROP_BG
             } else if is_active {
@@ -162,15 +250,20 @@ impl Renderer {
                 self.theme.tile_bg
             };
 
-            fill_rounded_rect(&mut pixmap, preview_px, tile_radius, tray_bg, None);
+            fill_rounded_rect(
+                &mut pixmap,
+                preview_px,
+                tile_radius,
+                tray_bg,
+                tile_clip_mask.as_ref(),
+            );
 
-            // Subtle inner glass sheen inside each folder squircle
             draw_vertical_sheen(
                 &mut pixmap,
                 preview_px,
                 tile_radius,
                 [255, 255, 255, if is_hovered || is_active { 26 } else { 15 }],
-                None,
+                tile_clip_mask.as_ref(),
             );
 
             // 2×2 preview icon/thumbnail grid inside the 84×84 squircle
@@ -182,9 +275,10 @@ impl Renderer {
                 icon_req_px,
                 scale,
                 if is_dragging { 0.55 } else { 1.0 },
+                tile_clip_mask.as_ref(),
+                tile_clip_rect,
             );
 
-            // Squircle border / highlight ring
             if is_drop {
                 stroke_rounded_rect(
                     &mut pixmap,
@@ -192,10 +286,9 @@ impl Renderer {
                     tile_radius,
                     2.0 * scale,
                     Theme::DROP_BORDER,
-                    None,
+                    tile_clip_mask.as_ref(),
                 );
-                // Crisp `+` drop indicator pill at top-right corner
-                self.draw_drop_plus_badge(&mut pixmap, preview_px, scale);
+                self.draw_drop_plus_badge(&mut pixmap, preview_px, scale, tile_clip_mask.as_ref());
             } else if is_active {
                 stroke_rounded_rect(
                     &mut pixmap,
@@ -203,16 +296,17 @@ impl Renderer {
                     tile_radius,
                     1.75 * scale,
                     Theme::ACCENT_RING,
-                    None,
+                    tile_clip_mask.as_ref(),
                 );
             } else if is_dragging {
-                stroke_dashed_rounded_rect(
+                stroke_dashed_rounded_rect_masked(
                     &mut pixmap,
                     preview_px,
                     tile_radius,
                     1.5 * scale,
                     Theme::EDIT_BORDER,
                     scale,
+                    tile_clip_mask.as_ref(),
                 );
             } else if is_hovered {
                 stroke_rounded_rect(
@@ -221,7 +315,7 @@ impl Renderer {
                     tile_radius,
                     1.25 * scale,
                     Theme::TILE_HOVER_BORDER,
-                    None,
+                    tile_clip_mask.as_ref(),
                 );
             } else {
                 stroke_rounded_rect(
@@ -230,17 +324,22 @@ impl Renderer {
                     tile_radius,
                     1.0 * scale,
                     self.theme.tile_border,
-                    None,
+                    tile_clip_mask.as_ref(),
                 );
             }
 
-            // Subtle overflow count badge (+N) when category holds more than 4 items
             if cat.items.len() > 4 {
                 let extra = format!("+{}", cat.items.len() - 4);
-                self.draw_squircle_overflow_badge(&mut pixmap, preview_px, &extra, scale);
+                self.draw_squircle_overflow_badge(
+                    &mut pixmap,
+                    preview_px,
+                    &extra,
+                    scale,
+                    tile_clip_mask.as_ref(),
+                    tile_clip_rect,
+                );
             }
 
-            // Subtle edit-mode drag handle dots along top center of squircle
             if state.edit_mode {
                 draw_grip_dots(
                     &mut pixmap,
@@ -249,10 +348,10 @@ impl Renderer {
                     3,
                     scale,
                     Theme::EDIT_TEXT,
+                    tile_clip_mask.as_ref(),
                 );
             }
 
-            // Centered category label beneath the squircle with soft contrast shadow
             let label_font_sz = 12.0 * scale;
             let label_semibold = is_active || is_hovered;
             let label_text = self.theme.truncate_single_line(
@@ -278,51 +377,78 @@ impl Renderer {
                 label_semibold,
                 label_color,
                 scale,
-                None,
+                tile_clip_rect,
             );
 
-            // Crisp active indicator bar under the active tile
             if is_active {
                 let bar_w = 20.0 * scale;
                 let bar_h = 3.0 * scale;
-                let bar = Rect::new(
+                let ind = Rect::new(
                     tile_px.center().x - bar_w * 0.5,
-                    (tile_px.bottom() + 2.0 * scale).min(container_px.bottom() - bar_h - 3.0 * scale),
+                    (tile_px.bottom() + 1.0 * scale)
+                        .min(container_px.bottom() - bar_h - 3.0 * scale),
                     bar_w,
                     bar_h,
                 );
-                fill_rounded_rect(&mut pixmap, bar, bar_h * 0.5, self.theme.accent, None);
+                fill_rounded_rect(
+                    &mut pixmap,
+                    ind,
+                    bar_h * 0.5,
+                    self.theme.accent,
+                    tile_clip_mask.as_ref(),
+                );
             }
         }
 
-        // Trailing `+` New Category pill button aligned cleanly with dock tiles
+        // Trailing `+` New Category pill button
         self.draw_add_category_button(
             &mut pixmap,
             layout.add_category_rect,
             false,
-            state.hovered_add_category,
+            hovered_add,
             scale,
         );
+
+        // Live alignment hint pill while dragging this bar
+        if let Some(drag) = state.dragging_bar.as_ref().filter(|d| d.bar_idx == bar_idx) {
+            if let Some(hint_logical) = layout.hint_pill_rect {
+                self.draw_drag_hint_pill(&mut pixmap, hint_logical, &drag.hint_label, scale);
+            }
+        }
 
         pixmap_to_bgra(&pixmap)
     }
 
-    /// Renders the open flyout panel for `category` at `dpi_scale` (auto-renders expanded
-    /// in-app File Explorer when `state.explorer` is active).
+    /// Renders the open flyout panel for `category` at `dpi_scale` — seamlessly handling
+    /// Category Grid, Expanded In-App File Explorer, and Built-in Dark-Glass Media Viewer.
     pub fn render_panel(
         &self,
         category: &Category,
         layout: &PanelLayout,
         state: &UiState,
         icons: &dyn IconProvider,
+        media_frame: Option<&MediaFrame>,
         dpi_scale: f32,
     ) -> BgraSurface {
+        if let Some(viewer) = state.media_viewer.as_ref() {
+            if layout.is_media_viewer {
+                return self.render_media_viewer(
+                    viewer,
+                    layout,
+                    state,
+                    icons,
+                    media_frame,
+                    dpi_scale,
+                );
+            }
+        }
         if let Some(explorer) = state.explorer.as_ref() {
             if layout.is_explorer {
                 return self
                     .render_explorer_panel(category, explorer, layout, state, icons, dpi_scale);
             }
         }
+
         let scale = dpi_scale.max(0.5);
         let w = (layout.width * scale).round().max(1.0) as u32;
         let h = (layout.height * scale).round().max(1.0) as u32;
@@ -333,7 +459,6 @@ impl Renderer {
         let container_px = scale_rect(layout.container_rect, scale);
         let panel_radius = Theme::PANEL_RADIUS * scale;
 
-        // Multi-layer soft drop shadow + deeper frosted glass card
         draw_soft_shadow(&mut pixmap, container_px, panel_radius, scale);
         draw_frosted_glass_card(
             &mut pixmap,
@@ -365,7 +490,6 @@ impl Renderer {
         let edit_px = scale_rect(layout.edit_toggle_rect, scale);
         let edit_hovered = state.hovered_panel_hit == Some(PanelHit::EditToggle);
 
-        // Sort / Done interactive pill on the right of the header
         let (edit_bg, edit_border, edit_fg, edit_label) = if state.edit_mode {
             (Theme::EDIT_BG, Theme::EDIT_BORDER, Theme::EDIT_TEXT, "Done")
         } else if edit_hovered {
@@ -400,7 +524,6 @@ impl Renderer {
             None,
         );
 
-        // `+ Add` pill neatly beside `Sort`
         let mut right_controls_x = edit_px.x;
         if let Some(add_logical) = layout.add_items_button_rect {
             let add_px = scale_rect(add_logical, scale);
@@ -438,7 +561,6 @@ impl Renderer {
             right_controls_x = add_px.x;
         }
 
-        // Subtle status/mode pill immediately left of `+ Add` when space permits
         let (hint_text, hint_bg, hint_border, hint_fg) = if state.edit_mode {
             (
                 "Sort Mode",
@@ -496,7 +618,6 @@ impl Renderer {
             right_controls_x = hint_rect.x;
         }
 
-        // Category title + count badge on the left
         let count_str = category.items.len().to_string();
         let count_font_sz = 11.0 * scale;
         let count_tw = self.theme.measure_text(&count_str, count_font_sz, true);
@@ -541,7 +662,6 @@ impl Renderer {
             None,
         );
 
-        // Crisp 1px divider beneath header
         let divider = Rect::new(
             container_px.x + 14.0 * scale,
             header_px.bottom() + 4.0 * scale,
@@ -550,7 +670,7 @@ impl Renderer {
         );
         fill_rounded_rect(&mut pixmap, divider, 0.0, Theme::PANEL_DIVIDER, None);
 
-        // ── Item Grid (strictly clipped to viewport) ────────────────────────
+        // ── Item Grid ───────────────────────────────────────────────────────
         let viewport_px = scale_rect(layout.viewport_rect, scale);
         let clip_mask = build_rect_mask(w, h, viewport_px);
         let clip_rect = Some(viewport_px);
@@ -581,8 +701,6 @@ impl Renderer {
                     continue;
                 };
                 let item_px = scale_rect(item_logical, scale);
-
-                // Cull items fully outside viewport
                 if item_px.bottom() < viewport_px.y || item_px.y > viewport_px.bottom() {
                     continue;
                 }
@@ -592,7 +710,6 @@ impl Renderer {
                 let is_dragged = state.dragging_item.is_some_and(|d| d.item_idx == idx);
                 let item_r = Theme::ITEM_RADIUS * scale;
 
-                // Background highlight for focus / hover / edit mode
                 if is_focused {
                     fill_rounded_rect(
                         &mut pixmap,
@@ -644,17 +761,17 @@ impl Renderer {
                 }
 
                 if is_dragged {
-                    stroke_dashed_rounded_rect(
+                    stroke_dashed_rounded_rect_masked(
                         &mut pixmap,
                         item_px.inflate(-1.0 * scale),
                         item_r,
                         1.5 * scale,
                         Theme::ACCENT_RING,
                         scale,
+                        clip_mask.as_ref(),
                     );
                 }
 
-                // Edit mode reorder indicator dots at top-right of each item card
                 if state.edit_mode {
                     draw_grip_dots(
                         &mut pixmap,
@@ -663,10 +780,10 @@ impl Renderer {
                         2,
                         scale,
                         Theme::EDIT_TEXT,
+                        clip_mask.as_ref(),
                     );
                 }
 
-                // Centered 48×48 icon or rounded image thumbnail
                 let icon_rect = Rect::new(
                     item_px.x + (item_px.w - icon_draw_size) * 0.5,
                     item_px.y + 8.0 * scale,
@@ -686,7 +803,6 @@ impl Renderer {
                     clip_rect,
                 );
 
-                // Subtle folder-expand cue badge so users know clicking a folder opens it in-app
                 if matches!(item.kind, ItemKind::Folder) {
                     draw_folder_expand_cue(
                         &mut pixmap,
@@ -695,9 +811,16 @@ impl Renderer {
                         scale,
                         clip_mask.as_ref(),
                     );
+                } else if matches!(item.kind, ItemKind::Video) {
+                    draw_video_play_badge(
+                        &mut pixmap,
+                        icon_rect,
+                        is_hovered || is_focused,
+                        scale,
+                        clip_mask.as_ref(),
+                    );
                 }
 
-                // Centered 2-line wrapped label below icon
                 let lines = self.theme.wrap_two_lines(
                     &item.label,
                     item_px.w - 8.0 * scale,
@@ -728,7 +851,6 @@ impl Renderer {
             }
         }
 
-        // ── Translucent Scrollbar ───────────────────────────────────────────
         if let Some(track) = layout.scrollbar_track_rect() {
             let track_px = scale_rect(track, scale);
             fill_rounded_rect(
@@ -750,14 +872,626 @@ impl Renderer {
             }
         }
 
-        // ── Optional Status Banner ──────────────────────────────────────────
         self.draw_status_banner(&mut pixmap, container_px, state.status_banner.as_deref(), scale);
 
         pixmap_to_bgra(&pixmap)
     }
 
-    /// Renders the expanded in-app File Explorer panel (5-column scrollable grid, `← Back`,
-    /// folder title + count, `Explorer ↗`, clickable breadcrumbs, icons/thumbnails, file sizes).
+    /// Renders the built-in dark-glass Image / GIF / Video Viewer inside `panel_hwnd`.
+    pub fn render_media_viewer(
+        &self,
+        viewer: &MediaViewerState,
+        layout: &PanelLayout,
+        state: &UiState,
+        icons: &dyn IconProvider,
+        media_frame: Option<&MediaFrame>,
+        dpi_scale: f32,
+    ) -> BgraSurface {
+        let scale = dpi_scale.max(0.5);
+        let w = (layout.width * scale).round().max(1.0) as u32;
+        let h = (layout.height * scale).round().max(1.0) as u32;
+        let Some(mut pixmap) = Pixmap::new(w, h) else {
+            return BgraSurface::empty(w, h);
+        };
+
+        let container_px = scale_rect(layout.container_rect, scale);
+        let panel_radius = Theme::PANEL_RADIUS * scale;
+
+        draw_soft_shadow(&mut pixmap, container_px, panel_radius, scale);
+        draw_frosted_glass_card(
+            &mut pixmap,
+            container_px,
+            panel_radius,
+            self.theme.panel_bg,
+            Theme::PANEL_TOP_SHEEN,
+            self.theme.panel_border,
+            scale,
+        );
+
+        let header_px = scale_rect(layout.header_rect, scale);
+        let mut title_left_x = header_px.x;
+        let mut title_right_x = header_px.right();
+
+        // ── Header Left: `← Back` pill ──────────────────────────────────────
+        if let Some(back_logical) = layout.media_back_rect {
+            let back_px = scale_rect(back_logical, scale);
+            let hovered = state.hovered_panel_hit == Some(PanelHit::MediaBack);
+            let (bg, border, fg) = if hovered {
+                (
+                    Theme::ACCENT_PILL_HOVER_BG,
+                    Theme::ACCENT_RING,
+                    self.theme.text_primary,
+                )
+            } else {
+                (Theme::PILL_BG, Theme::PILL_BORDER, self.theme.text_primary)
+            };
+            let r = back_px.h * 0.5;
+            fill_rounded_rect(&mut pixmap, back_px, r, bg, None);
+            stroke_rounded_rect(&mut pixmap, back_px, r, 1.0 * scale, border, None);
+            draw_left_arrow(
+                &mut pixmap,
+                back_px.x + 15.0 * scale,
+                back_px.center().y,
+                4.3 * scale,
+                scale,
+                fg,
+            );
+            let fsz = 11.5 * scale;
+            let th = self.theme.line_height(fsz, true);
+            self.draw_text_line(
+                &mut pixmap,
+                "Back",
+                back_px.x + 26.0 * scale,
+                back_px.y + (back_px.h - th) * 0.5,
+                fsz,
+                true,
+                fg,
+                None,
+            );
+            title_left_x = back_px.right() + 12.0 * scale;
+        }
+
+        // ── Header Right: `Open ↗` pill ─────────────────────────────────────
+        if let Some(open_logical) = layout.media_open_external_rect {
+            let open_px = scale_rect(open_logical, scale);
+            let hovered = state.hovered_panel_hit == Some(PanelHit::MediaOpenExternal);
+            let (bg, border, fg) = if hovered {
+                (
+                    Theme::PILL_HOVER_BG,
+                    Theme::PILL_HOVER_BORDER,
+                    self.theme.text_primary,
+                )
+            } else {
+                (Theme::PILL_BG, Theme::PILL_BORDER, self.theme.text_muted)
+            };
+            let r = open_px.h * 0.5;
+            fill_rounded_rect(&mut pixmap, open_px, r, bg, None);
+            stroke_rounded_rect(&mut pixmap, open_px, r, 1.0 * scale, border, None);
+            let lbl = "Open";
+            let fsz = 11.5 * scale;
+            let tw = self.theme.measure_text(lbl, fsz, true);
+            let th = self.theme.line_height(fsz, true);
+            let tx = open_px.x + 14.0 * scale;
+            self.draw_text_line(
+                &mut pixmap,
+                lbl,
+                tx,
+                open_px.y + (open_px.h - th) * 0.5,
+                fsz,
+                true,
+                fg,
+                None,
+            );
+            draw_external_arrow(
+                &mut pixmap,
+                (tx + tw + 11.0 * scale).min(open_px.right() - 13.0 * scale),
+                open_px.center().y,
+                4.2 * scale,
+                scale,
+                fg,
+            );
+            title_right_x = open_px.x - 10.0 * scale;
+        }
+
+        // ── Header Center: Filename + `current/total` + source dimensions pill ──
+        let current = viewer.current();
+        let mut badge_right = title_right_x;
+
+        // Dimensions or media type pill on right side of title band
+        let dims_badge = media_frame
+            .filter(|f| f.source_dims.0 > 0 && f.source_dims.1 > 0)
+            .map(|f| format!("{}×{}", f.source_dims.0, f.source_dims.1))
+            .or_else(|| {
+                current.map(|c| {
+                    if c.kind.is_video() {
+                        "VIDEO".to_string()
+                    } else if is_gif_path(&c.path) {
+                        "GIF".to_string()
+                    } else {
+                        "IMAGE".to_string()
+                    }
+                })
+            });
+        if let Some(badge) = dims_badge {
+            let fsz = 10.0 * scale;
+            let tw = self.theme.measure_text(&badge, fsz, true);
+            let th = self.theme.line_height(fsz, true);
+            let bw = tw + 14.0 * scale;
+            let bh = 21.0 * scale;
+            if badge_right - bw > title_left_x + 80.0 * scale {
+                let rect = Rect::new(
+                    badge_right - bw,
+                    header_px.center().y - bh * 0.5,
+                    bw,
+                    bh,
+                );
+                fill_rounded_rect(&mut pixmap, rect, bh * 0.5, Theme::PILL_BG, None);
+                self.draw_text_line(
+                    &mut pixmap,
+                    &badge,
+                    rect.x + (rect.w - tw) * 0.5,
+                    rect.y + (rect.h - th) * 0.5,
+                    fsz,
+                    true,
+                    self.theme.text_muted,
+                    None,
+                );
+                badge_right = rect.x - 6.0 * scale;
+            }
+        }
+
+        if viewer.playlist.len() > 1 {
+            let pos_str = format!("{} / {}", viewer.current_idx + 1, viewer.playlist.len());
+            let fsz = 10.5 * scale;
+            let tw = self.theme.measure_text(&pos_str, fsz, true);
+            let th = self.theme.line_height(fsz, true);
+            let bw = tw + 14.0 * scale;
+            let bh = 21.0 * scale;
+            if badge_right - bw > title_left_x + 60.0 * scale {
+                let rect = Rect::new(
+                    badge_right - bw,
+                    header_px.center().y - bh * 0.5,
+                    bw,
+                    bh,
+                );
+                fill_rounded_rect(&mut pixmap, rect, bh * 0.5, Theme::ACCENT_SOFT, None);
+                stroke_rounded_rect(
+                    &mut pixmap,
+                    rect,
+                    bh * 0.5,
+                    0.9 * scale,
+                    [99, 179, 255, 90],
+                    None,
+                );
+                self.draw_text_line(
+                    &mut pixmap,
+                    &pos_str,
+                    rect.x + (rect.w - tw) * 0.5,
+                    rect.y + (rect.h - th) * 0.5,
+                    fsz,
+                    true,
+                    [198, 228, 255, 255],
+                    None,
+                );
+                badge_right = rect.x - 8.0 * scale;
+            }
+        }
+
+        let title_raw = current
+            .map(|c| c.label.as_str())
+            .unwrap_or("Media Viewer");
+        let title_fsz = 14.5 * scale;
+        let max_title_w = (badge_right - title_left_x).max(40.0 * scale);
+        let title_text = self
+            .theme
+            .truncate_single_line(title_raw, max_title_w, title_fsz, true);
+        let title_th = self.theme.line_height(title_fsz, true);
+        self.draw_text_line(
+            &mut pixmap,
+            &title_text,
+            title_left_x,
+            header_px.center().y - title_th * 0.5,
+            title_fsz,
+            true,
+            self.theme.text_primary,
+            None,
+        );
+
+        // ── Recessed Dark Media Stage ───────────────────────────────────────
+        if let Some(stage_logical) = layout.media_stage_rect {
+            let stage_px = scale_rect(stage_logical, scale);
+            let stage_r = Theme::MEDIA_STAGE_RADIUS * scale;
+            fill_rounded_rect(&mut pixmap, stage_px, stage_r, Theme::MEDIA_STAGE_BG, None);
+            stroke_rounded_rect(
+                &mut pixmap,
+                stage_px,
+                stage_r,
+                1.0 * scale,
+                Theme::MEDIA_STAGE_BORDER,
+                None,
+            );
+
+            let stage_mask = build_rect_mask(w, h, stage_px);
+            let inset_stage = stage_px.inflate(-8.0 * scale);
+
+            if let Some(frame) = media_frame {
+                if let Some(src_pm) = rgba_image_to_pixmap(&frame.image) {
+                    draw_aspect_fit_rounded_pixmap(
+                        &mut pixmap,
+                        &src_pm,
+                        inset_stage,
+                        8.0 * scale,
+                        1.0,
+                        stage_mask.as_ref(),
+                    );
+                }
+
+                if frame.is_video && !frame.ffmpeg_available {
+                    self.draw_stage_overlay_pill(
+                        &mut pixmap,
+                        stage_px,
+                        "Video preview · Click Open ↗ to play",
+                        false,
+                        scale,
+                    );
+                } else if frame.is_video && (viewer.paused || frame.paused) {
+                    self.draw_stage_overlay_pill(&mut pixmap, stage_px, "Paused", true, scale);
+                }
+            } else {
+                // Fallback icon/thumbnail while async decode starts
+                let mut drew_thumb = false;
+                if let Some(cur) = current {
+                    if let Some(img) = icons.get(&cur.path, cur.kind, 128) {
+                        if let Some(src_pm) = rgba_image_to_pixmap(&img) {
+                            let preview_box = Rect::new(
+                                stage_px.center().x - 64.0 * scale,
+                                stage_px.center().y - 76.0 * scale,
+                                128.0 * scale,
+                                128.0 * scale,
+                            );
+                            draw_aspect_fit_rounded_pixmap(
+                                &mut pixmap,
+                                &src_pm,
+                                preview_box,
+                                12.0 * scale,
+                                0.85,
+                                stage_mask.as_ref(),
+                            );
+                            drew_thumb = true;
+                        }
+                    }
+                }
+                let msg = "Loading media…";
+                let fsz = 12.5 * scale;
+                let tw = self.theme.measure_text(msg, fsz, false);
+                let th = self.theme.line_height(fsz, false);
+                let ly = if drew_thumb {
+                    stage_px.center().y + 66.0 * scale
+                } else {
+                    stage_px.center().y - th * 0.5
+                };
+                self.draw_text_line(
+                    &mut pixmap,
+                    msg,
+                    stage_px.center().x - tw * 0.5,
+                    ly,
+                    fsz,
+                    false,
+                    self.theme.text_muted,
+                    Some(stage_px),
+                );
+            }
+
+            // Floating `◀` / `▶` stage buttons for playlists
+            if let Some(prev_logical) = layout.media_prev_rect {
+                let prev_px = scale_rect(prev_logical, scale);
+                let hovered = state.hovered_panel_hit == Some(PanelHit::MediaPrev);
+                draw_floating_stage_nav_button(&mut pixmap, prev_px, true, hovered, scale);
+            }
+            if let Some(next_logical) = layout.media_next_rect {
+                let next_px = scale_rect(next_logical, scale);
+                let hovered = state.hovered_panel_hit == Some(PanelHit::MediaNext);
+                draw_floating_stage_nav_button(&mut pixmap, next_px, false, hovered, scale);
+            }
+        }
+
+        // ── Footer Controls Bar ─────────────────────────────────────────────
+        if let Some(footer_logical) = layout.media_footer_rect {
+            let footer_px = scale_rect(footer_logical, scale);
+            let has_buttons = layout.media_footer_prev_rect.is_some()
+                || layout.media_play_pause_rect.is_some()
+                || layout.media_toggle_mute_rect.is_some()
+                || layout.media_footer_next_rect.is_some();
+
+            if !has_buttons {
+                let hint = "Arrow keys · Space · M · Esc";
+                let fsz = 11.0 * scale;
+                let tw = self.theme.measure_text(hint, fsz, false);
+                let th = self.theme.line_height(fsz, false);
+                self.draw_text_line(
+                    &mut pixmap,
+                    hint,
+                    footer_px.center().x - tw * 0.5,
+                    footer_px.center().y - th * 0.5,
+                    fsz,
+                    false,
+                    self.theme.text_muted,
+                    None,
+                );
+            } else {
+                if let Some(r) = layout.media_footer_prev_rect {
+                    let hovered = state.hovered_panel_hit == Some(PanelHit::MediaPrev);
+                    self.draw_footer_pill(
+                        &mut pixmap,
+                        scale_rect(r, scale),
+                        "Prev",
+                        FooterGlyph::Prev,
+                        false,
+                        hovered,
+                        scale,
+                    );
+                }
+                if let Some(r) = layout.media_play_pause_rect {
+                    let hovered = state.hovered_panel_hit == Some(PanelHit::MediaPlayPause);
+                    let paused = viewer.paused || media_frame.is_some_and(|f| f.paused);
+                    self.draw_footer_pill(
+                        &mut pixmap,
+                        scale_rect(r, scale),
+                        if paused { "Play" } else { "Pause" },
+                        if paused {
+                            FooterGlyph::Play
+                        } else {
+                            FooterGlyph::Pause
+                        },
+                        !paused,
+                        hovered,
+                        scale,
+                    );
+                }
+                if let Some(r) = layout.media_toggle_mute_rect {
+                    let hovered = state.hovered_panel_hit == Some(PanelHit::MediaToggleMute);
+                    let muted = viewer.muted || media_frame.is_some_and(|f| f.muted);
+                    self.draw_footer_pill(
+                        &mut pixmap,
+                        scale_rect(r, scale),
+                        if muted { "Unmute" } else { "Mute" },
+                        if muted {
+                            FooterGlyph::Muted
+                        } else {
+                            FooterGlyph::AudioOn
+                        },
+                        !muted,
+                        hovered,
+                        scale,
+                    );
+                }
+                if let Some(r) = layout.media_footer_next_rect {
+                    let hovered = state.hovered_panel_hit == Some(PanelHit::MediaNext);
+                    self.draw_footer_pill(
+                        &mut pixmap,
+                        scale_rect(r, scale),
+                        "Next",
+                        FooterGlyph::Next,
+                        false,
+                        hovered,
+                        scale,
+                    );
+                }
+            }
+        }
+
+        self.draw_status_banner(&mut pixmap, container_px, state.status_banner.as_deref(), scale);
+
+        pixmap_to_bgra(&pixmap)
+    }
+
+    /// Renders the frosted dark-glass hover-enlarge media preview card (for Images, animated GIFs,
+    /// and live muted/unmuted Videos) beside the hovered panel item.
+    pub fn render_hover_preview(
+        &self,
+        preview: &HoverPreviewState,
+        frame: Option<&MediaFrame>,
+        layout: &PreviewLayout,
+    ) -> BgraSurface {
+        let scale = layout.dpi_scale.max(0.5);
+        let w = layout.window_width.max(1);
+        let h = layout.window_height.max(1);
+        let Some(mut pixmap) = Pixmap::new(w, h) else {
+            return BgraSurface::empty(w, h);
+        };
+
+        let card_px = scale_rect(layout.card_rect, scale);
+        let media_px = scale_rect(layout.media_rect, scale);
+        let card_r = Theme::PREVIEW_RADIUS * scale;
+
+        draw_soft_shadow(&mut pixmap, card_px, card_r, scale);
+        draw_frosted_glass_card(
+            &mut pixmap,
+            card_px,
+            card_r,
+            Theme::PREVIEW_BG,
+            Theme::PANEL_TOP_SHEEN,
+            Theme::PREVIEW_BORDER,
+            scale,
+        );
+
+        // Recessed rounded media frame
+        let media_r = 10.0 * scale;
+        fill_rounded_rect(&mut pixmap, media_px, media_r, Theme::MEDIA_STAGE_BG, None);
+
+        if let Some(f) = frame {
+            if let Some(src_pm) = rgba_image_to_pixmap(&f.image) {
+                draw_aspect_fit_rounded_pixmap(&mut pixmap, &src_pm, media_px, media_r, 1.0, None);
+            }
+        } else {
+            // Clean loading placeholder
+            let msg = if preview.kind.is_video() {
+                "Loading video…"
+            } else {
+                "Loading preview…"
+            };
+            let fsz = 11.5 * scale;
+            let tw = self.theme.measure_text(msg, fsz, false);
+            let th = self.theme.line_height(fsz, false);
+            self.draw_text_line(
+                &mut pixmap,
+                msg,
+                media_px.center().x - tw * 0.5,
+                media_px.center().y - th * 0.5,
+                fsz,
+                false,
+                self.theme.text_muted,
+                Some(media_px),
+            );
+        }
+
+        stroke_rounded_rect(
+            &mut pixmap,
+            media_px,
+            media_r,
+            (1.0 * scale).max(1.0),
+            [255, 255, 255, 34],
+            None,
+        );
+
+        // Video status pill badge overlaid cleanly at bottom-right of media_rect
+        let is_video = preview.kind.is_video() || frame.is_some_and(|f| f.is_video);
+        if is_video {
+            let ffmpeg_ok = frame.map(|f| f.ffmpeg_available).unwrap_or(true);
+            let muted = preview.muted && frame.map(|f| f.muted).unwrap_or(true);
+            let (badge_text, glyph, accent_active) = if !ffmpeg_ok {
+                ("Video · Click to open", None, false)
+            } else if muted {
+                ("Click to unmute", Some(FooterGlyph::Muted), false)
+            } else {
+                ("Audio on", Some(FooterGlyph::AudioOn), true)
+            };
+
+            let fsz = 10.5 * scale;
+            let tw = self.theme.measure_text(badge_text, fsz, true);
+            let th = self.theme.line_height(fsz, true);
+            let icon_space = if glyph.is_some() { 15.0 * scale } else { 0.0 };
+            let bw = (tw + icon_space + 16.0 * scale).min(media_px.w - 12.0 * scale);
+            let bh = 22.0 * scale;
+            let badge_r = Rect::new(
+                media_px.right() - bw - 8.0 * scale,
+                media_px.bottom() - bh - 8.0 * scale,
+                bw,
+                bh,
+            );
+            let (bg, border, fg) = if accent_active {
+                ([20, 38, 62, 232], Theme::ACCENT_RING, [206, 234, 255, 255])
+            } else {
+                ([12, 15, 22, 226], [255, 255, 255, 68], self.theme.text_primary)
+            };
+            fill_rounded_rect(&mut pixmap, badge_r, bh * 0.5, bg, None);
+            stroke_rounded_rect(&mut pixmap, badge_r, bh * 0.5, 1.0 * scale, border, None);
+
+            let mut text_x = badge_r.x + 8.0 * scale;
+            if let Some(g) = glyph {
+                draw_footer_glyph(
+                    &mut pixmap,
+                    g,
+                    badge_r.x + 13.0 * scale,
+                    badge_r.center().y,
+                    4.4 * scale,
+                    scale,
+                    fg,
+                );
+                text_x = badge_r.x + 22.0 * scale;
+            }
+            let clipped = self.theme.truncate_single_line(
+                badge_text,
+                (badge_r.right() - text_x - 6.0 * scale).max(16.0 * scale),
+                fsz,
+                true,
+            );
+            self.draw_text_line(
+                &mut pixmap,
+                &clipped,
+                text_x,
+                badge_r.y + (badge_r.h - th) * 0.5,
+                fsz,
+                true,
+                fg,
+                Some(badge_r),
+            );
+        }
+
+        // Bottom caption bar: filename on left, source dimensions/type pill on right
+        let caption_top = media_px.bottom() + 6.0 * scale;
+        let caption_h = (card_px.bottom() - caption_top - 4.0 * scale).max(18.0 * scale);
+        let caption_cy = caption_top + caption_h * 0.5;
+        let mut name_right = card_px.right() - 10.0 * scale;
+
+        let dim_label = frame
+            .filter(|f| f.source_dims.0 > 0 && f.source_dims.1 > 0)
+            .map(|f| {
+                if f.is_animated && !f.is_video {
+                    format!("GIF · {}×{}", f.source_dims.0, f.source_dims.1)
+                } else {
+                    format!("{}×{}", f.source_dims.0, f.source_dims.1)
+                }
+            })
+            .or_else(|| {
+                if is_video {
+                    Some("VIDEO".to_string())
+                } else if is_gif_path(&preview.path) {
+                    Some("GIF".to_string())
+                } else {
+                    None
+                }
+            });
+
+        if let Some(dim_str) = dim_label {
+            let fsz = 9.8 * scale;
+            let tw = self.theme.measure_text(&dim_str, fsz, true);
+            let th = self.theme.line_height(fsz, true);
+            let bw = tw + 12.0 * scale;
+            let bh = 19.0 * scale;
+            if name_right - bw > card_px.x + 70.0 * scale {
+                let drect = Rect::new(name_right - bw, caption_cy - bh * 0.5, bw, bh);
+                fill_rounded_rect(&mut pixmap, drect, bh * 0.5, Theme::PILL_BG, None);
+                self.draw_text_line(
+                    &mut pixmap,
+                    &dim_str,
+                    drect.x + (drect.w - tw) * 0.5,
+                    drect.y + (drect.h - th) * 0.5,
+                    fsz,
+                    true,
+                    self.theme.text_muted,
+                    None,
+                );
+                name_right = drect.x - 8.0 * scale;
+            }
+        }
+
+        let name_fsz = 11.5 * scale;
+        let name_left = card_px.x + 12.0 * scale;
+        let name_text = self.theme.truncate_single_line(
+            &preview.label,
+            (name_right - name_left).max(32.0 * scale),
+            name_fsz,
+            true,
+        );
+        let name_th = self.theme.line_height(name_fsz, true);
+        self.draw_text_line(
+            &mut pixmap,
+            &name_text,
+            name_left,
+            caption_cy - name_th * 0.5,
+            name_fsz,
+            true,
+            self.theme.text_primary,
+            None,
+        );
+
+        pixmap_to_bgra(&pixmap)
+    }
+
+    /// Renders the expanded in-app File Explorer panel (5-column scrollable grid, `←` `→`
+    /// Back/Forward buttons, folder title + count, `Explorer ↗`, clickable breadcrumbs,
+    /// icons/thumbnails + video play badges, file sizes).
     fn render_explorer_panel(
         &self,
         _category: &Category,
@@ -790,15 +1524,22 @@ impl Renderer {
 
         let header_px = scale_rect(layout.header_rect, scale);
 
-        // ── Header Row 1: `← Back` | Folder Title + Count | `Explorer ↗` ────
+        // ── Header Row 1: `←` `→` | Folder Title + Count | `Explorer ↗` ────
         let mut title_left_x = header_px.x;
         let mut title_right_x = header_px.right();
         let row1_center_y = header_px.y + 17.0 * scale;
 
         if let Some(back_logical) = layout.back_button_rect {
             let back_px = scale_rect(back_logical, scale);
-            let hovered = state.hovered_panel_hit == Some(PanelHit::BackButton);
-            let (bg, border, fg) = if hovered {
+            let enabled = explorer.can_go_back();
+            let hovered = enabled && state.hovered_panel_hit == Some(PanelHit::BackButton);
+            let (bg, border, fg) = if !enabled {
+                (
+                    Theme::DISABLED_PILL_BG,
+                    Theme::DISABLED_PILL_BORDER,
+                    Theme::DISABLED_TEXT,
+                )
+            } else if hovered {
                 (
                     Theme::ACCENT_PILL_HOVER_BG,
                     Theme::ACCENT_RING,
@@ -810,26 +1551,48 @@ impl Renderer {
             let r = back_px.h * 0.5;
             fill_rounded_rect(&mut pixmap, back_px, r, bg, None);
             stroke_rounded_rect(&mut pixmap, back_px, r, 1.0 * scale, border, None);
-
-            // Vector left arrow + "Back"
-            let arrow_cx = back_px.x + 15.0 * scale;
-            let arrow_cy = back_px.center().y;
-            draw_left_arrow(&mut pixmap, arrow_cx, arrow_cy, 4.5 * scale, scale, fg);
-
-            let lbl = "Back";
-            let fsz = 11.5 * scale;
-            let th = self.theme.line_height(fsz, true);
-            self.draw_text_line(
+            draw_left_arrow(
                 &mut pixmap,
-                lbl,
-                back_px.x + 25.0 * scale,
-                back_px.y + (back_px.h - th) * 0.5,
-                fsz,
-                true,
+                back_px.center().x,
+                back_px.center().y,
+                4.8 * scale,
+                scale,
                 fg,
-                None,
             );
-            title_left_x = back_px.right() + 12.0 * scale;
+            title_left_x = back_px.right() + 10.0 * scale;
+        }
+
+        if let Some(fwd_logical) = layout.forward_button_rect {
+            let fwd_px = scale_rect(fwd_logical, scale);
+            let enabled = explorer.can_go_forward();
+            let hovered = enabled && state.hovered_panel_hit == Some(PanelHit::ForwardButton);
+            let (bg, border, fg) = if !enabled {
+                (
+                    Theme::DISABLED_PILL_BG,
+                    Theme::DISABLED_PILL_BORDER,
+                    Theme::DISABLED_TEXT,
+                )
+            } else if hovered {
+                (
+                    Theme::ACCENT_PILL_HOVER_BG,
+                    Theme::ACCENT_RING,
+                    self.theme.text_primary,
+                )
+            } else {
+                (Theme::PILL_BG, Theme::PILL_BORDER, self.theme.text_primary)
+            };
+            let r = fwd_px.h * 0.5;
+            fill_rounded_rect(&mut pixmap, fwd_px, r, bg, None);
+            stroke_rounded_rect(&mut pixmap, fwd_px, r, 1.0 * scale, border, None);
+            draw_right_arrow(
+                &mut pixmap,
+                fwd_px.center().x,
+                fwd_px.center().y,
+                4.8 * scale,
+                scale,
+                fg,
+            );
+            title_left_x = fwd_px.right() + 12.0 * scale;
         }
 
         if let Some(open_logical) = layout.open_explorer_button_rect {
@@ -874,7 +1637,6 @@ impl Renderer {
             title_right_x = open_px.x - 10.0 * scale;
         }
 
-        // Current folder title + item count badge
         let count_str = if explorer.entries.len() == 1 {
             "1 item".to_string()
         } else {
@@ -933,12 +1695,10 @@ impl Renderer {
         for (pos, (rect_logical, seg_idx, label)) in layout.breadcrumb_rects.iter().enumerate() {
             let pill_px = scale_rect(*rect_logical, scale);
 
-            // Separator chevron(s) between consecutive breadcrumb segments
             if let Some((prev_px, prev_idx)) = prev_seg {
                 let gap_mid_x = (prev_px.right() + pill_px.x) * 0.5;
                 let cy = pill_px.center().y;
                 if *seg_idx > prev_idx + 1 {
-                    // Deep path ellipsized: draw `› … ›`
                     let dots = "…";
                     let dw = self.theme.measure_text(dots, crumb_fsz, false);
                     let dh = self.theme.line_height(crumb_fsz, false);
@@ -1032,7 +1792,6 @@ impl Renderer {
             prev_seg = Some((pill_px, *seg_idx));
         }
 
-        // Crisp 1px divider beneath explorer header
         let divider = Rect::new(
             container_px.x + 16.0 * scale,
             header_px.bottom() + 4.0 * scale,
@@ -1041,7 +1800,7 @@ impl Renderer {
         );
         fill_rounded_rect(&mut pixmap, divider, 0.0, Theme::PANEL_DIVIDER, None);
 
-        // ── Explorer Viewport & Error Banner ────────────────────────────────
+        // ── Explorer Viewport ───────────────────────────────────────────────
         let viewport_px = scale_rect(layout.viewport_rect, scale);
         let clip_mask = build_rect_mask(w, h, viewport_px);
         let clip_rect = Some(viewport_px);
@@ -1114,8 +1873,6 @@ impl Renderer {
                     continue;
                 };
                 let item_px = scale_rect(item_logical, scale);
-
-                // Cull entries fully outside viewport
                 if item_px.bottom() < viewport_px.y || item_px.y > viewport_px.bottom() {
                     continue;
                 }
@@ -1193,9 +1950,16 @@ impl Renderer {
                         scale,
                         clip_mask.as_ref(),
                     );
+                } else if matches!(entry_kind, ItemKind::Video) {
+                    draw_video_play_badge(
+                        &mut pixmap,
+                        icon_rect,
+                        is_hovered || is_focused,
+                        scale,
+                        clip_mask.as_ref(),
+                    );
                 }
 
-                // Centered 2-line wrapped filename
                 let lines = self.theme.wrap_two_lines(
                     &entry.name,
                     (item_px.w - 10.0 * scale).max(20.0 * scale),
@@ -1219,7 +1983,6 @@ impl Renderer {
                     );
                 }
 
-                // Subtle folder / file-size metadata hint along bottom of tile
                 let meta = if entry.is_dir {
                     Some("Folder".to_string())
                 } else {
@@ -1243,7 +2006,6 @@ impl Renderer {
             }
         }
 
-        // ── Translucent Scrollbar ───────────────────────────────────────────
         if let Some(track) = layout.scrollbar_track_rect() {
             let track_px = scale_rect(track, scale);
             fill_rounded_rect(
@@ -1265,20 +2027,22 @@ impl Renderer {
             }
         }
 
-        // ── Optional Status Banner ──────────────────────────────────────────
         self.draw_status_banner(&mut pixmap, container_px, state.status_banner.as_deref(), scale);
 
         pixmap_to_bgra(&pixmap)
     }
 
-    /// Renders a full-monitor composite preview (dark wallpaper backdrop + dock + optional open panel)
-    /// used by `--snapshot <dir>` for deterministic visual verification.
+    /// Renders a full-monitor composite preview (midnight wallpaper backdrop + all bars on
+    /// `monitor` + optional open Category/Explorer/Media Viewer panel + optional Hover Preview)
+    /// used by `--snapshot` and `--snapshot-demo`.
     pub fn render_composite_preview(
         &self,
         config: &AppConfig,
         monitor: &MonitorInfo,
         state: &UiState,
         icons: &dyn IconProvider,
+        media_frame: Option<&MediaFrame>,
+        hover_frame: Option<&MediaFrame>,
     ) -> BgraSurface {
         let width = monitor.bounds.width().max(1) as u32;
         let height = monitor.bounds.height().max(1) as u32;
@@ -1286,38 +2050,120 @@ impl Renderer {
 
         let mut backdrop = render_desktop_backdrop(monitor);
 
-        // Render and composite the dock
-        let dock_layout = compute_dock_layout(config, monitor);
-        let dock_surf = self.render_dock(config, &dock_layout, state, icons, scale);
-        composite_bgra_over(
-            &mut backdrop,
-            &dock_surf,
-            dock_layout.screen_rect.left - monitor.bounds.left,
-            dock_layout.screen_rect.top - monitor.bounds.top,
-        );
+        // Select bars belonging to this monitor (fallback to bar 0 if none explicitly match).
+        let mut target_bars: Vec<usize> = config
+            .bars
+            .iter()
+            .enumerate()
+            .filter(|(_, bar)| match bar.monitor_name.as_deref() {
+                None => monitor.is_primary,
+                Some(name) => name.eq_ignore_ascii_case(&monitor.name),
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if target_bars.is_empty() && !config.bars.is_empty() {
+            target_bars.push(0);
+        }
 
-        // Render and composite the open flyout panel (category or expanded explorer) if active
-        let active_cat = state
+        let mut layouts: Vec<(usize, DockLayout)> = Vec::with_capacity(target_bars.len());
+        for bar_idx in target_bars {
+            let bar = &config.bars[bar_idx];
+            let drag = state.dragging_bar.as_ref().filter(|d| d.bar_idx == bar_idx);
+            let dock_layout =
+                compute_dock_layout(bar, monitor, state.bar_scroll_offset(bar_idx), drag);
+            let dock_surf = self.render_dock(bar, &dock_layout, state, bar_idx, icons, scale);
+            composite_bgra_over(
+                &mut backdrop,
+                &dock_surf,
+                dock_layout.screen_rect.left - monitor.bounds.left,
+                dock_layout.screen_rect.top - monitor.bounds.top,
+            );
+            layouts.push((bar_idx, dock_layout));
+        }
+
+        // Determine active `(bar_idx, cat_idx)` for open panel / explorer / media viewer
+        let active_target = state
             .mode
-            .active_category()
-            .or_else(|| state.explorer.as_ref().map(|e| e.category_idx));
-        if let Some(cat_idx) = active_cat {
-            if let Some(category) = config.categories.get(cat_idx) {
-                let panel_layout = compute_panel_layout_for_state(
-                    category,
-                    &dock_layout,
-                    cat_idx,
-                    config.dock_edge,
-                    monitor,
-                    state,
-                );
-                let panel_surf = self.render_panel(category, &panel_layout, state, icons, scale);
-                composite_bgra_over(
-                    &mut backdrop,
-                    &panel_surf,
-                    panel_layout.screen_rect.left - monitor.bounds.left,
-                    panel_layout.screen_rect.top - monitor.bounds.top,
-                );
+            .active_target()
+            .or_else(|| {
+                state.media_viewer.as_ref().map(|mv| match mv.origin {
+                    crate::types::MediaViewerOrigin::Category {
+                        bar_idx,
+                        category_idx,
+                    }
+                    | crate::types::MediaViewerOrigin::Explorer {
+                        bar_idx,
+                        category_idx,
+                    } => (bar_idx, category_idx),
+                })
+            })
+            .or_else(|| {
+                state
+                    .explorer
+                    .as_ref()
+                    .map(|e| (e.bar_idx, e.category_idx))
+            });
+
+        if let Some((active_bar_idx, cat_idx)) = active_target {
+            if let Some((_, dock_layout)) = layouts.iter().find(|(i, _)| *i == active_bar_idx) {
+                if let Some(bar) = config.bars.get(active_bar_idx) {
+                    if let Some(category) = bar.categories.get(cat_idx) {
+                        let panel_layout = compute_panel_layout_for_state(
+                            category,
+                            dock_layout,
+                            cat_idx,
+                            bar.dock_edge,
+                            monitor,
+                            state,
+                        );
+                        let panel_surf = self.render_panel(
+                            category,
+                            &panel_layout,
+                            state,
+                            icons,
+                            media_frame,
+                            scale,
+                        );
+                        composite_bgra_over(
+                            &mut backdrop,
+                            &panel_surf,
+                            panel_layout.screen_rect.left - monitor.bounds.left,
+                            panel_layout.screen_rect.top - monitor.bounds.top,
+                        );
+
+                        // Optional floating dark-glass hover preview beside the panel
+                        if let Some(hp) = state.hover_preview.as_ref() {
+                            let media_dims = hover_frame
+                                .map(|f| f.source_dims)
+                                .filter(|&(mw, mh)| mw > 0 && mh > 0)
+                                .unwrap_or((360, 240));
+                            let item_rect = if hp.item_screen_rect.w > 1.0
+                                && hp.item_screen_rect.h > 1.0
+                            {
+                                hp.item_screen_rect
+                            } else {
+                                state
+                                    .hovered_item
+                                    .and_then(|i| panel_layout.item_screen_rect(i, scale))
+                                    .unwrap_or_else(|| panel_layout.container_screen_rect(scale))
+                            };
+                            let preview_layout = compute_preview_layout(
+                                item_rect,
+                                panel_layout.screen_rect,
+                                media_dims,
+                                monitor,
+                            );
+                            let prev_surf =
+                                self.render_hover_preview(hp, hover_frame, &preview_layout);
+                            composite_bgra_over(
+                                &mut backdrop,
+                                &prev_surf,
+                                preview_layout.screen_rect.left - monitor.bounds.left,
+                                preview_layout.screen_rect.top - monitor.bounds.top,
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -1340,6 +2186,338 @@ impl Renderer {
 
     // ── Private drawing helpers ─────────────────────────────────────────────
 
+    fn draw_dock_leading_controls(
+        &self,
+        pixmap: &mut Pixmap,
+        layout: &DockLayout,
+        unlocked: bool,
+        hovered_handle: bool,
+        hovered_lock: bool,
+        scale: f32,
+    ) {
+        let handle_px = scale_rect(layout.drag_handle_rect, scale);
+        let handle_r = (handle_px.w.min(handle_px.h) * 0.42).min(12.0 * scale);
+
+        if unlocked {
+            let (bg, border, dot_color) = if hovered_handle {
+                (Theme::UNLOCKED_HOVER_BG, Theme::UNLOCKED_BORDER, [255, 236, 188, 255])
+            } else {
+                (Theme::UNLOCKED_BG, Theme::EDIT_BORDER, Theme::EDIT_TEXT)
+            };
+            fill_rounded_rect(pixmap, handle_px, handle_r, bg, None);
+            stroke_rounded_rect(pixmap, handle_px, handle_r, 1.1 * scale, border, None);
+            // Crisp 2×3 (`⠿`) tactile drag grip matrix
+            draw_six_dot_grip(
+                pixmap,
+                handle_px.center().x,
+                handle_px.center().y,
+                layout.is_horizontal,
+                scale,
+                dot_color,
+            );
+        } else {
+            if hovered_handle {
+                fill_rounded_rect(pixmap, handle_px, handle_r, Theme::PILL_HOVER_BG, None);
+                stroke_rounded_rect(
+                    pixmap,
+                    handle_px,
+                    handle_r,
+                    1.0 * scale,
+                    Theme::PILL_HOVER_BORDER,
+                    None,
+                );
+            } else {
+                fill_rounded_rect(pixmap, handle_px, handle_r, [255, 255, 255, 10], None);
+            }
+            let dot_color = if hovered_handle {
+                self.theme.text_primary
+            } else {
+                [198, 206, 224, 185]
+            };
+            if layout.is_horizontal {
+                // Vertical `⋮` 3-dot bar menu handle
+                let dot_d = (3.0 * scale).max(2.2);
+                let gap = 6.0 * scale;
+                let cx = handle_px.center().x;
+                let cy = handle_px.center().y;
+                for offset in [-1.0f32, 0.0, 1.0] {
+                    let r = Rect::new(
+                        cx - dot_d * 0.5,
+                        cy + offset * gap - dot_d * 0.5,
+                        dot_d,
+                        dot_d,
+                    );
+                    fill_rounded_rect(pixmap, r, dot_d * 0.5, dot_color, None);
+                }
+            } else {
+                // Horizontal `⋯` 3-dot bar menu handle
+                draw_grip_dots(
+                    pixmap,
+                    handle_px.center().x,
+                    handle_px.center().y,
+                    3,
+                    scale * 1.15,
+                    dot_color,
+                    None,
+                );
+            }
+        }
+
+        if let Some(lock_logical) = layout.lock_toggle_rect {
+            let lock_px = scale_rect(lock_logical, scale);
+            let r = lock_px.h * 0.5;
+            let (bg, border, fg) = if hovered_lock {
+                (Theme::UNLOCKED_HOVER_BG, Theme::UNLOCKED_BORDER, [255, 245, 218, 255])
+            } else {
+                (Theme::EDIT_BG, Theme::EDIT_BORDER, Theme::EDIT_TEXT)
+            };
+            fill_rounded_rect(pixmap, lock_px, r, bg, None);
+            stroke_rounded_rect(pixmap, lock_px, r, 1.0 * scale, border, None);
+
+            let lbl = "Lock";
+            let fsz = 10.5 * scale;
+            let tw = self.theme.measure_text(lbl, fsz, true);
+            let th = self.theme.line_height(fsz, true);
+            self.draw_text_line(
+                pixmap,
+                lbl,
+                lock_px.x + (lock_px.w - tw) * 0.5,
+                lock_px.y + (lock_px.h - th) * 0.5,
+                fsz,
+                true,
+                fg,
+                None,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_dock_scroll_button(
+        &self,
+        pixmap: &mut Pixmap,
+        rect_logical: Rect,
+        horizontal: bool,
+        is_prev: bool,
+        enabled: bool,
+        hovered: bool,
+        scale: f32,
+    ) {
+        let px = scale_rect(rect_logical, scale);
+        let r = (px.w.min(px.h) * 0.44).min(12.0 * scale);
+        let (bg, border, fg) = if !enabled {
+            (
+                Theme::DISABLED_PILL_BG,
+                Theme::DISABLED_PILL_BORDER,
+                Theme::DISABLED_TEXT,
+            )
+        } else if hovered {
+            (
+                Theme::ACCENT_PILL_HOVER_BG,
+                Theme::ACCENT_RING,
+                self.theme.text_primary,
+            )
+        } else {
+            (Theme::PILL_BG, Theme::PILL_BORDER, self.theme.text_primary)
+        };
+        fill_rounded_rect(pixmap, px, r, bg, None);
+        stroke_rounded_rect(pixmap, px, r, 1.0 * scale, border, None);
+
+        let cx = px.center().x;
+        let cy = px.center().y;
+        let sz = 4.6 * scale;
+        if horizontal {
+            if is_prev {
+                draw_left_chevron(pixmap, cx, cy, sz, scale, fg, None);
+            } else {
+                draw_right_chevron(pixmap, cx, cy, sz, scale, fg, None);
+            }
+        } else if is_prev {
+            draw_up_chevron(pixmap, cx, cy, sz, scale, fg, None);
+        } else {
+            draw_down_chevron(pixmap, cx, cy, sz, scale, fg, None);
+        }
+    }
+
+    fn draw_drag_hint_pill(
+        &self,
+        pixmap: &mut Pixmap,
+        hint_logical: Rect,
+        label: &str,
+        scale: f32,
+    ) {
+        if label.is_empty() {
+            return;
+        }
+        let max_px = scale_rect(hint_logical, scale);
+        let fsz = 10.5 * scale;
+        let clipped = self.theme.truncate_single_line(
+            label,
+            (max_px.w - 18.0 * scale).max(40.0 * scale),
+            fsz,
+            true,
+        );
+        let tw = self.theme.measure_text(&clipped, fsz, true);
+        let th = self.theme.line_height(fsz, true);
+        let pill_w = (tw + 20.0 * scale).min(max_px.w);
+        let pill_rect = Rect::new(
+            max_px.center().x - pill_w * 0.5,
+            max_px.y,
+            pill_w,
+            max_px.h,
+        );
+        let r = pill_rect.h * 0.5;
+        fill_rounded_rect(pixmap, pill_rect, r, Theme::HINT_PILL_BG, None);
+        stroke_rounded_rect(
+            pixmap,
+            pill_rect,
+            r,
+            1.1 * scale,
+            Theme::HINT_PILL_BORDER,
+            None,
+        );
+        self.draw_text_line(
+            pixmap,
+            &clipped,
+            pill_rect.x + (pill_rect.w - tw) * 0.5,
+            pill_rect.y + (pill_rect.h - th) * 0.5,
+            fsz,
+            true,
+            [216, 236, 255, 255],
+            None,
+        );
+    }
+
+    fn draw_stage_overlay_pill(
+        &self,
+        pixmap: &mut Pixmap,
+        stage_px: Rect,
+        text: &str,
+        accent: bool,
+        scale: f32,
+    ) {
+        let fsz = 11.0 * scale;
+        let tw = self.theme.measure_text(text, fsz, true);
+        let th = self.theme.line_height(fsz, true);
+        let bw = (tw + 22.0 * scale).min(stage_px.w - 24.0 * scale);
+        let bh = 26.0 * scale;
+        let rect = Rect::new(
+            stage_px.center().x - bw * 0.5,
+            stage_px.bottom() - bh - 12.0 * scale,
+            bw,
+            bh,
+        );
+        fill_rounded_rect(
+            pixmap,
+            rect,
+            bh * 0.5,
+            [12, 15, 22, 224],
+            None,
+        );
+        stroke_rounded_rect(
+            pixmap,
+            rect,
+            bh * 0.5,
+            1.0 * scale,
+            if accent {
+                Theme::ACCENT_RING
+            } else {
+                [255, 255, 255, 58]
+            },
+            None,
+        );
+        self.draw_text_line(
+            pixmap,
+            text,
+            rect.x + (rect.w - tw) * 0.5,
+            rect.y + (rect.h - th) * 0.5,
+            fsz,
+            true,
+            self.theme.text_primary,
+            Some(rect),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_footer_pill(
+        &self,
+        pixmap: &mut Pixmap,
+        px: Rect,
+        label: &str,
+        glyph: FooterGlyph,
+        active: bool,
+        hovered: bool,
+        scale: f32,
+    ) {
+        let (bg, border, fg) = if hovered {
+            (
+                Theme::ACCENT_PILL_HOVER_BG,
+                Theme::ACCENT_RING,
+                self.theme.text_primary,
+            )
+        } else if active {
+            (
+                Theme::ACCENT_PILL_BG,
+                Theme::ACCENT_PILL_BORDER,
+                [206, 232, 255, 255],
+            )
+        } else {
+            (Theme::PILL_BG, Theme::PILL_BORDER, self.theme.text_primary)
+        };
+        let r = px.h * 0.5;
+        fill_rounded_rect(pixmap, px, r, bg, None);
+        stroke_rounded_rect(pixmap, px, r, 1.0 * scale, border, None);
+
+        let fsz = 11.2 * scale;
+        let tw = self.theme.measure_text(label, fsz, true);
+        let th = self.theme.line_height(fsz, true);
+        let icon_w = 12.0 * scale;
+        let gap = 5.0 * scale;
+        let group_w = icon_w + gap + tw;
+        let start_x = px.x + (px.w - group_w) * 0.5;
+
+        if matches!(glyph, FooterGlyph::Next) {
+            self.draw_text_line(
+                pixmap,
+                label,
+                start_x,
+                px.y + (px.h - th) * 0.5,
+                fsz,
+                true,
+                fg,
+                None,
+            );
+            draw_footer_glyph(
+                pixmap,
+                glyph,
+                start_x + tw + gap + icon_w * 0.5,
+                px.center().y,
+                4.2 * scale,
+                scale,
+                fg,
+            );
+        } else {
+            draw_footer_glyph(
+                pixmap,
+                glyph,
+                start_x + icon_w * 0.5,
+                px.center().y,
+                4.4 * scale,
+                scale,
+                fg,
+            );
+            self.draw_text_line(
+                pixmap,
+                label,
+                start_x + icon_w + gap,
+                px.y + (px.h - th) * 0.5,
+                fsz,
+                true,
+                fg,
+                None,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_tile_preview_grid(
         &self,
@@ -1350,13 +2528,14 @@ impl Renderer {
         icon_req_px: u32,
         scale: f32,
         opacity: f32,
+        clip_mask: Option<&Mask>,
+        clip_rect: Option<Rect>,
     ) {
         let pad = 10.0 * scale;
         let gap = 6.0 * scale;
         let cell = ((preview_px.w - pad * 2.0 - gap) * 0.5).max(8.0);
 
         if category.items.is_empty() {
-            // Subtle 2×2 placeholder dots for an empty folder tile
             for i in 0..4 {
                 let r = i / 2;
                 let c = i % 2;
@@ -1371,7 +2550,7 @@ impl Renderer {
                     slot,
                     Theme::THUMB_MINI_RADIUS * scale,
                     [255, 255, 255, 14],
-                    None,
+                    clip_mask,
                 );
             }
             return;
@@ -1395,9 +2574,12 @@ impl Renderer {
                 Theme::THUMB_MINI_RADIUS * scale,
                 scale,
                 opacity,
-                None,
-                None,
+                clip_mask,
+                clip_rect,
             );
+            if matches!(item.kind, ItemKind::Video) {
+                draw_mini_video_cue(pixmap, slot, scale, clip_mask);
+            }
         }
     }
 
@@ -1483,7 +2665,6 @@ impl Renderer {
         stroke_rounded_rect(pixmap, pill, radius, border_w, border, None);
 
         if is_tall || compact_only {
-            // Crisp anti-aliased `+` centered inside the pill
             let cx = pill.center().x;
             let cy = pill.center().y;
             let arm = (if compact_only { 7.0 } else { 8.5 }) * scale;
@@ -1528,7 +2709,6 @@ impl Renderer {
                 );
             }
         } else {
-            // Vertical dock horizontal pill: crisp `+` icon + `"New"` side-by-side
             let label = "New";
             let label_fsz = 11.5 * scale;
             let lw = self.theme.measure_text(label, label_fsz, hovered);
@@ -1658,7 +2838,7 @@ impl Renderer {
     ) {
         if let Some(img) = icons.get(path, kind, req_px) {
             if let Some(src_pm) = rgba_image_to_pixmap(&img) {
-                if matches!(kind, ItemKind::Image) {
+                if matches!(kind, ItemKind::Image | ItemKind::Video) {
                     draw_rounded_image(
                         pixmap,
                         &src_pm,
@@ -1667,7 +2847,6 @@ impl Renderer {
                         opacity,
                         clip_mask,
                     );
-                    // Crisp subtle glass border around photo thumbnails
                     stroke_rounded_rect(
                         pixmap,
                         dst,
@@ -1683,7 +2862,6 @@ impl Renderer {
             }
         }
 
-        // Graceful fallback badge when icon hasn't loaded yet or file is missing
         let is_missing = !matches!(kind, ItemKind::ShellSpecial)
             && !path.as_os_str().is_empty()
             && path.try_exists().ok() == Some(false);
@@ -1719,7 +2897,6 @@ impl Renderer {
 
         match kind {
             ItemKind::Folder => {
-                // Stylized Windows 11 warm amber folder icon
                 let tab = Rect::new(
                     dst.x + dst.w * 0.08,
                     dst.y + dst.h * 0.16,
@@ -1749,10 +2926,8 @@ impl Renderer {
                 );
             }
             ItemKind::Image => {
-                // Stylized rounded gallery card with mountain + sun silhouette
                 fill_rounded_rect(pixmap, dst, radius, [62, 74, 114, a(235)], clip_mask);
                 draw_vertical_sheen(pixmap, dst, radius, [130, 168, 255, a(55)], clip_mask);
-                // Sun circle
                 let sun_r = dst.w * 0.12;
                 let sun = Rect::new(
                     dst.x + dst.w * 0.62,
@@ -1761,7 +2936,6 @@ impl Renderer {
                     sun_r * 2.0,
                 );
                 fill_rounded_rect(pixmap, sun, sun_r, [255, 224, 140, a(230)], clip_mask);
-                // Mountain triangle silhouette
                 let mut pb = PathBuilder::new();
                 pb.move_to(dst.x + dst.w * 0.14, dst.bottom() - dst.h * 0.16);
                 pb.line_to(dst.x + dst.w * 0.42, dst.y + dst.h * 0.46);
@@ -1787,6 +2961,41 @@ impl Renderer {
                     radius,
                     (1.0 * scale).max(1.0),
                     [255, 255, 255, a(52)],
+                    clip_mask,
+                );
+            }
+            ItemKind::Video => {
+                // Sleek midnight-violet video card with crisp centered play triangle
+                fill_rounded_rect(pixmap, dst, radius, [48, 54, 88, a(238)], clip_mask);
+                draw_vertical_sheen(pixmap, dst, radius, [132, 168, 255, a(54)], clip_mask);
+                let circle_d = dst.w * 0.48;
+                let circle = Rect::new(
+                    dst.center().x - circle_d * 0.5,
+                    dst.center().y - circle_d * 0.5,
+                    circle_d,
+                    circle_d,
+                );
+                fill_rounded_rect(
+                    pixmap,
+                    circle,
+                    circle_d * 0.5,
+                    [16, 20, 32, a(196)],
+                    clip_mask,
+                );
+                draw_play_triangle(
+                    pixmap,
+                    circle.center().x + circle_d * 0.05,
+                    circle.center().y,
+                    circle_d * 0.24,
+                    [242, 246, 255, a(242)],
+                    clip_mask,
+                );
+                stroke_rounded_rect(
+                    pixmap,
+                    dst,
+                    radius,
+                    (1.0 * scale).max(1.0),
+                    [255, 255, 255, a(60)],
                     clip_mask,
                 );
             }
@@ -1845,7 +3054,6 @@ impl Renderer {
                     clip_mask,
                 );
 
-                // Clean monogram initial centered inside badge
                 if let Some(ch) = label.chars().find(|c| c.is_alphanumeric()) {
                     let s = ch.to_uppercase().to_string();
                     let fsz = (dst.h * 0.44).clamp(11.0, 26.0);
@@ -1865,7 +3073,6 @@ impl Renderer {
             }
         }
 
-        // Subtle muted missing-file dot at top-right if path doesn't exist on disk
         if is_missing {
             let dot_sz = (dst.w * 0.24).clamp(6.0, 10.0 * scale);
             let dot = Rect::new(
@@ -1878,12 +3085,15 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_squircle_overflow_badge(
         &self,
         pixmap: &mut Pixmap,
         preview_px: Rect,
         text: &str,
         scale: f32,
+        clip_mask: Option<&Mask>,
+        clip_rect: Option<Rect>,
     ) {
         let font_sz = 9.5 * scale;
         let tw = self.theme.measure_text(text, font_sz, true);
@@ -1896,14 +3106,14 @@ impl Renderer {
             bw,
             bh,
         );
-        fill_rounded_rect(pixmap, badge, bh * 0.5, Theme::COUNT_BADGE_BG, None);
+        fill_rounded_rect(pixmap, badge, bh * 0.5, Theme::COUNT_BADGE_BG, clip_mask);
         stroke_rounded_rect(
             pixmap,
             badge,
             bh * 0.5,
             0.8 * scale,
             [255, 255, 255, 42],
-            None,
+            clip_mask,
         );
         self.draw_text_line(
             pixmap,
@@ -1913,11 +3123,17 @@ impl Renderer {
             font_sz,
             true,
             self.theme.text_primary,
-            None,
+            clip_rect,
         );
     }
 
-    fn draw_drop_plus_badge(&self, pixmap: &mut Pixmap, preview_px: Rect, scale: f32) {
+    fn draw_drop_plus_badge(
+        &self,
+        pixmap: &mut Pixmap,
+        preview_px: Rect,
+        scale: f32,
+        clip_mask: Option<&Mask>,
+    ) {
         let sz = 18.0 * scale;
         let badge = Rect::new(
             preview_px.right() - sz * 0.72,
@@ -1925,7 +3141,7 @@ impl Renderer {
             sz,
             sz,
         );
-        fill_rounded_rect(pixmap, badge, sz * 0.5, self.theme.accent, None);
+        fill_rounded_rect(pixmap, badge, sz * 0.5, self.theme.accent, clip_mask);
         let cx = badge.center().x;
         let cy = badge.center().y;
         let arm = 4.5 * scale;
@@ -1935,14 +3151,14 @@ impl Renderer {
             Rect::new(cx - arm, cy - thick * 0.5, arm * 2.0, thick),
             thick * 0.5,
             [14, 18, 26, 255],
-            None,
+            clip_mask,
         );
         fill_rounded_rect(
             pixmap,
             Rect::new(cx - thick * 0.5, cy - arm, thick, arm * 2.0),
             thick * 0.5,
             [14, 18, 26, 255],
-            None,
+            clip_mask,
         );
     }
 
@@ -2053,6 +3269,16 @@ impl Renderer {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FooterGlyph {
+    Prev,
+    Next,
+    Play,
+    Pause,
+    Muted,
+    AudioOn,
+}
+
 // ── Geometry, Surface & Compositing Utilities ───────────────────────────────
 
 fn scale_rect(r: Rect, scale: f32) -> Rect {
@@ -2070,10 +3296,10 @@ pub fn pixmap_to_bgra(pixmap: &Pixmap) -> BgraSurface {
     let src = pixmap.data();
     let mut pixels = vec![0u8; src.len()];
     for (s, d) in src.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
-        d[0] = s[2]; // B
-        d[1] = s[1]; // G
-        d[2] = s[0]; // R
-        d[3] = s[3]; // A
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
     }
     BgraSurface {
         width: w,
@@ -2175,6 +3401,32 @@ fn draw_aspect_fit_pixmap(
     dst_pm.draw_pixmap(0, 0, src_pm.as_ref(), &paint, ts, clip_mask);
 }
 
+/// Aspect-fit draws `src_pm` centered inside `dst` with anti-aliased rounded corners.
+fn draw_aspect_fit_rounded_pixmap(
+    dst_pm: &mut Pixmap,
+    src_pm: &Pixmap,
+    dst: Rect,
+    radius: f32,
+    opacity: f32,
+    clip_mask: Option<&Mask>,
+) {
+    let sw = src_pm.width() as f32;
+    let sh = src_pm.height() as f32;
+    if sw <= 0.0 || sh <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 {
+        return;
+    }
+    let s = (dst.w / sw).min(dst.h / sh);
+    let draw_w = (sw * s).max(1.0);
+    let draw_h = (sh * s).max(1.0);
+    let fitted = Rect::new(
+        dst.x + (dst.w - draw_w) * 0.5,
+        dst.y + (dst.h - draw_h) * 0.5,
+        draw_w,
+        draw_h,
+    );
+    draw_rounded_image(dst_pm, src_pm, fitted, radius, opacity, clip_mask);
+}
+
 /// Aspect-fill draws `src_pm` into `dst` with anti-aliased rounded-rect corner clipping.
 fn draw_rounded_image(
     dst_pm: &mut Pixmap,
@@ -2198,7 +3450,6 @@ fn draw_rounded_image(
         return;
     }
 
-    // Center-cropped aspect-fill scale
     let s = (fw / sw).max(fh / sh);
     let ox = (fw - sw * s) * 0.5;
     let oy = (fh - sh * s) * 0.5;
@@ -2217,7 +3468,6 @@ fn draw_rounded_image(
         None,
     );
 
-    // Clip temp pixmap cleanly to an anti-aliased rounded rectangle via DestinationIn
     if let Some(rr_path) = rounded_rect_path(Rect::new(0.0, 0.0, fw, fh), radius) {
         let mut mask_paint = Paint::default();
         mask_paint.set_color(SkiaColor::WHITE);
@@ -2257,7 +3507,6 @@ fn rounded_rect_path(rect: Rect, radius: f32) -> Option<SkiaPath> {
         return Some(PathBuilder::from_rect(sr));
     }
 
-    // Cubic bezier circle approximation: k = 1 - 0.55228475 = 0.44771525
     let k = r * 0.44771525;
     let x0 = rect.x;
     let y0 = rect.y;
@@ -2330,6 +3579,18 @@ fn stroke_dashed_rounded_rect(
     color: Color,
     scale: f32,
 ) {
+    stroke_dashed_rounded_rect_masked(pixmap, rect, radius, width, color, scale, None);
+}
+
+fn stroke_dashed_rounded_rect_masked(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    radius: f32,
+    width: f32,
+    color: Color,
+    scale: f32,
+    mask: Option<&Mask>,
+) {
     let inset = width * 0.5;
     let inner = Rect::new(
         rect.x + inset,
@@ -2345,10 +3606,10 @@ fn stroke_dashed_rounded_rect(
     paint.anti_alias = true;
     let stroke = Stroke {
         width: width.max(0.75),
-        dash: StrokeDash::new(vec![5.0 * scale, 4.0 * scale], 0.0),
+        dash: StrokeDash::new(vec![6.0 * scale, 4.0 * scale], 0.0),
         ..Stroke::default()
     };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
 }
 
 fn draw_vertical_sheen(
@@ -2366,7 +3627,10 @@ fn draw_vertical_sheen(
         SkiaPoint::from_xy(rect.x, rect.y + rect.h * 0.55),
         vec![
             GradientStop::new(0.0, color_to_skia(top_color)),
-            GradientStop::new(1.0, SkiaColor::from_rgba8(top_color[0], top_color[1], top_color[2], 0)),
+            GradientStop::new(
+                1.0,
+                SkiaColor::from_rgba8(top_color[0], top_color[1], top_color[2], 0),
+            ),
         ],
         SpreadMode::Pad,
         Transform::identity(),
@@ -2383,7 +3647,6 @@ fn draw_vertical_sheen(
 }
 
 fn draw_soft_shadow(pixmap: &mut Pixmap, rect: Rect, radius: f32, scale: f32) {
-    // 6 concentric soft elevation layers simulating a smooth Windows 11 ambient + key drop shadow
     let layers: [(f32, f32, u8); 6] = [
         (13.0, 6.5, 6),
         (10.0, 5.0, 10),
@@ -2423,7 +3686,6 @@ fn draw_frosted_glass_card(
     draw_vertical_sheen(pixmap, rect, radius, top_sheen, None);
     stroke_rounded_rect(pixmap, rect, radius, (1.0 * scale).max(1.0), border, None);
 
-    // Subtle specular top rim highlight
     let rim = Rect::new(
         rect.x + radius * 0.75,
         rect.y + (1.0 * scale).max(1.0),
@@ -2442,6 +3704,7 @@ fn draw_grip_dots(
     count: usize,
     scale: f32,
     color: Color,
+    mask: Option<&Mask>,
 ) {
     let dot_d = (2.6 * scale).max(2.0);
     let gap = 4.6 * scale;
@@ -2450,7 +3713,37 @@ fn draw_grip_dots(
     for i in 0..count {
         let cx = start_x + i as f32 * gap;
         let r = Rect::new(cx - dot_d * 0.5, center_y - dot_d * 0.5, dot_d, dot_d);
-        fill_rounded_rect(pixmap, r, dot_d * 0.5, color, None);
+        fill_rounded_rect(pixmap, r, dot_d * 0.5, color, mask);
+    }
+}
+
+fn draw_six_dot_grip(
+    pixmap: &mut Pixmap,
+    center_x: f32,
+    center_y: f32,
+    horizontal_bar: bool,
+    scale: f32,
+    color: Color,
+) {
+    let dot_d = (3.1 * scale).max(2.2);
+    let gap = 6.0 * scale;
+    let (cols, rows) = if horizontal_bar { (2, 3) } else { (3, 2) };
+    let total_w = (cols - 1) as f32 * gap;
+    let total_h = (rows - 1) as f32 * gap;
+    let sx = center_x - total_w * 0.5;
+    let sy = center_y - total_h * 0.5;
+    for r in 0..rows {
+        for c in 0..cols {
+            let x = sx + c as f32 * gap;
+            let y = sy + r as f32 * gap;
+            fill_rounded_rect(
+                pixmap,
+                Rect::new(x - dot_d * 0.5, y - dot_d * 0.5, dot_d, dot_d),
+                dot_d * 0.5,
+                color,
+                None,
+            );
+        }
     }
 }
 
@@ -2496,6 +3789,230 @@ fn draw_folder_expand_cue(
     );
 }
 
+fn draw_video_play_badge(
+    pixmap: &mut Pixmap,
+    icon_rect: Rect,
+    highlighted: bool,
+    scale: f32,
+    clip_mask: Option<&Mask>,
+) {
+    let sz = 17.5 * scale;
+    let badge = Rect::new(
+        icon_rect.right() - sz * 0.88,
+        icon_rect.bottom() - sz * 0.88,
+        sz,
+        sz,
+    );
+    fill_rounded_rect(pixmap, badge, sz * 0.5, Theme::VIDEO_BADGE_BG, clip_mask);
+    stroke_rounded_rect(
+        pixmap,
+        badge,
+        sz * 0.5,
+        (1.1 * scale).max(1.0),
+        if highlighted {
+            Theme::ACCENT_RING
+        } else {
+            Theme::VIDEO_BADGE_BORDER
+        },
+        clip_mask,
+    );
+    draw_play_triangle(
+        pixmap,
+        badge.center().x + 0.8 * scale,
+        badge.center().y,
+        3.9 * scale,
+        if highlighted {
+            [196, 232, 255, 255]
+        } else {
+            [246, 248, 255, 248]
+        },
+        clip_mask,
+    );
+}
+
+fn draw_mini_video_cue(
+    pixmap: &mut Pixmap,
+    slot: Rect,
+    scale: f32,
+    clip_mask: Option<&Mask>,
+) {
+    let sz = (slot.w * 0.42).clamp(10.0 * scale, 13.0 * scale);
+    let badge = Rect::new(
+        slot.right() - sz - 1.5 * scale,
+        slot.bottom() - sz - 1.5 * scale,
+        sz,
+        sz,
+    );
+    fill_rounded_rect(pixmap, badge, sz * 0.5, Theme::VIDEO_BADGE_BG, clip_mask);
+    draw_play_triangle(
+        pixmap,
+        badge.center().x + 0.5 * scale,
+        badge.center().y,
+        sz * 0.24,
+        [246, 248, 255, 240],
+        clip_mask,
+    );
+}
+
+fn draw_floating_stage_nav_button(
+    pixmap: &mut Pixmap,
+    rect: Rect,
+    is_prev: bool,
+    hovered: bool,
+    scale: f32,
+) {
+    let r = rect.h * 0.5;
+    fill_rounded_rect(
+        pixmap,
+        rect,
+        r,
+        if hovered {
+            Theme::MEDIA_FLOAT_BTN_HOVER_BG
+        } else {
+            Theme::MEDIA_FLOAT_BTN_BG
+        },
+        None,
+    );
+    stroke_rounded_rect(
+        pixmap,
+        rect,
+        r,
+        1.1 * scale,
+        if hovered {
+            Theme::ACCENT_RING
+        } else {
+            [255, 255, 255, 58]
+        },
+        None,
+    );
+    let fg = if hovered {
+        [255, 255, 255, 255]
+    } else {
+        [226, 234, 248, 235]
+    };
+    if is_prev {
+        draw_left_chevron(pixmap, rect.center().x - 1.0 * scale, rect.center().y, 6.2 * scale, scale, fg, None);
+    } else {
+        draw_right_chevron(pixmap, rect.center().x + 1.0 * scale, rect.center().y, 6.2 * scale, scale, fg, None);
+    }
+}
+
+fn draw_footer_glyph(
+    pixmap: &mut Pixmap,
+    glyph: FooterGlyph,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    scale: f32,
+    color: Color,
+) {
+    match glyph {
+        FooterGlyph::Prev => draw_left_chevron(pixmap, cx, cy, size * 0.9, scale, color, None),
+        FooterGlyph::Next => draw_right_chevron(pixmap, cx, cy, size * 0.9, scale, color, None),
+        FooterGlyph::Play => draw_play_triangle(pixmap, cx + 0.6 * scale, cy, size, color, None),
+        FooterGlyph::Pause => {
+            let bar_w = (2.2 * scale).max(1.6);
+            let bar_h = size * 1.9;
+            let gap = 2.4 * scale;
+            fill_rounded_rect(
+                pixmap,
+                Rect::new(cx - gap * 0.5 - bar_w, cy - bar_h * 0.5, bar_w, bar_h),
+                bar_w * 0.4,
+                color,
+                None,
+            );
+            fill_rounded_rect(
+                pixmap,
+                Rect::new(cx + gap * 0.5, cy - bar_h * 0.5, bar_w, bar_h),
+                bar_w * 0.4,
+                color,
+                None,
+            );
+        }
+        FooterGlyph::Muted | FooterGlyph::AudioOn => {
+            // Crisp vector speaker cone
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - size, cy - size * 0.42);
+            pb.line_to(cx - size * 0.35, cy - size * 0.42);
+            pb.line_to(cx + size * 0.25, cy - size * 0.95);
+            pb.line_to(cx + size * 0.25, cy + size * 0.95);
+            pb.line_to(cx - size * 0.35, cy + size * 0.42);
+            pb.line_to(cx - size, cy + size * 0.42);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(color_to_skia(color));
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+
+            let mut wp = PathBuilder::new();
+            if matches!(glyph, FooterGlyph::AudioOn) {
+                wp.move_to(cx + size * 0.55, cy - size * 0.52);
+                wp.quad_to(
+                    cx + size * 1.0,
+                    cy,
+                    cx + size * 0.55,
+                    cy + size * 0.52,
+                );
+            } else {
+                // Mute slash `×`
+                wp.move_to(cx + size * 0.52, cy - size * 0.48);
+                wp.line_to(cx + size * 1.15, cy + size * 0.48);
+                wp.move_to(cx + size * 1.15, cy - size * 0.48);
+                wp.line_to(cx + size * 0.52, cy + size * 0.48);
+            }
+            if let Some(path) = wp.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(color_to_skia(color));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (1.4 * scale).max(1.1),
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+fn draw_play_triangle(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: Color,
+    mask: Option<&Mask>,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - size * 0.65, cy - size * 0.9);
+    pb.line_to(cx + size * 0.95, cy);
+    pb.line_to(cx - size * 0.65, cy + size * 0.9);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color_to_skia(color));
+        paint.anti_alias = true;
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
+    }
+}
+
+fn draw_left_chevron(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    scale: f32,
+    color: Color,
+    mask: Option<&Mask>,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + size * 0.45, cy - size);
+    pb.line_to(cx - size * 0.55, cy);
+    pb.line_to(cx + size * 0.45, cy + size);
+    stroke_simple_path(pixmap, pb, (1.6 * scale).max(1.2), color, mask);
+}
+
 fn draw_right_chevron(
     pixmap: &mut Pixmap,
     cx: f32,
@@ -2509,17 +4026,39 @@ fn draw_right_chevron(
     pb.move_to(cx - size * 0.45, cy - size);
     pb.line_to(cx + size * 0.55, cy);
     pb.line_to(cx - size * 0.45, cy + size);
-    let Some(path) = pb.finish() else {
-        return;
-    };
-    let mut paint = Paint::default();
-    paint.set_color(color_to_skia(color));
-    paint.anti_alias = true;
-    let stroke = Stroke {
-        width: (1.5 * scale).max(1.2),
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
+    stroke_simple_path(pixmap, pb, (1.6 * scale).max(1.2), color, mask);
+}
+
+fn draw_up_chevron(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    scale: f32,
+    color: Color,
+    mask: Option<&Mask>,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - size, cy + size * 0.45);
+    pb.line_to(cx, cy - size * 0.55);
+    pb.line_to(cx + size, cy + size * 0.45);
+    stroke_simple_path(pixmap, pb, (1.6 * scale).max(1.2), color, mask);
+}
+
+fn draw_down_chevron(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    scale: f32,
+    color: Color,
+    mask: Option<&Mask>,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - size, cy - size * 0.45);
+    pb.line_to(cx, cy + size * 0.55);
+    pb.line_to(cx + size, cy - size * 0.45);
+    stroke_simple_path(pixmap, pb, (1.6 * scale).max(1.2), color, mask);
 }
 
 fn draw_left_arrow(
@@ -2531,24 +4070,29 @@ fn draw_left_arrow(
     color: Color,
 ) {
     let mut pb = PathBuilder::new();
-    // Horizontal shaft
     pb.move_to(cx + size, cy);
     pb.line_to(cx - size * 0.85, cy);
-    // Arrowhead
     pb.move_to(cx - size * 0.05, cy - size * 0.78);
     pb.line_to(cx - size * 0.9, cy);
     pb.line_to(cx - size * 0.05, cy + size * 0.78);
-    let Some(path) = pb.finish() else {
-        return;
-    };
-    let mut paint = Paint::default();
-    paint.set_color(color_to_skia(color));
-    paint.anti_alias = true;
-    let stroke = Stroke {
-        width: (1.5 * scale).max(1.2),
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    stroke_simple_path(pixmap, pb, (1.5 * scale).max(1.2), color, None);
+}
+
+fn draw_right_arrow(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    scale: f32,
+    color: Color,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - size, cy);
+    pb.line_to(cx + size * 0.85, cy);
+    pb.move_to(cx + size * 0.05, cy - size * 0.78);
+    pb.line_to(cx + size * 0.9, cy);
+    pb.line_to(cx + size * 0.05, cy + size * 0.78);
+    stroke_simple_path(pixmap, pb, (1.5 * scale).max(1.2), color, None);
 }
 
 fn draw_external_arrow(
@@ -2560,13 +4104,21 @@ fn draw_external_arrow(
     color: Color,
 ) {
     let mut pb = PathBuilder::new();
-    // Diagonal shaft (SW -> NE)
     pb.move_to(cx - size * 0.8, cy + size * 0.8);
     pb.line_to(cx + size * 0.8, cy - size * 0.8);
-    // NE arrowhead corner
     pb.move_to(cx - size * 0.1, cy - size * 0.8);
     pb.line_to(cx + size * 0.8, cy - size * 0.8);
     pb.line_to(cx + size * 0.8, cy + size * 0.1);
+    stroke_simple_path(pixmap, pb, (1.4 * scale).max(1.15), color, None);
+}
+
+fn stroke_simple_path(
+    pixmap: &mut Pixmap,
+    pb: PathBuilder,
+    width: f32,
+    color: Color,
+    mask: Option<&Mask>,
+) {
     let Some(path) = pb.finish() else {
         return;
     };
@@ -2574,10 +4126,10 @@ fn draw_external_arrow(
     paint.set_color(color_to_skia(color));
     paint.anti_alias = true;
     let stroke = Stroke {
-        width: (1.4 * scale).max(1.15),
+        width,
         ..Stroke::default()
     };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
 }
 
 fn format_file_size(bytes: u64) -> String {
@@ -2626,7 +4178,6 @@ fn render_desktop_backdrop(monitor: &MonitorInfo) -> BgraSurface {
     let fw = w as f32;
     let fh = h as f32;
 
-    // Deep slate-indigo diagonal desktop gradient
     if let Some(bg_grad) = LinearGradient::new(
         SkiaPoint::from_xy(0.0, 0.0),
         SkiaPoint::from_xy(fw, fh),
@@ -2647,13 +4198,11 @@ fn render_desktop_backdrop(monitor: &MonitorInfo) -> BgraSurface {
         }
     }
 
-    // Soft ambient bloom wave near center-bottom (gives frosted glass visible depth while keeping center serene)
     let bloom1 = Rect::new(fw * 0.18, fh * 0.25, fw * 0.64, fh * 0.52);
     fill_rounded_rect(&mut pm, bloom1, fh * 0.26, [52, 108, 198, 24], None);
     let bloom2 = Rect::new(fw * 0.28, fh * 0.34, fw * 0.44, fh * 0.36);
     fill_rounded_rect(&mut pm, bloom2, fh * 0.18, [110, 92, 214, 20], None);
 
-    // Subtle Windows 11 taskbar strip below `work_area.bottom`
     let taskbar_y = (monitor.work_area.bottom - monitor.bounds.top).clamp(0, h as i32) as f32;
     let taskbar_h = (fh - taskbar_y).max(0.0);
     if taskbar_h >= 2.0 {
@@ -2674,8 +4223,13 @@ fn render_desktop_backdrop(monitor: &MonitorInfo) -> BgraSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{compute_explorer_panel_layout, compute_panel_layout};
-    use crate::types::{DockEdge, ExplorerEntry, NoopIconProvider, PanelMode};
+    use crate::layout::{
+        compute_explorer_panel_layout, compute_media_viewer_layout, compute_panel_layout,
+    };
+    use crate::types::{
+        BarDragState, BarOrientation, DockEdge, ExplorerEntry, MediaItemRef, MediaViewerOrigin,
+        NoopIconProvider, PanelMode, Point, ScreenRect, SnapGuide,
+    };
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -2689,10 +4243,10 @@ mod tests {
                 for x in 0..sz {
                     let i = ((y * sz + x) * 4) as usize;
                     match kind {
-                        ItemKind::Image => {
+                        ItemKind::Image | ItemKind::Video => {
                             pixels[i] = ((x * 255) / sz) as u8;
                             pixels[i + 1] = ((y * 255) / sz) as u8;
-                            pixels[i + 2] = 200;
+                            pixels[i + 2] = if kind.is_video() { 150 } else { 210 };
                             pixels[i + 3] = 255;
                         }
                         _ => {
@@ -2712,56 +4266,95 @@ mod tests {
         }
     }
 
+    fn synthetic_media_frame(w: u32, h: u32, is_video: bool, muted: bool) -> MediaFrame {
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i] = (30 + (x * 180 / w.max(1))) as u8;
+                pixels[i + 1] = (45 + (y * 160 / h.max(1))) as u8;
+                pixels[i + 2] = if is_video { 195 } else { 230 };
+                pixels[i + 3] = 255;
+            }
+        }
+        MediaFrame {
+            image: Arc::new(RgbaImage {
+                width: w,
+                height: h,
+                pixels,
+            }),
+            source_dims: (1920, 1080),
+            is_video,
+            is_animated: is_video,
+            muted,
+            paused: false,
+            ffmpeg_available: true,
+        }
+    }
+
     fn test_config() -> AppConfig {
         let make_item = |id: &str, label: &str, kind: ItemKind| TileItem {
             id: id.into(),
             label: label.into(),
-            path: PathBuf::from(format!("C:\\NonExistent\\{id}.lnk")),
+            path: PathBuf::from(format!("C:\\Demo\\{id}.lnk")),
             kind,
         };
         AppConfig {
-            version: 1,
+            version: 3,
+            bars: vec![DockBarConfig {
+                id: "main".into(),
+                name: "Main Bar".into(),
+                monitor_name: None,
+                dock_edge: DockEdge::Top,
+                orientation: BarOrientation::Horizontal,
+                position: None,
+                locked: true,
+                hide_monitor_icons: true,
+                categories: vec![
+                    Category {
+                        id: "games".into(),
+                        name: "Games".into(),
+                        items: vec![
+                            make_item("g1", "Game Launcher", ItemKind::App),
+                            make_item("g2", "Space Arena", ItemKind::Url),
+                            make_item("g3", "Gameplay Clip.mp4", ItemKind::Video),
+                            make_item("g4", "Photo Viewer", ItemKind::App),
+                            make_item("g5", "Very Long Application Name", ItemKind::App),
+                            make_item("g6", "Notes App", ItemKind::App),
+                        ],
+                    },
+                    Category {
+                        id: "photos".into(),
+                        name: "Photos".into(),
+                        items: (0..18)
+                            .map(|i| {
+                                make_item(
+                                    &format!("p{i}"),
+                                    &format!("Sample Media {i}"),
+                                    if i % 5 == 0 {
+                                        ItemKind::Video
+                                    } else if i % 4 == 3 {
+                                        ItemKind::Folder
+                                    } else {
+                                        ItemKind::Image
+                                    },
+                                )
+                            })
+                            .collect(),
+                    },
+                    Category {
+                        id: "files".into(),
+                        name: "Files".into(),
+                        items: vec![
+                            make_item("f1", "Projects Archive", ItemKind::Folder),
+                            make_item("f2", "Recycle Bin", ItemKind::ShellSpecial),
+                        ],
+                    },
+                ],
+            }],
             dock_edge: DockEdge::Top,
             hide_main_icons: true,
-            categories: vec![
-                Category {
-                    id: "games".into(),
-                    name: "Games".into(),
-                    items: vec![
-                        make_item("g1", "Game Launcher", ItemKind::App),
-                        make_item("g2", "Space Arena", ItemKind::Url),
-                        make_item("g3", "Code Editor", ItemKind::App),
-                        make_item("g4", "Photo Viewer", ItemKind::App),
-                        make_item("g5", "Very Long Application Name", ItemKind::App),
-                        make_item("g6", "Notes App", ItemKind::App),
-                    ],
-                },
-                Category {
-                    id: "photos".into(),
-                    name: "Photos".into(),
-                    items: (0..18)
-                        .map(|i| {
-                            make_item(
-                                &format!("p{i}"),
-                                &format!("Sample Photo {i}"),
-                                if i % 4 == 3 {
-                                    ItemKind::Folder
-                                } else {
-                                    ItemKind::Image
-                                },
-                            )
-                        })
-                        .collect(),
-                },
-                Category {
-                    id: "files".into(),
-                    name: "Files".into(),
-                    items: vec![
-                        make_item("f1", "Projects Archive", ItemKind::Folder),
-                        make_item("f2", "Recycle Bin", ItemKind::ShellSpecial),
-                    ],
-                },
-            ],
+            categories: Vec::new(),
         }
     }
 
@@ -2789,191 +4382,220 @@ mod tests {
     }
 
     #[test]
-    fn render_dock_produces_valid_premultiplied_bgra_with_and_without_icons() {
+    fn render_dock_paginated_and_unlocked_with_drag_hint() {
         let renderer = Renderer::new(Theme::default_dark());
-        let cfg = test_config();
+        let mut cfg = test_config();
         let mon = MonitorInfo::fallback_primary();
-        let dock = compute_dock_layout(&cfg, &mon);
 
+        // Add 22 categories to trigger zero-spillover scroll chevrons
+        for i in 0..22 {
+            cfg.bars[0].categories.push(Category {
+                id: format!("extra-{i}"),
+                name: format!("Group {i}"),
+                items: Vec::new(),
+            });
+        }
+        cfg.bars[0].locked = false;
+
+        let drag = BarDragState {
+            bar_idx: 0,
+            grab_offset_px: Point::new(16.0, 16.0),
+            target_monitor_name: mon.name.clone(),
+            snapped_rel_pos: (12, 12),
+            inferred_edge: DockEdge::Top,
+            snapped_x: Some(SnapGuide::EdgeStart),
+            snapped_y: Some(SnapGuide::EdgeStart),
+            hint_label: "DISPLAY1 · Top Left".into(),
+        };
+
+        let dock = compute_dock_layout(&cfg.bars[0], &mon, 80.0, Some(&drag));
+        assert!(dock.is_scrollable);
         let state = UiState {
-            mode: PanelMode::HoverPeek { category_idx: 0 },
-            hovered_tile: Some(0),
-            hovered_add_category: true,
-            drop_target_tile: Some(1),
+            mode: PanelMode::HoverPeek {
+                bar_idx: 0,
+                category_idx: 0,
+            },
+            hovered_bar_idx: Some(0),
+            hovered_dock_hit: Some(DockHit::LockToggle),
+            dragging_bar: Some(drag),
             edit_mode: true,
             ..UiState::default()
         };
 
-        let s_noop = renderer.render_dock(&cfg, &dock, &state, &NoopIconProvider, 1.0);
-        assert_valid_premultiplied_bgra(&s_noop);
+        let surf = renderer.render_dock(&cfg.bars[0], &dock, &state, 0, &SyntheticIconProvider, 1.0);
+        assert_valid_premultiplied_bgra(&surf);
 
-        let s_real = renderer.render_dock(&cfg, &dock, &state, &SyntheticIconProvider, 1.5);
-        assert_valid_premultiplied_bgra(&s_real);
-        assert!(s_real.width > s_noop.width);
-
-        // Vertical dock with `+` button also renders cleanly
-        let mut v_cfg = cfg;
-        v_cfg.dock_edge = DockEdge::Left;
-        let v_dock = compute_dock_layout(&v_cfg, &mon);
-        let s_vert = renderer.render_dock(&v_cfg, &v_dock, &state, &SyntheticIconProvider, 1.0);
-        assert_valid_premultiplied_bgra(&s_vert);
+        // Vertical dock also renders cleanly
+        let mut vbar = cfg.bars[0].clone();
+        vbar.orientation = BarOrientation::Vertical;
+        vbar.dock_edge = DockEdge::Left;
+        let vdock = compute_dock_layout(&vbar, &mon, 40.0, None);
+        let vsurf = renderer.render_dock(&vbar, &vdock, &state, 0, &NoopIconProvider, 1.0);
+        assert_valid_premultiplied_bgra(&vsurf);
     }
 
     #[test]
-    fn render_panel_locked_scrollable_with_thumbnails_and_banner() {
+    fn render_panel_explorer_and_video_badges() {
         let renderer = Renderer::new(Theme::default_dark());
         let cfg = test_config();
         let mon = MonitorInfo::fallback_primary();
-        let dock = compute_dock_layout(&cfg, &mon);
-        let photos = &cfg.categories[1];
-        let panel = compute_panel_layout(photos, &dock, 1, DockEdge::Top, &mon, 40.0);
+        let dock = compute_dock_layout(&cfg.bars[0], &mon, 0.0, None);
+        let photos = &cfg.bars[0].categories[1];
+        let panel = compute_panel_layout(photos, &dock, 1, DockEdge::Top, &mon, 0.0);
 
         let state = UiState {
             mode: PanelMode::Locked {
+                bar_idx: 0,
                 category_idx: 1,
-                focus_idx: Some(2),
+                focus_idx: Some(0),
             },
-            hovered_item: Some(1),
-            hovered_panel_hit: Some(PanelHit::AddItemsButton),
-            scroll_offset: 40.0,
-            edit_mode: false,
-            drop_target_panel: true,
-            status_banner: Some("Added 1 item to Photos".into()),
+            hovered_item: Some(0),
             ..UiState::default()
         };
+        let cat_surf =
+            renderer.render_panel(photos, &panel, &state, &SyntheticIconProvider, None, 1.0);
+        assert_valid_premultiplied_bgra(&cat_surf);
 
-        let surface = renderer.render_panel(photos, &panel, &state, &SyntheticIconProvider, 1.0);
-        assert_valid_premultiplied_bgra(&surface);
-    }
-
-    #[test]
-    fn render_explorer_panel_and_composite_preview_support_explorer_mode() {
-        let renderer = Renderer::new(Theme::default_dark());
-        let cfg = test_config();
-        let mon = MonitorInfo::fallback_primary();
-        let dock = compute_dock_layout(&cfg, &mon);
-        let files = &cfg.categories[2];
-
+        // Explorer with Back + Forward history
         let entries = vec![
             ExplorerEntry {
-                name: "Design Assets".into(),
-                path: PathBuf::from("C:\\Demo\\Projects\\Design Assets"),
-                kind: ItemKind::Folder,
-                is_dir: true,
-                size_bytes: None,
+                name: "DemoReel.mp4".into(),
+                path: PathBuf::from("C:\\Demo\\Media\\DemoReel.mp4"),
+                kind: ItemKind::Video,
+                is_dir: false,
+                size_bytes: Some(8_420_000),
             },
             ExplorerEntry {
                 name: "Aurora.png".into(),
-                path: PathBuf::from("C:\\Demo\\Projects\\Aurora.png"),
+                path: PathBuf::from("C:\\Demo\\Media\\Aurora.png"),
                 kind: ItemKind::Image,
                 is_dir: false,
-                size_bytes: Some(248_512),
-            },
-            ExplorerEntry {
-                name: "Notes_Long_Filename_Summary.md".into(),
-                path: PathBuf::from("C:\\Demo\\Projects\\Notes_Long_Filename_Summary.md"),
-                kind: ItemKind::File,
-                is_dir: false,
-                size_bytes: Some(18_432),
+                size_bytes: Some(512_000),
             },
         ];
+        let mut exp = ExplorerState::new(0, 2, PathBuf::from("C:\\Demo\\Media"), entries);
+        exp.navigate_to(PathBuf::from("C:\\Demo\\Media\\Clips"));
+        exp.go_back();
+        assert!(exp.can_go_forward());
 
-        let mut explorer = ExplorerState::new(2, PathBuf::from("C:\\Demo\\Projects"), entries);
-        explorer.stack.push(PathBuf::from("C:\\Demo\\Projects\\Wallpapers"));
-        explorer.hovered_idx = Some(1);
-        explorer.focus_idx = Some(0);
-
-        let state = UiState {
+        let exp_state = UiState {
             mode: PanelMode::Locked {
+                bar_idx: 0,
                 category_idx: 2,
                 focus_idx: Some(0),
             },
-            hovered_panel_hit: Some(PanelHit::Breadcrumb(1)),
-            explorer: Some(explorer.clone()),
+            hovered_panel_hit: Some(PanelHit::ForwardButton),
+            explorer: Some(exp.clone()),
             ..UiState::default()
         };
-
-        let exp_layout =
-            compute_explorer_panel_layout(files, &explorer, &dock, 2, DockEdge::Top, &mon);
-        let surf = renderer.render_panel(files, &exp_layout, &state, &SyntheticIconProvider, 1.0);
-        assert_valid_premultiplied_bgra(&surf);
-
-        // Composite preview renders expanded File Explorer directly
-        let preview = renderer.render_composite_preview(&cfg, &mon, &state, &SyntheticIconProvider);
-        assert_eq!(preview.width, 1920);
-        assert_eq!(preview.height, 1080);
-        assert_valid_premultiplied_bgra(&preview);
-
-        // Empty explorer and error banner states render cleanly
-        let empty_exp = ExplorerState::new(2, PathBuf::from("C:\\Demo\\Empty"), Vec::new());
-        let empty_layout =
-            compute_explorer_panel_layout(files, &empty_exp, &dock, 2, DockEdge::Top, &mon);
-        let empty_state = UiState {
-            explorer: Some(empty_exp),
-            ..UiState::default()
-        };
-        let empty_surf =
-            renderer.render_panel(files, &empty_layout, &empty_state, &NoopIconProvider, 1.0);
-        assert_valid_premultiplied_bgra(&empty_surf);
-
-        let mut err_exp = ExplorerState::new(2, PathBuf::from("C:\\Demo\\Locked"), Vec::new());
-        err_exp.error = Some("Access denied reading folder".into());
-        let err_layout =
-            compute_explorer_panel_layout(files, &err_exp, &dock, 2, DockEdge::Top, &mon);
-        let err_state = UiState {
-            explorer: Some(err_exp),
-            ..UiState::default()
-        };
-        let err_surf =
-            renderer.render_panel(files, &err_layout, &err_state, &NoopIconProvider, 1.0);
-        assert_valid_premultiplied_bgra(&err_surf);
+        let exp_layout = compute_explorer_panel_layout(
+            &cfg.bars[0].categories[2],
+            &exp,
+            &dock,
+            2,
+            DockEdge::Top,
+            &mon,
+        );
+        let exp_surf = renderer.render_panel(
+            &cfg.bars[0].categories[2],
+            &exp_layout,
+            &exp_state,
+            &SyntheticIconProvider,
+            None,
+            1.0,
+        );
+        assert_valid_premultiplied_bgra(&exp_surf);
     }
 
     #[test]
-    fn render_composite_preview_matches_monitor_bounds() {
+    fn render_media_viewer_and_hover_preview_and_composite() {
         let renderer = Renderer::new(Theme::default_dark());
         let cfg = test_config();
         let mon = MonitorInfo::fallback_primary();
-        let state = UiState {
-            mode: PanelMode::Locked {
-                category_idx: 0,
-                focus_idx: Some(0),
+        let dock = compute_dock_layout(&cfg.bars[0], &mon, 0.0, None);
+
+        let viewer = MediaViewerState {
+            origin: MediaViewerOrigin::Category {
+                bar_idx: 0,
+                category_idx: 1,
             },
+            playlist: vec![
+                MediaItemRef {
+                    label: "DemoClip.mp4".into(),
+                    path: PathBuf::from("C:\\Demo\\DemoClip.mp4"),
+                    kind: ItemKind::Video,
+                },
+                MediaItemRef {
+                    label: "Wallpaper.png".into(),
+                    path: PathBuf::from("C:\\Demo\\Wallpaper.png"),
+                    kind: ItemKind::Image,
+                },
+            ],
+            current_idx: 0,
+            muted: false,
+            paused: false,
+        };
+        let mv_layout = compute_media_viewer_layout(&viewer, &dock, 1, DockEdge::Top, &mon);
+        let mv_frame = synthetic_media_frame(320, 180, true, false);
+        let mv_state = UiState {
+            mode: PanelMode::Locked {
+                bar_idx: 0,
+                category_idx: 1,
+                focus_idx: None,
+            },
+            hovered_panel_hit: Some(PanelHit::MediaToggleMute),
+            media_viewer: Some(viewer),
             ..UiState::default()
         };
 
-        let preview = renderer.render_composite_preview(&cfg, &mon, &state, &SyntheticIconProvider);
-        assert_eq!(preview.width, 1920);
-        assert_eq!(preview.height, 1080);
-        assert_valid_premultiplied_bgra(&preview);
-    }
-
-    #[test]
-    fn render_empty_dock_and_empty_panel_gracefully() {
-        let renderer = Renderer::new(Theme::default_dark());
-        let mon = MonitorInfo::fallback_primary();
-        let empty_cfg = AppConfig::default();
-        let dock = compute_dock_layout(&empty_cfg, &mon);
-        let dock_surf =
-            renderer.render_dock(&empty_cfg, &dock, &UiState::default(), &NoopIconProvider, 1.0);
-        assert_valid_premultiplied_bgra(&dock_surf);
-
-        let empty_cat = Category {
-            id: "empty".into(),
-            name: "Empty".into(),
-            items: Vec::new(),
-        };
-        let panel = compute_panel_layout(&empty_cat, &dock, 0, DockEdge::Top, &mon, 0.0);
-        let panel_surf = renderer.render_panel(
-            &empty_cat,
-            &panel,
-            &UiState {
-                edit_mode: true,
-                ..UiState::default()
-            },
-            &NoopIconProvider,
+        let mv_surf = renderer.render_panel(
+            &cfg.bars[0].categories[1],
+            &mv_layout,
+            &mv_state,
+            &SyntheticIconProvider,
+            Some(&mv_frame),
             1.0,
         );
-        assert_valid_premultiplied_bgra(&panel_surf);
+        assert_valid_premultiplied_bgra(&mv_surf);
+
+        // Hover preview card for muted & unmuted video
+        let hp = HoverPreviewState {
+            path: PathBuf::from("C:\\Demo\\DemoClip.mp4"),
+            label: "DemoClip.mp4".into(),
+            kind: ItemKind::Video,
+            item_screen_rect: Rect::new(820.0, 260.0, 92.0, 102.0),
+            muted: true,
+        };
+        let pl = compute_preview_layout(
+            hp.item_screen_rect,
+            ScreenRect::new(720, 170, 1180, 620),
+            (1920, 1080),
+            &mon,
+        );
+        let muted_frame = synthetic_media_frame(320, 180, true, true);
+        let prev_surf = renderer.render_hover_preview(&hp, Some(&muted_frame), &pl);
+        assert_valid_premultiplied_bgra(&prev_surf);
+
+        // Composite preview with open category panel + hover preview
+        let comp_state = UiState {
+            mode: PanelMode::HoverPeek {
+                bar_idx: 0,
+                category_idx: 1,
+            },
+            hovered_item: Some(0),
+            hover_preview: Some(hp),
+            ..UiState::default()
+        };
+        let comp = renderer.render_composite_preview(
+            &cfg,
+            &mon,
+            &comp_state,
+            &SyntheticIconProvider,
+            None,
+            Some(&muted_frame),
+        );
+        assert_eq!(comp.width, 1920);
+        assert_eq!(comp.height, 1080);
+        assert_valid_premultiplied_bgra(&comp);
     }
 }

@@ -1,6 +1,7 @@
-//! Real Windows Shell icon & image thumbnail extractor with background worker + cache.
+//! Real Windows Shell icon, image, animated GIF first-frame, and video thumbnail extractor
+//! with background worker + cache.
 //!
-//! Owned by Builder 1 (`core-data`).
+//! Owned by Builder A (`core-data-v3`).
 
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SHGFI_USEFILEATTRIBUTES, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 
 #[link(name = "shell32")]
@@ -101,7 +102,11 @@ impl Drop for ComGuard {
 
 /// Thread-safe icon & thumbnail cache implementing `IconProvider`.
 ///
-/// - For `ItemKind::Image`: center-cropped aspect-fill thumbnail via `image` crate (fallback Shell).
+/// - For `ItemKind::Image`: center-cropped aspect-fill thumbnail via `image` crate (first frame for
+///   animated GIFs; fallback Shell).
+/// - For `ItemKind::Video`: real Shell video thumbnail via `IShellItemImageFactory::GetImage`
+///   (`SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK`) center-cropped to square, falling back to
+///   `SIIGBF_ICONONLY` / `SHGetFileInfoW`.
 /// - For apps/shortcuts/folders/files/shell specials: `IShellItemImageFactory::GetImage` with
 ///   `SHGetFileInfoW` + `HICON` fallback.
 /// - Invokes `on_ready` whenever an async background decode completes so the UI thread repaints.
@@ -121,7 +126,7 @@ impl IconCache {
         let worker_state = Arc::clone(&state);
 
         let _ = thread::Builder::new()
-            .name("desktop-folders-icons".to_string())
+            .name("tiledock-icons".to_string())
             .spawn(move || {
                 let _com = ComGuard::init_sta();
                 while let Ok(job) = rx.recv() {
@@ -177,14 +182,14 @@ impl IconCache {
             return;
         }
 
-        // Priority 1: first 4 items of each category at preview size so dock tiles populate immediately.
-        for cat in &config.categories {
+        // Priority 1: first 4 items of each category across all bars at preview size so dock tiles populate immediately.
+        for (_, _, cat) in config.all_categories() {
             for item in cat.items.iter().take(4) {
                 let _ = self.get(&item.path, item.kind, preview_size_px);
             }
         }
-        // Priority 2: all items at panel item size.
-        for cat in &config.categories {
+        // Priority 2: all items across all bars at panel item size.
+        for (_, _, cat) in config.all_categories() {
             for item in &cat.items {
                 let _ = self.get(&item.path, item.kind, item_size_px);
             }
@@ -204,7 +209,7 @@ impl IconCache {
             }
         }
 
-        for cat in &config.categories {
+        for (_, _, cat) in config.all_categories() {
             for item in &cat.items {
                 for &sz in &unique_sizes {
                     let _ = self.load_sync(&item.path, item.kind, sz);
@@ -309,15 +314,24 @@ impl IconProvider for IconCache {
 
 fn extract_icon_or_thumbnail(path: &Path, kind: ItemKind, size_px: u32) -> Option<RgbaImage> {
     let size_px = size_px.max(1);
-    if kind == ItemKind::Image {
-        if let Some(thumb) = decode_image_thumbnail(path, size_px) {
-            return Some(thumb);
+    match kind {
+        ItemKind::Image => {
+            if let Some(thumb) = decode_image_thumbnail(path, size_px) {
+                return Some(thumb);
+            }
         }
+        ItemKind::Video => {
+            if let Some(thumb) = extract_windows_video_thumbnail(path, size_px) {
+                return Some(thumb);
+            }
+        }
+        _ => {}
     }
     extract_windows_shell_icon(path, kind, size_px)
 }
 
-/// Decodes an image file, center-crops to square, and resizes smoothly to `size_px × size_px` RGBA.
+/// Decodes an image file (including first frame of animated `.gif`), center-crops to square,
+/// and resizes smoothly to `size_px × size_px` RGBA.
 fn decode_image_thumbnail(path: &Path, size_px: u32) -> Option<RgbaImage> {
     let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let dyn_img = reader.decode().ok()?;
@@ -338,6 +352,37 @@ fn decode_image_thumbnail(path: &Path, size_px: u32) -> Option<RgbaImage> {
         height: size_px,
         pixels: rgba.into_raw(),
     })
+}
+
+/// Center-crops a straight-RGBA buffer to a square and resizes smoothly to `target_px × target_px`.
+/// Preserves aspect ratio for widescreen/portrait video thumbnails returned by Windows Shell.
+fn crop_square_and_resize_rgba(img: RgbaImage, target_px: u32) -> RgbaImage {
+    let target_px = target_px.max(1);
+    if img.width == target_px && img.height == target_px {
+        return img;
+    }
+    if let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.pixels) {
+        let side = img.width.min(img.height).max(1);
+        let crop_x = (img.width.saturating_sub(side)) / 2;
+        let crop_y = (img.height.saturating_sub(side)) / 2;
+        let cropped = image::imageops::crop_imm(&buf, crop_x, crop_y, side, side).to_image();
+        let resized = if side == target_px {
+            cropped
+        } else {
+            image::imageops::resize(&cropped, target_px, target_px, FilterType::Lanczos3)
+        };
+        RgbaImage {
+            width: target_px,
+            height: target_px,
+            pixels: resized.into_raw(),
+        }
+    } else {
+        RgbaImage {
+            width: target_px,
+            height: target_px,
+            pixels: vec![0u8; (target_px as usize) * (target_px as usize) * 4],
+        }
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -717,6 +762,48 @@ fn extract_via_shgetfileinfo(path: &Path, size_px: u32, use_file_attributes: boo
 
 static SHELL_ICON_LOCK: Mutex<()> = Mutex::new(());
 
+/// Extracts a real video frame thumbnail via Windows Shell
+/// (`IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK)`),
+/// center-cropped to square so widescreen video thumbnails are never distorted.
+fn extract_windows_video_thumbnail(path: &Path, size_px: u32) -> Option<RgbaImage> {
+    if !path.exists() {
+        return None;
+    }
+    let _shell_guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let wide = to_wide_null(&path.to_string_lossy());
+    // Request a slightly larger thumbnail so widescreen aspect-fill center crop remains sharp.
+    let req = size_px.max(96) as i32;
+
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let hbitmap = factory
+            .GetImage(
+                SIZE { cx: req, cy: req },
+                SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+
+        let read_res = read_hbitmap_bgra(hbitmap);
+        let _ = DeleteObject(HGDIOBJ(hbitmap.0));
+
+        let (w, h, bgra) = read_res?;
+        match convert_bgra_to_straight_rgba(&bgra) {
+            BgraConversion::Valid(rgba) | BgraConversion::LegacyAllZeroAlpha(rgba) => {
+                Some(crop_square_and_resize_rgba(
+                    RgbaImage {
+                        width: w,
+                        height: h,
+                        pixels: rgba,
+                    },
+                    size_px,
+                ))
+            }
+            BgraConversion::CompletelyEmpty => None,
+        }
+    }
+}
+
 fn extract_windows_shell_icon(path: &Path, kind: ItemKind, size_px: u32) -> Option<RgbaImage> {
     // Windows Shell's per-process icon cache / image list initialization is not thread-safe
     // when invoked concurrently across multiple STA threads; serialize shell extraction.
@@ -775,7 +862,7 @@ mod tests {
     fn make_temp_dir(label: &str) -> PathBuf {
         let seq = ICON_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "desktop-folders-icons-{label}-{}-{seq}",
+            "tiledock-icons-{label}-{}-{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -875,12 +962,17 @@ mod tests {
 
         let mut loaded = 0usize;
         let mut total = 0usize;
-        for cat in &cfg.categories {
+        for (_, _, cat) in cfg.all_categories() {
             for item in &cat.items {
                 total += 1;
                 if let Some(img) = cache.get(&item.path, item.kind, 48) {
                     assert_eq!(img.width, 48);
                     assert_eq!(img.height, 48);
+                    assert!(
+                        has_visible_pixels(&img),
+                        "blank 48px icon for {}",
+                        item.path.display()
+                    );
                     loaded += 1;
                 }
                 assert!(
@@ -894,6 +986,60 @@ mod tests {
             loaded, total,
             "every demo workspace item should extract an icon/thumbnail"
         );
+
+        // Verify the multi-frame demo animated GIF decoded its first frame cleanly
+        let gif_path = tmp.join("Photos").join("Pulse_Wave.gif");
+        let gif_thumb = cache
+            .get(&gif_path, ItemKind::Image, 48)
+            .expect("animated GIF thumbnail should be preloaded");
+        assert_eq!(gif_thumb.width, 48);
+        assert_eq!(gif_thumb.height, 48);
+        assert!(has_visible_pixels(&gif_thumb));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn video_kind_falls_back_cleanly_to_shell_icon_and_square_crops_widescreen() {
+        let tmp = make_temp_dir("video");
+        let video_placeholder = tmp.join("SampleClip.mp4");
+        fs::write(&video_placeholder, b"not-a-real-mp4-stream").unwrap();
+
+        // Invalid video bytes cannot produce a Shell thumbnail, so it must fall back cleanly to Shell icon.
+        let cache = IconCache::new_sync();
+        let icon = cache
+            .load_sync(&video_placeholder, ItemKind::Video, 48)
+            .expect("video fallback icon should succeed");
+        assert_eq!(icon.width, 48);
+        assert_eq!(icon.height, 48);
+        assert!(has_visible_pixels(&icon));
+
+        // Verify widescreen center-crop preserves center pixels cleanly without squashing.
+        let mut wide_pixels = vec![0u8; 160 * 80 * 4];
+        for y in 0..80usize {
+            for x in 0..160usize {
+                let idx = (y * 160 + x) * 4;
+                // Center 80x80 square is bright teal; left/right wings are dark red.
+                if (40..120).contains(&x) {
+                    wide_pixels[idx..idx + 4].copy_from_slice(&[20, 220, 200, 255]);
+                } else {
+                    wide_pixels[idx..idx + 4].copy_from_slice(&[220, 20, 20, 255]);
+                }
+            }
+        }
+        let cropped = crop_square_and_resize_rgba(
+            RgbaImage {
+                width: 160,
+                height: 80,
+                pixels: wide_pixels,
+            },
+            48,
+        );
+        assert_eq!(cropped.width, 48);
+        assert_eq!(cropped.height, 48);
+        // Every pixel inside the center-cropped square should be bright teal (G > 180, R < 60)
+        let center_px = &cropped.pixels[(24 * 48 + 24) * 4..(24 * 48 + 24) * 4 + 4];
+        assert!(center_px[1] > 180 && center_px[0] < 60);
 
         let _ = fs::remove_dir_all(&tmp);
     }

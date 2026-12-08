@@ -1,7 +1,7 @@
 //! Explicit-only item launcher (`ShellExecuteW`) and Explorer reveal helper.
 //! Hover previews MUST NEVER call functions in this module.
 //!
-//! Owned by Builder 1 (`core-data`).
+//! Owned by Builder A (`core-data-v3`).
 
 use std::path::Path;
 
@@ -89,6 +89,20 @@ pub(crate) fn shell_open_path(path: &Path) -> AppResult<()> {
     shell_execute(w!("open"), &target, None, None)
 }
 
+/// Opens any existing file, folder, video, image, or `shell:` special path externally via
+/// `ShellExecuteW("open", ..., SW_SHOWNORMAL)`.
+/// Must ONLY be called on explicit user action (click / Enter / "Open Externally").
+pub fn open_path_external(path: &Path) -> AppResult<()> {
+    let is_special = is_shell_special_path(path);
+    if !is_special && !path.exists() {
+        return Err(AppError::Launch(format!(
+            "Target does not exist: {}",
+            path.display()
+        )));
+    }
+    shell_open_path(path)
+}
+
 /// Checks whether the target path exists on disk (always true for `ItemKind::ShellSpecial`).
 pub fn item_exists(item: &TileItem) -> bool {
     if item.kind == ItemKind::ShellSpecial || is_shell_special_path(&item.path) {
@@ -109,7 +123,8 @@ pub fn launch_item(item: &TileItem) -> AppResult<()> {
     }
 
     // For scripts (.cmd/.bat/.ps1), pass parent directory so relative paths work as expected.
-    // For .lnk/.url/Folder/ShellSpecial, pass None so Windows honors shortcut Working Directory.
+    // For .lnk/.url/Folder/Image/Video/ShellSpecial, pass None so Windows honors shortcut
+    // Working Directory and default file associations cleanly.
     let working_dir: Option<String> = if !is_special {
         let is_script = item
             .path
@@ -181,13 +196,15 @@ mod tests {
         assert!(item_exists(&special));
 
         let tmp = std::env::temp_dir().join(format!(
-            "desktop-folders-launcher-test-{}",
+            "tiledock-launcher-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let file_path = tmp.join("sample.txt");
         fs::write(&file_path, b"demo").unwrap();
+        let video_path = tmp.join("clip.mp4");
+        fs::write(&video_path, b"video-placeholder").unwrap();
 
         let dir_item = TileItem {
             id: "dir".into(),
@@ -205,6 +222,14 @@ mod tests {
         };
         assert!(item_exists(&file_item));
 
+        let video_item = TileItem {
+            id: "video".into(),
+            label: "Clip".into(),
+            path: video_path.clone(),
+            kind: ItemKind::Video,
+        };
+        assert!(item_exists(&video_item));
+
         let missing = TileItem {
             id: "missing".into(),
             label: "Missing".into(),
@@ -213,20 +238,41 @@ mod tests {
         };
         assert!(!item_exists(&missing));
 
+        let missing_video = TileItem {
+            id: "missing-video".into(),
+            label: "Missing Video".into(),
+            path: tmp.join("does-not-exist.webm"),
+            kind: ItemKind::Video,
+        };
+        assert!(!item_exists(&missing_video));
+
         let err = launch_item(&missing).unwrap_err();
         assert!(matches!(err, AppError::Launch(_)));
 
+        let video_err = launch_item(&missing_video).unwrap_err();
+        assert!(matches!(video_err, AppError::Launch(_)));
+
+        let external_err = open_path_external(&missing_video.path).unwrap_err();
+        assert!(matches!(external_err, AppError::Launch(_)));
+
         let reveal_err = open_file_location(&missing.path).unwrap_err();
         assert!(matches!(reveal_err, AppError::Launch(_)));
+
+        let reveal_video_err = open_file_location(&missing_video.path).unwrap_err();
+        assert!(matches!(reveal_video_err, AppError::Launch(_)));
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn explorer_select_arg_handles_files_folders_trailing_slash_and_roots() {
+    fn explorer_select_arg_handles_files_folders_videos_trailing_slash_and_roots() {
         assert_eq!(
             format_explorer_select_arg(Path::new(r"C:\Projects\README.md")).as_deref(),
             Some(r#"/select,"C:\Projects\README.md""#)
+        );
+        assert_eq!(
+            format_explorer_select_arg(Path::new(r"C:\Videos\Highlight.mp4")).as_deref(),
+            Some(r#"/select,"C:\Videos\Highlight.mp4""#)
         );
         assert_eq!(
             format_explorer_select_arg(Path::new(r"C:\Projects\Assets\")).as_deref(),

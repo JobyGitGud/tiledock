@@ -1,11 +1,11 @@
-//! System tray icon (`Shell_NotifyIconW`) with programmatic rounded-grid `HICON` and context menu.
+//! System tray icon (`Shell_NotifyIconW`) with programmatic rounded-grid `HICON` and
+//! 100% uniform dark-glass context menu via `menu::show_popup_menu`.
 //!
-//! Owned by Builder 3 (`win-host`).
+//! Owned by Builder 4 (`win-host-v3`).
 
 use std::ffi::c_void;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, TRUE, WPARAM};
+use windows::Win32::Foundation::{HWND, TRUE};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -13,37 +13,33 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU, ICONINFO, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_NULL,
-};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO};
 
-use crate::types::{AppConfig, AppError, AppResult, DockEdge};
-use crate::window::to_wide;
+use crate::desktop_icons;
+use crate::menu;
+use crate::theme::Theme;
+use crate::types::{AppError, AppResult, MenuEntry, MonitorInfo};
+use crate::window::{self, to_wide};
 
 const TRAY_UID: u32 = 1;
 
-const CMD_EDGE_TOP: u32 = 1001;
-const CMD_EDGE_BOTTOM: u32 = 1002;
-const CMD_EDGE_LEFT: u32 = 1003;
-const CMD_EDGE_RIGHT: u32 = 1004;
 const CMD_NEW_CATEGORY: u32 = 1009;
-const CMD_TOGGLE_MAIN_ICONS: u32 = 1010;
+const CMD_TOGGLE_HIDE_ICONS: u32 = 1010;
 const CMD_TOGGLE_EDIT_MODE: u32 = 1011;
 const CMD_RELOAD_CONFIG: u32 = 1012;
 const CMD_OPEN_CONFIG: u32 = 1013;
 const CMD_OPEN_CONFIG_FOLDER: u32 = 1014;
 const CMD_TOGGLE_AUTOSTART: u32 = 1015;
 const CMD_EXIT: u32 = 1099;
+const CMD_ADD_BAR_MON_BASE: u32 = 1200;
 
-/// User command selected from the system tray context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// User command selected from the dark-glass system tray context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
-    SetDockEdge(DockEdge),
+    /// Adds a new dock bar anchored to the specified monitor device name (e.g. `\\.\DISPLAY2`).
+    AddBarOnMonitor(String),
     NewCategory,
-    ToggleMainIcons,
+    ToggleHideCategorizedIcons,
     ToggleEditMode,
     ReloadConfig,
     OpenConfig,
@@ -52,7 +48,77 @@ pub enum TrayCommand {
     Exit,
 }
 
-/// Manages the Windows notification-area tray icon and its context menu.
+/// Builds the declarative dark-glass tray menu entries (pure & unit-testable).
+pub fn build_tray_menu_entries(
+    monitors: &[MonitorInfo],
+    hide_categorized_icons: bool,
+    edit_mode: bool,
+    autostart: bool,
+) -> Vec<MenuEntry> {
+    let monitor_items: Vec<MenuEntry> = monitors
+        .iter()
+        .enumerate()
+        .map(|(idx, mon)| {
+            let role = if mon.is_primary { "Primary · " } else { "" };
+            let label = format!(
+                "{} ({}{}×{} @ {},{})",
+                mon.short_name(),
+                role,
+                mon.bounds.width(),
+                mon.bounds.height(),
+                mon.bounds.left,
+                mon.bounds.top
+            );
+            MenuEntry::action(CMD_ADD_BAR_MON_BASE + idx as u32, label)
+        })
+        .collect();
+
+    vec![
+        MenuEntry::submenu(
+            "Add Bar on Monitor",
+            monitor_items,
+            !monitors.is_empty(),
+        ),
+        MenuEntry::action(CMD_NEW_CATEGORY, "New Category..."),
+        MenuEntry::separator(),
+        MenuEntry::checked(
+            CMD_TOGGLE_HIDE_ICONS,
+            "Hide Categorized Icons",
+            hide_categorized_icons,
+        ),
+        MenuEntry::checked(CMD_TOGGLE_EDIT_MODE, "Sort / Edit Mode", edit_mode),
+        MenuEntry::separator(),
+        MenuEntry::action(CMD_RELOAD_CONFIG, "Reload Config"),
+        MenuEntry::action(CMD_OPEN_CONFIG, "Open Config File"),
+        MenuEntry::action(CMD_OPEN_CONFIG_FOLDER, "Open Config Folder"),
+        MenuEntry::checked(CMD_TOGGLE_AUTOSTART, "Start with Windows", autostart),
+        MenuEntry::separator(),
+        MenuEntry::danger(CMD_EXIT, "Exit", true),
+    ]
+}
+
+/// Decodes a chosen `MenuEntry` action ID into a strongly typed `TrayCommand`.
+pub fn decode_tray_command(cmd_id: u32, monitors: &[MonitorInfo]) -> Option<TrayCommand> {
+    if cmd_id >= CMD_ADD_BAR_MON_BASE {
+        let idx = (cmd_id - CMD_ADD_BAR_MON_BASE) as usize;
+        return monitors
+            .get(idx)
+            .map(|m| TrayCommand::AddBarOnMonitor(m.name.clone()));
+    }
+    match cmd_id {
+        CMD_NEW_CATEGORY => Some(TrayCommand::NewCategory),
+        CMD_TOGGLE_HIDE_ICONS => Some(TrayCommand::ToggleHideCategorizedIcons),
+        CMD_TOGGLE_EDIT_MODE => Some(TrayCommand::ToggleEditMode),
+        CMD_RELOAD_CONFIG => Some(TrayCommand::ReloadConfig),
+        CMD_OPEN_CONFIG => Some(TrayCommand::OpenConfig),
+        CMD_OPEN_CONFIG_FOLDER => Some(TrayCommand::OpenConfigFolder),
+        CMD_TOGGLE_AUTOSTART => Some(TrayCommand::ToggleAutostart),
+        CMD_EXIT => Some(TrayCommand::Exit),
+        _ => None,
+    }
+}
+
+/// Manages the Windows notification-area tray icon and its dark-glass context menu.
 pub struct TrayIcon {
     owner_hwnd: isize,
     callback_msg: u32,
@@ -91,7 +157,7 @@ impl TrayIcon {
             ..Default::default()
         };
 
-        let tip = to_wide("Desktop Folders");
+        let tip = to_wide("TileDock");
         let len = tip.len().min(nid.szTip.len());
         nid.szTip[..len].copy_from_slice(&tip[..len]);
         nid
@@ -107,131 +173,26 @@ impl TrayIcon {
         Ok(())
     }
 
-    /// Displays the system tray popup menu at the current cursor position and returns the chosen command.
+    /// Displays the custom dark-glass tray popup menu at the current cursor position
+    /// and returns the chosen command.
     pub fn show_context_menu(
         &self,
-        owner_hwnd: isize,
-        config: &AppConfig,
-        icons_stashed: bool,
+        theme: &Theme,
+        monitors: &[MonitorInfo],
+        hide_categorized_icons: bool,
         edit_mode: bool,
         autostart: bool,
     ) -> Option<TrayCommand> {
-        unsafe {
-            let hmenu = CreatePopupMenu().ok()?;
-            let dock_sub = CreatePopupMenu().ok()?;
-
-            let edge_flags = |edge: DockEdge| {
-                MF_STRING
-                    | if config.dock_edge == edge {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    }
-            };
-
-            append_menu_str(dock_sub, edge_flags(DockEdge::Top), CMD_EDGE_TOP as usize, "Top");
-            append_menu_str(
-                dock_sub,
-                edge_flags(DockEdge::Bottom),
-                CMD_EDGE_BOTTOM as usize,
-                "Bottom",
-            );
-            append_menu_str(
-                dock_sub,
-                edge_flags(DockEdge::Left),
-                CMD_EDGE_LEFT as usize,
-                "Left",
-            );
-            append_menu_str(
-                dock_sub,
-                edge_flags(DockEdge::Right),
-                CMD_EDGE_RIGHT as usize,
-                "Right",
-            );
-
-            append_menu_str(hmenu, MF_POPUP, dock_sub.0 as usize, "Dock Position");
-            append_menu_str(
-                hmenu,
-                MF_STRING,
-                CMD_NEW_CATEGORY as usize,
-                "New Category...",
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            let icons_label = if icons_stashed {
-                "Restore Main-Monitor Icons"
-            } else {
-                "Hide Main-Monitor Icons"
-            };
-            append_menu_str(
-                hmenu,
-                MF_STRING | if icons_stashed { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_MAIN_ICONS as usize,
-                icons_label,
-            );
-            append_menu_str(
-                hmenu,
-                MF_STRING | if edit_mode { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_EDIT_MODE as usize,
-                "Sort / Edit Mode",
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            append_menu_str(hmenu, MF_STRING, CMD_RELOAD_CONFIG as usize, "Reload Config");
-            append_menu_str(
-                hmenu,
-                MF_STRING,
-                CMD_OPEN_CONFIG as usize,
-                "Open Config File",
-            );
-            append_menu_str(
-                hmenu,
-                MF_STRING,
-                CMD_OPEN_CONFIG_FOLDER as usize,
-                "Open Config Folder",
-            );
-            append_menu_str(
-                hmenu,
-                MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
-                CMD_TOGGLE_AUTOSTART as usize,
-                "Start with Windows",
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_str(hmenu, MF_STRING, CMD_EXIT as usize, "Exit");
-
-            let hwnd = HWND(owner_hwnd as *mut c_void);
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-
-            // Standard Win32 tray menu sequence so clicking outside dismisses the menu cleanly.
-            let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenuEx(
-                hmenu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
-                pt.x,
-                pt.y,
-                hwnd,
-                None,
-            );
-            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(hmenu);
-
-            match cmd.0 as u32 {
-                CMD_EDGE_TOP => Some(TrayCommand::SetDockEdge(DockEdge::Top)),
-                CMD_EDGE_BOTTOM => Some(TrayCommand::SetDockEdge(DockEdge::Bottom)),
-                CMD_EDGE_LEFT => Some(TrayCommand::SetDockEdge(DockEdge::Left)),
-                CMD_EDGE_RIGHT => Some(TrayCommand::SetDockEdge(DockEdge::Right)),
-                CMD_NEW_CATEGORY => Some(TrayCommand::NewCategory),
-                CMD_TOGGLE_MAIN_ICONS => Some(TrayCommand::ToggleMainIcons),
-                CMD_TOGGLE_EDIT_MODE => Some(TrayCommand::ToggleEditMode),
-                CMD_RELOAD_CONFIG => Some(TrayCommand::ReloadConfig),
-                CMD_OPEN_CONFIG => Some(TrayCommand::OpenConfig),
-                CMD_OPEN_CONFIG_FOLDER => Some(TrayCommand::OpenConfigFolder),
-                CMD_TOGGLE_AUTOSTART => Some(TrayCommand::ToggleAutostart),
-                CMD_EXIT => Some(TrayCommand::Exit),
-                _ => None,
-            }
-        }
+        let cursor_pos = window::get_cursor_screen_pos().unwrap_or((16, 16));
+        let target_monitor = desktop_icons::monitor_for_point(monitors, cursor_pos.0, cursor_pos.1);
+        let entries = build_tray_menu_entries(
+            monitors,
+            hide_categorized_icons,
+            edit_mode,
+            autostart,
+        );
+        let cmd_id = menu::show_popup_menu(theme, cursor_pos, &entries, &target_monitor)?;
+        decode_tray_command(cmd_id, monitors)
     }
 
     /// Removes the tray icon and frees the programmatic `HICON` cleanly on shutdown.
@@ -256,16 +217,6 @@ impl Drop for TrayIcon {
     fn drop(&mut self) {
         self.destroy();
     }
-}
-
-unsafe fn append_menu_str(
-    menu: HMENU,
-    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
-    id: usize,
-    label: &str,
-) {
-    let wide = to_wide(label);
-    let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
 }
 
 /// Renders a crisp 32×32 Android-style 2×2 folder-grid icon into a Win32 `HICON`.
@@ -428,6 +379,7 @@ fn render_folder_grid_icon_bgra(size: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ScreenRect;
 
     #[test]
     fn programmatic_tray_icon_has_non_empty_pixels() {
@@ -437,5 +389,46 @@ mod tests {
         assert!(opaque_pixels > 400);
         // Corner (0, 0) should remain transparent due to rounded squircle corners.
         assert_eq!(pixels[3], 0);
+    }
+
+    #[test]
+    fn tray_menu_lists_all_monitors_and_decodes_commands() {
+        let monitors = vec![
+            MonitorInfo {
+                name: "\\\\.\\DISPLAY1".into(),
+                bounds: ScreenRect::new(0, 0, 1920, 1080),
+                work_area: ScreenRect::new(0, 0, 1920, 1032),
+                dpi: 96,
+                is_primary: true,
+            },
+            MonitorInfo {
+                name: "\\\\.\\DISPLAY2".into(),
+                bounds: ScreenRect::new(1920, 0, 3840, 1080),
+                work_area: ScreenRect::new(1920, 0, 3840, 1080),
+                dpi: 96,
+                is_primary: false,
+            },
+        ];
+
+        let entries = build_tray_menu_entries(&monitors, true, false, true);
+        let MenuEntry::Submenu { label, items, enabled } = &entries[0] else {
+            panic!("first tray entry should be Add Bar on Monitor submenu");
+        };
+        assert_eq!(label, "Add Bar on Monitor");
+        assert!(*enabled);
+        assert_eq!(items.len(), 2);
+
+        assert_eq!(
+            decode_tray_command(CMD_ADD_BAR_MON_BASE + 1, &monitors),
+            Some(TrayCommand::AddBarOnMonitor("\\\\.\\DISPLAY2".into()))
+        );
+        assert_eq!(
+            decode_tray_command(CMD_TOGGLE_HIDE_ICONS, &monitors),
+            Some(TrayCommand::ToggleHideCategorizedIcons)
+        );
+        assert_eq!(
+            decode_tray_command(CMD_EXIT, &monitors),
+            Some(TrayCommand::Exit)
+        );
     }
 }

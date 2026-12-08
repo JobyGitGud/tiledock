@@ -76,6 +76,25 @@ impl Theme {
     pub const ERROR_TEXT: Color = [255, 202, 202, 255];
     pub const FOLDER_CUE_BG: Color = [14, 18, 28, 215];
 
+    // v3 Multi-bar unlocked, alignment hint, media viewer & hover preview tokens
+    pub const UNLOCKED_BORDER: Color = [245, 176, 65, 228];
+    pub const UNLOCKED_GLOW: Color = [245, 176, 65, 36];
+    pub const UNLOCKED_BG: Color = [245, 176, 65, 34];
+    pub const UNLOCKED_HOVER_BG: Color = [245, 176, 65, 62];
+    pub const HINT_PILL_BG: Color = [15, 19, 30, 244];
+    pub const HINT_PILL_BORDER: Color = [99, 179, 255, 185];
+    pub const PREVIEW_BG: Color = [18, 21, 30, 245];
+    pub const PREVIEW_BORDER: Color = [255, 255, 255, 44];
+    pub const MEDIA_STAGE_BG: Color = [11, 13, 19, 242];
+    pub const MEDIA_STAGE_BORDER: Color = [255, 255, 255, 26];
+    pub const MEDIA_FLOAT_BTN_BG: Color = [14, 17, 26, 216];
+    pub const MEDIA_FLOAT_BTN_HOVER_BG: Color = [34, 46, 72, 242];
+    pub const VIDEO_BADGE_BG: Color = [10, 12, 18, 208];
+    pub const VIDEO_BADGE_BORDER: Color = [255, 255, 255, 84];
+    pub const DISABLED_PILL_BG: Color = [255, 255, 255, 10];
+    pub const DISABLED_PILL_BORDER: Color = [255, 255, 255, 18];
+    pub const DISABLED_TEXT: Color = [120, 128, 146, 150];
+
     // Radii (logical px)
     pub const DOCK_RADIUS: f32 = 24.0;
     pub const TILE_RADIUS: f32 = 20.0;
@@ -83,6 +102,8 @@ impl Theme {
     pub const ITEM_RADIUS: f32 = 12.0;
     pub const THUMB_MINI_RADIUS: f32 = 6.0;
     pub const THUMB_ITEM_RADIUS: f32 = 10.0;
+    pub const PREVIEW_RADIUS: f32 = 16.0;
+    pub const MEDIA_STAGE_RADIUS: f32 = 14.0;
 
     /// Loads Windows Segoe UI fonts (gracefully tolerating missing fonts) and dark frosted-glass tokens.
     pub fn default_dark() -> Self {

@@ -87,19 +87,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "desktop-folders"
-version = "0.1.0"
-dependencies = [
- "fontdue",
- "image",
- "serde",
- "serde_json",
- "thiserror",
- "tiny-skia",
- "windows",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -404,6 +391,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tiledock"
+version = "0.3.0"
+dependencies = [
+ "fontdue",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tiny-skia",
+ "windows",
 ]
 
 [[package]]

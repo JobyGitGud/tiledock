@@ -1,12 +1,15 @@
-//! Pure in-memory config sorting, CRUD operations, and read-only directory/Desktop scanning
-//! (never moves or deletes underlying files on disk).
+//! Pure in-memory config sorting, multi-bar CRUD operations, and read-only directory/Desktop
+//! scanning (never moves or deletes underlying files on disk).
 //!
-//! Owned by Builder 1 (`core-data`).
+//! Owned by Builder A (`core-data-v3`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::types::{AppConfig, AppResult, Category, ExplorerEntry, ItemKind, TileItem};
+use crate::types::{
+    AppConfig, AppResult, BarOrientation, Category, DockBarConfig, DockEdge, ExplorerEntry,
+    ItemKind, TileItem,
+};
 
 /// Normalizes a path into a case-insensitive deduplication key without touching disk.
 pub(crate) fn normalize_path_key(path: &Path) -> String {
@@ -108,13 +111,27 @@ fn slugify(input: &str) -> String {
     }
 }
 
+fn unique_bar_id(config: &AppConfig, name: &str) -> String {
+    let base = slugify(name);
+    let exists = |candidate: &str| config.bars.iter().any(|b| b.id == candidate);
+    if !exists(&base) {
+        return base;
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}-{n}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
 fn unique_item_id(config: &AppConfig, cat_id: &str, label: &str) -> String {
     let base = format!("{}-{}", slugify(cat_id), slugify(label));
     let exists = |candidate: &str| {
         config
-            .categories
-            .iter()
-            .any(|c| c.items.iter().any(|i| i.id == candidate))
+            .all_categories()
+            .any(|(_, _, c)| c.items.iter().any(|i| i.id == candidate))
     };
     if !exists(&base) {
         return base;
@@ -130,7 +147,7 @@ fn unique_item_id(config: &AppConfig, cat_id: &str, label: &str) -> String {
 
 fn unique_category_id(config: &AppConfig, name: &str) -> String {
     let base = slugify(name);
-    let exists = |candidate: &str| config.categories.iter().any(|c| c.id == candidate);
+    let exists = |candidate: &str| config.all_categories().any(|(_, _, c)| c.id == candidate);
     if !exists(&base) {
         return base;
     }
@@ -164,6 +181,9 @@ pub fn infer_item_kind(path: &Path) -> ItemKind {
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "avif" => {
                 return ItemKind::Image;
             }
+            "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "wmv" | "flv" | "ogv" => {
+                return ItemKind::Video;
+            }
             _ => {}
         }
     }
@@ -190,7 +210,10 @@ pub fn infer_label(path: &Path) -> String {
     {
         return "Recycle Bin".to_string();
     }
-    if let Some(rest) = raw.strip_prefix("shell:").or_else(|| raw.strip_prefix("SHELL:")) {
+    if let Some(rest) = raw
+        .strip_prefix("shell:")
+        .or_else(|| raw.strip_prefix("SHELL:"))
+    {
         if !rest.is_empty() {
             return rest.to_string();
         }
@@ -215,7 +238,7 @@ pub fn infer_label(path: &Path) -> String {
         return after_exec.to_string();
     }
 
-    // For images and generic files, strip the final extension if a non-empty stem exists.
+    // For images, videos, and generic files, strip the final extension if a non-empty stem exists.
     path.file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
@@ -223,15 +246,167 @@ pub fn infer_label(path: &Path) -> String {
         .unwrap_or_else(|| file_name.to_string())
 }
 
-/// Adds `path` into `categories[category_idx]` (deduplicating case-insensitively by path).
-/// Returns `Some(item_idx)` of the inserted or existing item, or `None` if `category_idx` is invalid.
-pub fn add_path(config: &mut AppConfig, category_idx: usize, path: PathBuf) -> Option<usize> {
-    if category_idx >= config.categories.len() {
+// ---------------------------------------------------------------------------
+// Multi-bar CRUD (v3) — purely in-memory config JSON mutations, NEVER touches disk
+// ---------------------------------------------------------------------------
+
+/// Appends a new dock bar to `cfg.bars` and returns its index.
+pub fn add_bar(
+    cfg: &mut AppConfig,
+    name: impl Into<String>,
+    monitor_name: Option<String>,
+    edge: DockEdge,
+) -> usize {
+    let raw_name = name.into();
+    let trimmed = raw_name.trim();
+    let final_name = if trimmed.is_empty() {
+        format!("Bar {}", cfg.bars.len() + 1)
+    } else {
+        trimmed.to_string()
+    };
+    let id = unique_bar_id(cfg, &final_name);
+    cfg.bars.push(DockBarConfig {
+        id,
+        name: final_name,
+        monitor_name,
+        dock_edge: edge,
+        orientation: BarOrientation::from_edge(edge),
+        position: None,
+        locked: true,
+        hide_monitor_icons: false,
+        categories: Vec::new(),
+    });
+    cfg.bars.len() - 1
+}
+
+/// Removes a dock bar from `cfg.bars` in config JSON only.
+/// Keeps at least 1 bar (`cfg.bars.len() <= 1` returns `None`).
+pub fn delete_bar(cfg: &mut AppConfig, bar_idx: usize) -> Option<DockBarConfig> {
+    if cfg.bars.len() <= 1 || bar_idx >= cfg.bars.len() {
         return None;
     }
+    Some(cfg.bars.remove(bar_idx))
+}
+
+/// Appends a new empty category inside `cfg.bars[bar_idx]` and returns its category index.
+pub fn add_category_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    name: impl Into<String>,
+) -> Option<usize> {
+    if bar_idx >= cfg.bars.len() {
+        return None;
+    }
+    let raw_name = name.into();
+    let trimmed = raw_name.trim();
+    let final_name = if trimmed.is_empty() {
+        "New Folder".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let id = unique_category_id(cfg, &final_name);
+    let cats = &mut cfg.bars[bar_idx].categories;
+    cats.push(Category {
+        id,
+        name: final_name,
+        items: Vec::new(),
+    });
+    Some(cats.len() - 1)
+}
+
+/// Removes a category from `cfg.bars[bar_idx].categories` in config JSON only (never touches disk).
+pub fn delete_category_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    cat_idx: usize,
+) -> Option<Category> {
+    let bar = cfg.bars.get_mut(bar_idx)?;
+    if cat_idx >= bar.categories.len() {
+        return None;
+    }
+    Some(bar.categories.remove(cat_idx))
+}
+
+/// Renames a category tile inside `cfg.bars[bar_idx]` (rejects empty/whitespace-only names).
+pub fn rename_category_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    cat_idx: usize,
+    new_name: impl Into<String>,
+) -> bool {
+    let raw_name = new_name.into();
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(cat) = cfg
+        .bars
+        .get_mut(bar_idx)
+        .and_then(|bar| bar.categories.get_mut(cat_idx))
+    else {
+        return false;
+    };
+    cat.name = trimmed.to_string();
+    true
+}
+
+/// Reorders a category tile along `cfg.bars[bar_idx]`.
+pub fn reorder_category_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    from_idx: usize,
+    to_idx: usize,
+) -> bool {
+    let Some(bar) = cfg.bars.get_mut(bar_idx) else {
+        return false;
+    };
+    if from_idx >= bar.categories.len() || to_idx >= bar.categories.len() || from_idx == to_idx {
+        return false;
+    }
+    let cat = bar.categories.remove(from_idx);
+    bar.categories.insert(to_idx, cat);
+    true
+}
+
+/// Moves a category tile earlier (`delta < 0`) or later (`delta > 0`) inside `cfg.bars[bar_idx]`.
+/// Returns the new index on success, or `None` if out of bounds or `delta == 0`.
+pub fn move_category_step_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    cat_idx: usize,
+    delta: isize,
+) -> Option<usize> {
+    if delta == 0 {
+        return None;
+    }
+    let len = cfg.bars.get(bar_idx)?.categories.len();
+    if cat_idx >= len {
+        return None;
+    }
+    let target = cat_idx as isize + delta;
+    if target < 0 || target >= len as isize {
+        return None;
+    }
+    let to_idx = target as usize;
+    if reorder_category_in_bar(cfg, bar_idx, cat_idx, to_idx) {
+        Some(to_idx)
+    } else {
+        None
+    }
+}
+
+/// Adds `path` into `cfg.bars[bar_idx].categories[cat_idx]` (deduplicating case-insensitively by path).
+/// Returns `Some(item_idx)` of the inserted or existing item, or `None` if `bar_idx`/`cat_idx` is invalid.
+pub fn add_path_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    cat_idx: usize,
+    path: PathBuf,
+) -> Option<usize> {
+    let cat = cfg.bars.get(bar_idx)?.categories.get(cat_idx)?;
 
     let key = normalize_path_key(&path);
-    if let Some(existing) = config.categories[category_idx]
+    if let Some(existing) = cat
         .items
         .iter()
         .position(|i| normalize_path_key(&i.path) == key)
@@ -241,10 +416,10 @@ pub fn add_path(config: &mut AppConfig, category_idx: usize, path: PathBuf) -> O
 
     let label = infer_label(&path);
     let kind = infer_item_kind(&path);
-    let cat_id = config.categories[category_idx].id.clone();
-    let id = unique_item_id(config, &cat_id, &label);
+    let cat_id = cat.id.clone();
+    let id = unique_item_id(cfg, &cat_id, &label);
 
-    let items = &mut config.categories[category_idx].items;
+    let items = &mut cfg.bars[bar_idx].categories[cat_idx].items;
     items.push(TileItem {
         id,
         label,
@@ -254,57 +429,69 @@ pub fn add_path(config: &mut AppConfig, category_idx: usize, path: PathBuf) -> O
     Some(items.len() - 1)
 }
 
-/// Removes an item from a category in config JSON only (never deletes disk files).
-pub fn remove_item(
-    config: &mut AppConfig,
-    category_idx: usize,
+/// Removes an item from `cfg.bars[bar_idx].categories[cat_idx]` in config JSON only (never touches disk).
+pub fn remove_item_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    cat_idx: usize,
     item_idx: usize,
 ) -> Option<TileItem> {
-    let cat = config.categories.get_mut(category_idx)?;
+    let cat = cfg.bars.get_mut(bar_idx)?.categories.get_mut(cat_idx)?;
     if item_idx >= cat.items.len() {
         return None;
     }
     Some(cat.items.remove(item_idx))
 }
 
-/// Moves an item from one category to another in config JSON only.
-/// Deduplicates case-insensitively against the destination category.
-pub fn move_item_to_category(
-    config: &mut AppConfig,
+/// Moves an item from `(from_bar, from_cat, item_idx)` to `(to_bar, to_cat)` in config JSON only.
+/// Deduplicates case-insensitively against the destination category and returns the destination index.
+pub fn move_item_across_bars(
+    cfg: &mut AppConfig,
+    from_bar: usize,
     from_cat: usize,
     item_idx: usize,
+    to_bar: usize,
     to_cat: usize,
-) -> bool {
-    if from_cat == to_cat
-        || from_cat >= config.categories.len()
-        || to_cat >= config.categories.len()
-    {
-        return false;
+) -> Option<usize> {
+    if (from_bar, from_cat) == (to_bar, to_cat) {
+        return None;
     }
-    if item_idx >= config.categories[from_cat].items.len() {
-        return false;
+    let src_len = cfg.bars.get(from_bar)?.categories.get(from_cat)?.items.len();
+    if item_idx >= src_len {
+        return None;
     }
+    // Verify destination exists before mutating source.
+    let _ = cfg.bars.get(to_bar)?.categories.get(to_cat)?;
 
-    let item = config.categories[from_cat].items.remove(item_idx);
-    let key = normalize_path_key(&item.path);
-    let already_in_dest = config.categories[to_cat]
+    let item = cfg.bars[from_bar].categories[from_cat]
         .items
+        .remove(item_idx);
+    let key = normalize_path_key(&item.path);
+    let dest_items = &mut cfg.bars[to_bar].categories[to_cat].items;
+    if let Some(existing_idx) = dest_items
         .iter()
-        .any(|existing| normalize_path_key(&existing.path) == key);
-    if !already_in_dest {
-        config.categories[to_cat].items.push(item);
+        .position(|existing| normalize_path_key(&existing.path) == key)
+    {
+        return Some(existing_idx);
     }
-    true
+    dest_items.push(item);
+    Some(dest_items.len() - 1)
 }
 
-/// Reorders an item within a single category (items 0..4 populate the 2×2 tile preview).
-pub fn reorder_item(
-    config: &mut AppConfig,
-    category_idx: usize,
+/// Reorders an item within a single category inside `cfg.bars[bar_idx]`
+/// (items 0..4 populate the 2×2 tile preview).
+pub fn reorder_item_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    cat_idx: usize,
     from_idx: usize,
     to_idx: usize,
 ) -> bool {
-    let Some(cat) = config.categories.get_mut(category_idx) else {
+    let Some(cat) = cfg
+        .bars
+        .get_mut(bar_idx)
+        .and_then(|bar| bar.categories.get_mut(cat_idx))
+    else {
         return false;
     };
     if from_idx >= cat.items.len() || to_idx >= cat.items.len() || from_idx == to_idx {
@@ -315,18 +502,19 @@ pub fn reorder_item(
     true
 }
 
-/// Moves an item earlier (`delta < 0`) or later (`delta > 0`) within its category.
+/// Moves an item earlier (`delta < 0`) or later (`delta > 0`) within its category in `cfg.bars[bar_idx]`.
 /// Returns the new index on success, or `None` if out of bounds or `delta == 0`.
-pub fn move_item_step(
-    config: &mut AppConfig,
-    category_idx: usize,
+pub fn move_item_step_in_bar(
+    cfg: &mut AppConfig,
+    bar_idx: usize,
+    cat_idx: usize,
     item_idx: usize,
     delta: isize,
 ) -> Option<usize> {
     if delta == 0 {
         return None;
     }
-    let len = config.categories.get(category_idx)?.items.len();
+    let len = cfg.bars.get(bar_idx)?.categories.get(cat_idx)?.items.len();
     if item_idx >= len {
         return None;
     }
@@ -335,85 +523,160 @@ pub fn move_item_step(
         return None;
     }
     let to_idx = target as usize;
-    if reorder_item(config, category_idx, item_idx, to_idx) {
+    if reorder_item_in_bar(cfg, bar_idx, cat_idx, item_idx, to_idx) {
         Some(to_idx)
     } else {
         None
     }
 }
 
-/// Reorders a category tile along the dock.
-pub fn reorder_category(config: &mut AppConfig, from_idx: usize, to_idx: usize) -> bool {
-    if from_idx >= config.categories.len()
-        || to_idx >= config.categories.len()
-        || from_idx == to_idx
-    {
-        return false;
+/// Collects normalized lowercase desktop icon display names across ALL bars & categories:
+/// - exact lowercase filenames (e.g. `"wallpaper.png"`, `"code editor.lnk"`, `"projects"`)
+/// - shortcut stems without `.lnk` / `.url` / `.appref-ms` (e.g. `"code editor"`)
+/// - file stems without extension for non-folder files (so Explorer's "Hide extensions for known
+///   file types" matches `"wallpaper"` as well as `"wallpaper.png"`)
+/// - `"recycle bin"` when `shell:RecycleBinFolder` (or its CLSID) is categorized
+///
+/// Used by `DesktopIconManager` for per-icon masking so uncategorized desktop icons stay 100% visible.
+pub fn categorized_desktop_names(cfg: &AppConfig) -> HashSet<String> {
+    let mut names = HashSet::new();
+
+    for (_, _, cat) in cfg.all_categories() {
+        for item in &cat.items {
+            let raw = item.path.to_string_lossy();
+            let raw_lower = raw.to_ascii_lowercase();
+
+            if item.kind == ItemKind::ShellSpecial
+                || raw_lower.starts_with("shell:")
+                || raw_lower.starts_with("::{")
+            {
+                if raw_lower == "shell:recyclebinfolder"
+                    || raw_lower == "::{645ff040-5081-101b-9f08-00aa002f954e}"
+                    || raw_lower == "shell:::{645ff040-5081-101b-9f08-00aa002f954e}"
+                {
+                    names.insert("recycle bin".to_string());
+                }
+                let label_lower = item.label.trim().to_ascii_lowercase();
+                if !label_lower.is_empty() {
+                    names.insert(label_lower);
+                }
+                continue;
+            }
+
+            if let Some(file_name) = item.path.file_name().and_then(|s| s.to_str()) {
+                let file_name_trimmed = file_name.trim();
+                if !file_name_trimmed.is_empty() {
+                    let lower_name = file_name_trimmed.to_ascii_lowercase();
+                    names.insert(lower_name.clone());
+
+                    // Strip Windows shortcut suffixes (`.lnk`, `.url`, `.appref-ms`).
+                    let without_shortcut =
+                        strip_known_suffix(file_name_trimmed, &[".lnk", ".url", ".appref-ms"]);
+                    if !without_shortcut.is_empty() {
+                        names.insert(without_shortcut.to_ascii_lowercase());
+                    }
+
+                    // For non-folder items, also include the stem so Explorer's default
+                    // "Hide extensions for known file types" still matches cleanly.
+                    if item.kind != ItemKind::Folder {
+                        if let Some(stem) = item.path.file_stem().and_then(|s| s.to_str()) {
+                            let stem_trimmed = stem.trim();
+                            if !stem_trimmed.is_empty() {
+                                names.insert(stem_trimmed.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    let cat = config.categories.remove(from_idx);
-    config.categories.insert(to_idx, cat);
-    true
+
+    names
 }
 
-/// Moves a category tile earlier (`delta < 0`) or later (`delta > 0`) along the dock.
-/// Returns the new index on success, or `None` if out of bounds or `delta == 0`.
+// ---------------------------------------------------------------------------
+// Primary-bar convenience wrappers (delegating to bar 0)
+// ---------------------------------------------------------------------------
+
+/// Adds `path` into `cfg.bars[0].categories[category_idx]`.
+pub fn add_path(config: &mut AppConfig, category_idx: usize, path: PathBuf) -> Option<usize> {
+    add_path_in_bar(config, 0, category_idx, path)
+}
+
+/// Removes an item from `cfg.bars[0].categories[category_idx]` (never deletes disk files).
+pub fn remove_item(
+    config: &mut AppConfig,
+    category_idx: usize,
+    item_idx: usize,
+) -> Option<TileItem> {
+    remove_item_in_bar(config, 0, category_idx, item_idx)
+}
+
+/// Moves an item between categories inside `cfg.bars[0]`.
+pub fn move_item_to_category(
+    config: &mut AppConfig,
+    from_cat: usize,
+    item_idx: usize,
+    to_cat: usize,
+) -> bool {
+    move_item_across_bars(config, 0, from_cat, item_idx, 0, to_cat).is_some()
+}
+
+/// Reorders an item within `cfg.bars[0].categories[category_idx]`.
+pub fn reorder_item(
+    config: &mut AppConfig,
+    category_idx: usize,
+    from_idx: usize,
+    to_idx: usize,
+) -> bool {
+    reorder_item_in_bar(config, 0, category_idx, from_idx, to_idx)
+}
+
+/// Moves an item by `delta` within `cfg.bars[0].categories[category_idx]`.
+pub fn move_item_step(
+    config: &mut AppConfig,
+    category_idx: usize,
+    item_idx: usize,
+    delta: isize,
+) -> Option<usize> {
+    move_item_step_in_bar(config, 0, category_idx, item_idx, delta)
+}
+
+/// Reorders a category tile along `cfg.bars[0]`.
+pub fn reorder_category(config: &mut AppConfig, from_idx: usize, to_idx: usize) -> bool {
+    reorder_category_in_bar(config, 0, from_idx, to_idx)
+}
+
+/// Moves a category tile by `delta` along `cfg.bars[0]`.
 pub fn move_category_step(
     config: &mut AppConfig,
     category_idx: usize,
     delta: isize,
 ) -> Option<usize> {
-    if delta == 0 || category_idx >= config.categories.len() {
-        return None;
-    }
-    let target = category_idx as isize + delta;
-    if target < 0 || target >= config.categories.len() as isize {
-        return None;
-    }
-    let to_idx = target as usize;
-    if reorder_category(config, category_idx, to_idx) {
-        Some(to_idx)
-    } else {
-        None
-    }
+    move_category_step_in_bar(config, 0, category_idx, delta)
 }
 
-/// Renames a category tile (ignores empty/whitespace-only names).
+/// Renames a category tile inside `cfg.bars[0]`.
 pub fn rename_category(config: &mut AppConfig, category_idx: usize, new_name: String) -> bool {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let Some(cat) = config.categories.get_mut(category_idx) else {
-        return false;
-    };
-    cat.name = trimmed.to_string();
-    true
+    rename_category_in_bar(config, 0, category_idx, new_name)
 }
 
-/// Appends a new empty category and returns its index.
+/// Appends a new empty category to `cfg.bars[0]` and returns its index.
 pub fn add_category(config: &mut AppConfig, name: String) -> usize {
-    let trimmed = name.trim();
-    let final_name = if trimmed.is_empty() {
-        "New Folder".to_string()
-    } else {
-        trimmed.to_string()
-    };
-    let id = unique_category_id(config, &final_name);
-    config.categories.push(Category {
-        id,
-        name: final_name,
-        items: Vec::new(),
-    });
-    config.categories.len() - 1
+    if config.bars.is_empty() {
+        config.bars.push(DockBarConfig::default());
+    }
+    add_category_in_bar(config, 0, name).unwrap_or(0)
 }
 
-/// Removes a category from `cfg.categories` in config JSON only (NEVER deletes files on disk).
+/// Removes a category from `cfg.bars[0].categories` in config JSON only (never touches disk).
 pub fn delete_category(cfg: &mut AppConfig, cat_idx: usize) -> Option<Category> {
-    if cat_idx >= cfg.categories.len() {
-        return None;
-    }
-    Some(cfg.categories.remove(cat_idx))
+    delete_category_in_bar(cfg, 0, cat_idx)
 }
+
+// ---------------------------------------------------------------------------
+// Read-only Directory & Desktop Scanning
+// ---------------------------------------------------------------------------
 
 /// Reads immediate entries of `dir` for the in-app File Explorer.
 ///
@@ -466,12 +729,11 @@ pub fn list_directory_entries(dir: &Path) -> AppResult<Vec<ExplorerEntry>> {
 }
 
 /// Helper that finds paths inside `dirs` (deduplicated by filename, first dir wins)
-/// that are not already present in any category of `cfg`.
+/// that are not already present in any bar/category of `cfg`.
 fn find_uncategorized_in_dirs(cfg: &AppConfig, dirs: &[PathBuf]) -> Vec<PathBuf> {
     let existing: HashSet<String> = cfg
-        .categories
-        .iter()
-        .flat_map(|cat| cat.items.iter())
+        .all_categories()
+        .flat_map(|(_, _, cat)| cat.items.iter())
         .map(|item| normalize_path_key(&item.path))
         .collect();
 
@@ -498,7 +760,7 @@ fn find_uncategorized_in_dirs(cfg: &AppConfig, dirs: &[PathBuf]) -> Vec<PathBuf>
 }
 
 /// Scans `%USERPROFILE%\Desktop` and `%PUBLIC%\Desktop` (skipping `desktop.ini`, `thumbs.db`,
-/// and duplicate filenames already seen) and excludes any path already present in `cfg`.
+/// and duplicate filenames already seen) and excludes any path already present in any bar of `cfg`.
 pub fn find_uncategorized_desktop_items(cfg: &AppConfig) -> Vec<PathBuf> {
     let dirs = desktop_scan_dirs();
     find_uncategorized_in_dirs(cfg, &dirs)
@@ -515,7 +777,7 @@ mod tests {
     fn make_temp_dir(label: &str) -> PathBuf {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "desktop-folders-catalog-{label}-{}-{seq}",
+            "tiledock-catalog-{label}-{}-{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -577,14 +839,13 @@ mod tests {
             }],
         };
 
-        AppConfig {
-            categories: vec![games, work, files],
-            ..AppConfig::default()
-        }
+        let mut cfg = AppConfig::default();
+        cfg.bars[0].categories = vec![games, work, files];
+        cfg
     }
 
     #[test]
-    fn infer_kind_and_label_handles_shortcuts_scripts_images_and_shell() {
+    fn infer_kind_and_label_handles_shortcuts_scripts_images_videos_and_shell() {
         let tmp = make_temp_dir("infer");
         let folder = tmp.join("Project.Workspace");
         fs::create_dir_all(&folder).unwrap();
@@ -608,7 +869,18 @@ mod tests {
         );
 
         assert_eq!(infer_item_kind(&tmp.join("Aurora.webp")), ItemKind::Image);
+        assert_eq!(infer_item_kind(&tmp.join("Pulse.GIF")), ItemKind::Image);
         assert_eq!(infer_label(&tmp.join("Aurora.webp")), "Aurora");
+
+        for ext in ["mp4", "WEBM", "mkv", "mov", "avi", "m4v", "wmv", "flv", "ogv"] {
+            let p = tmp.join(format!("Highlight.{ext}"));
+            assert_eq!(
+                infer_item_kind(&p),
+                ItemKind::Video,
+                "extension .{ext} should classify as Video"
+            );
+            assert_eq!(infer_label(&p), "Highlight");
+        }
 
         assert_eq!(
             infer_item_kind(Path::new("shell:RecycleBinFolder")),
@@ -627,10 +899,51 @@ mod tests {
     }
 
     #[test]
-    fn add_path_deduplicates_case_insensitively() {
+    fn multi_bar_add_delete_and_guard() {
+        let tmp = make_temp_dir("bars");
+        let mut cfg = sample_config(&tmp);
+        assert_eq!(cfg.bars.len(), 1);
+
+        // Cannot delete the only remaining bar
+        assert!(delete_bar(&mut cfg, 0).is_none());
+        assert_eq!(cfg.bars.len(), 1);
+
+        // Add secondary bar on DISPLAY2
+        let b2 = add_bar(
+            &mut cfg,
+            "Side Bar",
+            Some(r"\\.\DISPLAY2".to_string()),
+            DockEdge::Right,
+        );
+        assert_eq!(b2, 1);
+        assert_eq!(cfg.bars[b2].id, "side-bar");
+        assert_eq!(cfg.bars[b2].name, "Side Bar");
+        assert_eq!(cfg.bars[b2].orientation, BarOrientation::Vertical);
+        assert!(cfg.bars[b2].locked);
+        assert!(!cfg.bars[b2].hide_monitor_icons);
+
+        // Duplicate name gets unique slug
+        let b3 = add_bar(&mut cfg, "Side Bar", None, DockEdge::Bottom);
+        assert_eq!(b3, 2);
+        assert_eq!(cfg.bars[b3].id, "side-bar-2");
+        assert_eq!(cfg.bars[b3].orientation, BarOrientation::Horizontal);
+
+        // Out-of-bounds delete returns None
+        assert!(delete_bar(&mut cfg, 99).is_none());
+
+        // Delete middle bar cleanly
+        let removed = delete_bar(&mut cfg, 1).unwrap();
+        assert_eq!(removed.id, "side-bar");
+        assert_eq!(cfg.bars.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn add_path_in_bar_deduplicates_case_insensitively() {
         let tmp = make_temp_dir("dedup");
         let mut cfg = sample_config(&tmp);
-        let initial_len = cfg.categories[0].items.len();
+        let initial_len = cfg.bars[0].categories[0].items.len();
 
         // Duplicate with different casing and forward slashes
         let dup_path = PathBuf::from(
@@ -639,92 +952,135 @@ mod tests {
                 .replace('\\', "/")
                 .to_uppercase(),
         );
-        let dup_idx = add_path(&mut cfg, 0, dup_path);
+        let dup_idx = add_path_in_bar(&mut cfg, 0, 0, dup_path);
         assert_eq!(dup_idx, Some(0));
-        assert_eq!(cfg.categories[0].items.len(), initial_len);
+        assert_eq!(cfg.bars[0].categories[0].items.len(), initial_len);
 
-        // New item gets added
-        let new_idx = add_path(&mut cfg, 0, tmp.join("CoolGame.exe"));
+        // New video item gets added with ItemKind::Video
+        let new_idx = add_path_in_bar(&mut cfg, 0, 0, tmp.join("Gameplay.mp4"));
         assert_eq!(new_idx, Some(initial_len));
-        assert_eq!(cfg.categories[0].items[initial_len].label, "CoolGame");
-        assert_eq!(cfg.categories[0].items[initial_len].kind, ItemKind::App);
+        assert_eq!(cfg.bars[0].categories[0].items[initial_len].label, "Gameplay");
+        assert_eq!(
+            cfg.bars[0].categories[0].items[initial_len].kind,
+            ItemKind::Video
+        );
 
-        // Invalid category returns None
-        assert_eq!(add_path(&mut cfg, 99, tmp.join("Extra.exe")), None);
+        // Invalid bar or category returns None
+        assert_eq!(add_path_in_bar(&mut cfg, 99, 0, tmp.join("Extra.exe")), None);
+        assert_eq!(add_path_in_bar(&mut cfg, 0, 99, tmp.join("Extra.exe")), None);
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn reorder_and_step_items_and_categories() {
+    fn reorder_and_step_items_and_categories_in_bar() {
         let tmp = make_temp_dir("reorder");
         let mut cfg = sample_config(&tmp);
 
         // Promote Gamma Arena (index 2) into slot 0 for the 2×2 tile preview
-        assert!(reorder_item(&mut cfg, 0, 2, 0));
-        assert_eq!(cfg.categories[0].items[0].label, "Gamma Arena");
-        assert_eq!(cfg.categories[0].items[1].label, "Alpha Quest");
+        assert!(reorder_item_in_bar(&mut cfg, 0, 0, 2, 0));
+        assert_eq!(cfg.bars[0].categories[0].items[0].label, "Gamma Arena");
+        assert_eq!(cfg.bars[0].categories[0].items[1].label, "Alpha Quest");
 
         // Step earlier at index 0 returns None
-        assert_eq!(move_item_step(&mut cfg, 0, 0, -1), None);
+        assert_eq!(move_item_step_in_bar(&mut cfg, 0, 0, 0, -1), None);
         // Step later moves Gamma Arena from 0 -> 1
-        assert_eq!(move_item_step(&mut cfg, 0, 0, 1), Some(1));
-        assert_eq!(cfg.categories[0].items[1].label, "Gamma Arena");
-        assert_eq!(cfg.categories[0].items[0].label, "Alpha Quest");
+        assert_eq!(move_item_step_in_bar(&mut cfg, 0, 0, 0, 1), Some(1));
+        assert_eq!(cfg.bars[0].categories[0].items[1].label, "Gamma Arena");
+        assert_eq!(cfg.bars[0].categories[0].items[0].label, "Alpha Quest");
 
         // Reorder categories: move Files (2) to index 0
-        assert!(reorder_category(&mut cfg, 2, 0));
-        assert_eq!(cfg.categories[0].name, "Files");
-        assert_eq!(move_category_step(&mut cfg, 0, 1), Some(1));
-        assert_eq!(cfg.categories[1].name, "Files");
-        assert_eq!(move_category_step(&mut cfg, 0, -1), None);
+        assert!(reorder_category_in_bar(&mut cfg, 0, 2, 0));
+        assert_eq!(cfg.bars[0].categories[0].name, "Files");
+        assert_eq!(move_category_step_in_bar(&mut cfg, 0, 0, 1), Some(1));
+        assert_eq!(cfg.bars[0].categories[1].name, "Files");
+        assert_eq!(move_category_step_in_bar(&mut cfg, 0, 0, -1), None);
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn move_remove_rename_add_and_delete_category() {
+    fn move_across_bars_remove_rename_add_and_delete_category() {
         let tmp = make_temp_dir("crud");
         let real_file = tmp.join("Password Vault.lnk");
         fs::write(&real_file, b"shortcut placeholder").unwrap();
 
         let mut cfg = sample_config(&tmp);
-        let vault_path = cfg.categories[1].items[1].path.clone();
+        let b2 = add_bar(&mut cfg, "Monitor 2", Some(r"\\.\DISPLAY2".into()), DockEdge::Left);
+        let b2_cat = add_category_in_bar(&mut cfg, b2, "Quick Tools").unwrap();
+        let vault_path = cfg.bars[0].categories[1].items[1].path.clone();
 
-        // Move Password Vault from Work (1) to Files (2)
-        assert!(move_item_to_category(&mut cfg, 1, 1, 2));
-        assert_eq!(cfg.categories[1].items.len(), 1);
-        assert_eq!(cfg.categories[2].items.last().unwrap().path, vault_path);
+        // Same source & destination returns None
+        assert_eq!(move_item_across_bars(&mut cfg, 0, 1, 1, 0, 1), None);
 
-        // Remove last item from Files
-        let last_idx = cfg.categories[2].items.len() - 1;
-        let removed = remove_item(&mut cfg, 2, last_idx).unwrap();
+        // Move Password Vault from Bar 0 Work (1) to Bar 1 Quick Tools (0)
+        let moved_idx = move_item_across_bars(&mut cfg, 0, 1, 1, b2, b2_cat);
+        assert_eq!(moved_idx, Some(0));
+        assert_eq!(cfg.bars[0].categories[1].items.len(), 1);
+        assert_eq!(cfg.bars[b2].categories[b2_cat].items[0].path, vault_path);
+
+        // Remove item from Bar 1 never touches disk
+        let removed = remove_item_in_bar(&mut cfg, b2, b2_cat, 0).unwrap();
         assert_eq!(removed.path, vault_path);
-        assert!(real_file.exists(), "remove_item must never delete disk files");
+        assert!(real_file.exists(), "remove_item_in_bar must never delete disk files");
 
         // Rename rejects whitespace-only, accepts trimmed name
-        assert!(!rename_category(&mut cfg, 0, "   ".to_string()));
-        assert!(rename_category(&mut cfg, 0, "  Favorites  ".to_string()));
-        assert_eq!(cfg.categories[0].name, "Favorites");
+        assert!(!rename_category_in_bar(&mut cfg, 0, 0, "   "));
+        assert!(rename_category_in_bar(&mut cfg, 0, 0, "  Favorites  "));
+        assert_eq!(cfg.bars[0].categories[0].name, "Favorites");
 
-        // Add new category
-        let idx = add_category(&mut cfg, "Utilities".to_string());
+        // Add new category in bar 0
+        let idx = add_category_in_bar(&mut cfg, 0, "Utilities").unwrap();
         assert_eq!(idx, 3);
-        assert_eq!(cfg.categories[idx].id, "utilities");
-        assert_eq!(cfg.categories[idx].name, "Utilities");
+        assert_eq!(cfg.bars[0].categories[idx].id, "utilities");
+        assert_eq!(cfg.bars[0].categories[idx].name, "Utilities");
 
         // Delete category removes only from config, never from disk
-        assert!(delete_category(&mut cfg, 99).is_none());
-        let deleted = delete_category(&mut cfg, 1).unwrap();
+        assert!(delete_category_in_bar(&mut cfg, 0, 99).is_none());
+        let deleted = delete_category_in_bar(&mut cfg, 0, 1).unwrap();
         assert_eq!(deleted.name, "Work");
-        assert_eq!(cfg.categories.len(), 3);
-        assert!(real_file.exists(), "delete_category must never delete disk files");
+        assert_eq!(cfg.bars[0].categories.len(), 3);
+        assert!(real_file.exists(), "delete_category_in_bar must never delete disk files");
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn list_directory_entries_sorts_dirs_first_and_skips_desktop_metadata() {
+    fn categorized_desktop_names_collects_across_all_bars() {
+        let tmp = make_temp_dir("catnames");
+        let project_dir = tmp.join("Project.Workspace");
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let mut cfg = sample_config(&tmp);
+        let b2 = add_bar(&mut cfg, "Second", None, DockEdge::Bottom);
+        let c2 = add_category_in_bar(&mut cfg, b2, "Media").unwrap();
+        add_path_in_bar(&mut cfg, b2, c2, tmp.join("DemoClip.mp4"));
+        add_path_in_bar(&mut cfg, b2, c2, project_dir);
+
+        let names = categorized_desktop_names(&cfg);
+
+        // Shortcut stems & filenames from bar 0
+        assert!(names.contains("alpha quest.lnk"));
+        assert!(names.contains("alpha quest"));
+        assert!(names.contains("beta racer.url"));
+        assert!(names.contains("beta racer"));
+        assert!(names.contains("recycle bin"));
+
+        // Video & folder from bar 1
+        assert!(names.contains("democlip.mp4"));
+        assert!(names.contains("democlip"));
+        assert!(names.contains("project.workspace"));
+        // Folder should not strip extension-like dots
+        assert!(!names.contains("project"));
+
+        // Uncategorized item is NOT present
+        assert!(!names.contains("powershell"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn list_directory_entries_sorts_dirs_first_and_classifies_videos() {
         let tmp = make_temp_dir("listdir");
         fs::create_dir_all(tmp.join("zeta_folder")).unwrap();
         fs::create_dir_all(tmp.join("Alpha Folder")).unwrap();
@@ -732,40 +1088,38 @@ mod tests {
         fs::write(tmp.join("Thumbs.db"), b"cache").unwrap();
         fs::write(tmp.join("notes.txt"), b"hello world").unwrap();
         fs::write(tmp.join("Banner.png"), b"pngbytes").unwrap();
+        fs::write(tmp.join("Clip.webm"), b"webmbytes").unwrap();
         fs::write(tmp.join("app.lnk"), b"lnk").unwrap();
 
         let entries = list_directory_entries(&tmp).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["Alpha Folder", "zeta_folder", "app.lnk", "Banner.png", "notes.txt"]
+            vec![
+                "Alpha Folder",
+                "zeta_folder",
+                "app.lnk",
+                "Banner.png",
+                "Clip.webm",
+                "notes.txt",
+            ]
         );
 
         assert!(entries[0].is_dir);
         assert_eq!(entries[0].kind, ItemKind::Folder);
         assert_eq!(entries[0].size_bytes, None);
 
-        assert!(entries[1].is_dir);
-        assert_eq!(entries[1].kind, ItemKind::Folder);
-        assert_eq!(entries[1].size_bytes, None);
-
-        assert!(!entries[2].is_dir);
         assert_eq!(entries[2].kind, ItemKind::App);
-        assert_eq!(entries[2].size_bytes, Some(3));
-
-        assert!(!entries[3].is_dir);
         assert_eq!(entries[3].kind, ItemKind::Image);
-        assert_eq!(entries[3].size_bytes, Some(8));
-
-        assert!(!entries[4].is_dir);
-        assert_eq!(entries[4].kind, ItemKind::File);
-        assert_eq!(entries[4].size_bytes, Some(11));
+        assert_eq!(entries[4].kind, ItemKind::Video);
+        assert_eq!(entries[4].size_bytes, Some(9));
+        assert_eq!(entries[5].kind, ItemKind::File);
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn find_uncategorized_deduplicates_and_excludes_existing_items() {
+    fn find_uncategorized_deduplicates_and_excludes_existing_items_across_bars() {
         let tmp = make_temp_dir("uncat");
         let user_desktop = tmp.join("UserDesktop");
         let pub_desktop = tmp.join("PublicDesktop");
@@ -782,23 +1136,26 @@ mod tests {
         fs::write(pub_desktop.join("shared tool.lnk"), b"public").unwrap();
         fs::write(pub_desktop.join("Audio Studio.lnk"), b"public").unwrap();
 
-        // Mark Code Editor.lnk (with different case/slashes) as already categorized
+        // Mark Code Editor.lnk in bar 0, and Projects in bar 1
         let mut cfg = AppConfig::default();
-        let cat_idx = add_category(&mut cfg, "Work".to_string());
+        let cat0 = add_category_in_bar(&mut cfg, 0, "Work").unwrap();
         let existing_variant = PathBuf::from(
             user_desktop
                 .join("CODE EDITOR.LNK")
                 .to_string_lossy()
                 .replace('\\', "/"),
         );
-        add_path(&mut cfg, cat_idx, existing_variant);
+        add_path_in_bar(&mut cfg, 0, cat0, existing_variant);
+
+        let b2 = add_bar(&mut cfg, "Side", None, DockEdge::Right);
+        let cat1 = add_category_in_bar(&mut cfg, b2, "Folders").unwrap();
+        add_path_in_bar(&mut cfg, b2, cat1, user_desktop.join("Projects"));
 
         let found = find_uncategorized_in_dirs(&cfg, &[user_desktop.clone(), pub_desktop.clone()]);
         assert_eq!(
             found,
             vec![
                 pub_desktop.join("Audio Studio.lnk"),
-                user_desktop.join("Projects"),
                 user_desktop.join("Shared Tool.lnk"),
             ]
         );

@@ -1,15 +1,17 @@
-//! Configuration persistence (`%APPDATA%\DesktopFolders\config.json`), portable Desktop
-//! auto-categorization, synthetic showcase demo workspace builder, and Windows startup
-//! (`HKCU\...\Run`) registry management.
+//! Configuration persistence (`%APPDATA%\TileDock\config.json` with seamless migration from
+//! legacy `%APPDATA%\DesktopFolders\config.json`), portable Desktop auto-categorization,
+//! synthetic showcase demo workspace builder (including multi-frame animated GIF), and Windows
+//! startup (`HKCU\...\Run\TileDock`) registry management.
 //!
-//! Owned by Builder 1 (`core-data`).
+//! Owned by Builder A (`core-data-v3`).
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use image::{ImageBuffer, ImageFormat, Rgba};
+use image::codecs::gif::{GifEncoder, Repeat};
+use image::{Delay, Frame, ImageBuffer, ImageFormat, Rgba};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
@@ -19,19 +21,23 @@ use windows::Win32::System::Registry::{
 
 use crate::catalog;
 use crate::launcher;
-use crate::types::{AppConfig, AppError, AppResult, Category, DockEdge, ItemKind, TileItem};
+use crate::types::{
+    AppConfig, AppError, AppResult, BarOrientation, Category, DockBarConfig, DockEdge, ItemKind,
+    TileItem,
+};
 
-const APP_DIR_NAME: &str = "DesktopFolders";
+const APP_DIR_NAME: &str = "TileDock";
+const LEGACY_APP_DIR_NAME: &str = "DesktopFolders";
 const CONFIG_FILE_NAME: &str = "config.json";
 const ICON_BACKUP_FILE_NAME: &str = "icon_positions_backup.json";
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const RUN_VALUE_NAME: PCWSTR = w!("DesktopFolders");
+const RUN_VALUE_NAME: PCWSTR = w!("TileDock");
+const LEGACY_RUN_VALUE_NAME: PCWSTR = w!("DesktopFolders");
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Returns `%APPDATA%\DesktopFolders`, creating it if necessary.
-pub fn app_data_dir() -> AppResult<PathBuf> {
-    let base = std::env::var_os("APPDATA")
+fn roaming_app_data_base() -> AppResult<PathBuf> {
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
@@ -39,19 +45,29 @@ pub fn app_data_dir() -> AppResult<PathBuf> {
         })
         .ok_or_else(|| {
             AppError::Config("Neither APPDATA nor USERPROFILE environment variable is set".into())
-        })?;
+        })
+}
 
-    let dir = base.join(APP_DIR_NAME);
+/// Returns `%APPDATA%\TileDock`, creating it if necessary.
+pub fn app_data_dir() -> AppResult<PathBuf> {
+    let dir = roaming_app_data_base()?.join(APP_DIR_NAME);
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
-/// Returns `%APPDATA%\DesktopFolders\config.json`.
+/// Returns `%APPDATA%\TileDock\config.json`.
 pub fn config_path() -> AppResult<PathBuf> {
     Ok(app_data_dir()?.join(CONFIG_FILE_NAME))
 }
 
-/// Returns `%APPDATA%\DesktopFolders\icon_positions_backup.json`.
+/// Returns legacy `%APPDATA%\DesktopFolders\config.json` without creating the legacy folder.
+pub fn legacy_config_path() -> AppResult<PathBuf> {
+    Ok(roaming_app_data_base()?
+        .join(LEGACY_APP_DIR_NAME)
+        .join(CONFIG_FILE_NAME))
+}
+
+/// Returns `%APPDATA%\TileDock\icon_positions_backup.json`.
 pub fn icon_backup_path() -> AppResult<PathBuf> {
     Ok(app_data_dir()?.join(ICON_BACKUP_FILE_NAME))
 }
@@ -90,6 +106,7 @@ fn classify_desktop_path(path: &Path) -> usize {
     match kind {
         ItemKind::ShellSpecial => CAT_FILES,
         ItemKind::Image => CAT_IMAGES,
+        ItemKind::Video => CAT_MEDIA,
         ItemKind::Url => {
             if contains_any_keyword(&label_lower, &["docs", "github", "jira", "notion", "mail"]) {
                 CAT_WORK
@@ -100,12 +117,23 @@ fn classify_desktop_path(path: &Path) -> usize {
         ItemKind::Folder => {
             if contains_any_keyword(
                 &label_lower,
-                &["image", "photo", "picture", "wallpaper", "screenshot", "art", "meme", "gif"],
+                &[
+                    "image",
+                    "photo",
+                    "picture",
+                    "wallpaper",
+                    "screenshot",
+                    "art",
+                    "meme",
+                    "gif",
+                ],
             ) {
                 CAT_IMAGES
             } else if contains_any_keyword(
                 &label_lower,
-                &["video", "audio", "music", "record", "stream", "clip", "media", "podcast"],
+                &[
+                    "video", "audio", "music", "record", "stream", "clip", "media", "podcast",
+                ],
             ) {
                 CAT_MEDIA
             } else if contains_any_keyword(&label_lower, &["game", "steam", "rom", "mod"]) {
@@ -284,7 +312,7 @@ fn classify_desktop_path(path: &Path) -> usize {
         ItemKind::File => {
             if matches!(
                 ext_lower.as_str(),
-                "mp4" | "mkv" | "avi" | "mov" | "webm" | "mp3" | "wav" | "flac" | "ogg" | "m4a"
+                "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma"
             ) {
                 CAT_MEDIA
             } else {
@@ -294,14 +322,19 @@ fn classify_desktop_path(path: &Path) -> usize {
     }
 }
 
-/// Builds a starter 6-category config (`Games`, `Work`, `Tools`, `Media`, `Images`, `Files`)
-/// by scanning `dirs` in priority order (User Desktop first, then Public Desktop) and
-/// auto-categorizing discovered items without moving any underlying files.
+/// Builds a v3 starter 6-category config (`Games`, `Work`, `Tools`, `Media`, `Images`, `Files`)
+/// inside 1 primary `DockBarConfig` named `"Main"` by scanning `dirs` in priority order
+/// (User Desktop first, then Public Desktop) without moving any underlying files.
 fn default_config_from_dirs(dirs: &[PathBuf]) -> AppConfig {
-    let mut cfg = AppConfig {
-        version: 1,
+    let primary_bar = DockBarConfig {
+        id: "main".to_string(),
+        name: "Main".to_string(),
+        monitor_name: None,
         dock_edge: DockEdge::Top,
-        hide_main_icons: true,
+        orientation: BarOrientation::Horizontal,
+        position: None,
+        locked: true,
+        hide_monitor_icons: true,
         categories: vec![
             Category {
                 id: "games".to_string(),
@@ -336,13 +369,19 @@ fn default_config_from_dirs(dirs: &[PathBuf]) -> AppConfig {
         ],
     };
 
+    let mut cfg = AppConfig {
+        version: 3,
+        bars: vec![primary_bar],
+        ..AppConfig::default()
+    };
+
     for path in catalog::scan_deduplicated_desktop_dirs(dirs) {
         let cat_idx = classify_desktop_path(&path);
-        let _ = catalog::add_path(&mut cfg, cat_idx, path);
+        let _ = catalog::add_path_in_bar(&mut cfg, 0, cat_idx, path);
     }
 
     // Always provide Recycle Bin in Files so the starter config works cleanly even on an empty desktop.
-    cfg.categories[CAT_FILES].items.push(item(
+    cfg.bars[0].categories[CAT_FILES].items.push(item(
         "files-recycle-bin",
         "Recycle Bin",
         PathBuf::from("shell:RecycleBinFolder"),
@@ -352,9 +391,9 @@ fn default_config_from_dirs(dirs: &[PathBuf]) -> AppConfig {
     cfg
 }
 
-/// Builds a 100% portable starter 6-category config (`Games`, `Work`, `Tools`, `Media`,
-/// `Images`, `Files`) by dynamically scanning `%USERPROFILE%\Desktop` and `%PUBLIC%\Desktop`
-/// without moving any underlying files.
+/// Builds a 100% portable v3 starter config (`version: 3`, 1 primary `DockBarConfig` named `"Main"`,
+/// `locked: true`, `hide_monitor_icons: true`) by dynamically scanning `%USERPROFILE%\Desktop`
+/// and `%PUBLIC%\Desktop` without moving any underlying files.
 pub fn default_config() -> AppConfig {
     let dirs = catalog::desktop_scan_dirs();
     default_config_from_dirs(&dirs)
@@ -389,8 +428,75 @@ fn write_procedural_png(
             img.put_pixel(x, y, Rgba([r, g, b, 255]));
         }
     }
-    img.save_with_format(path, ImageFormat::Png)
-        .map_err(|e| AppError::Config(format!("failed to write demo PNG {}: {e}", path.display())))?;
+    img.save_with_format(path, ImageFormat::Png).map_err(|e| {
+        AppError::Config(format!("failed to write demo PNG {}: {e}", path.display()))
+    })?;
+    Ok(())
+}
+
+/// Generates a real multi-frame animated `.gif` (looping neon prism pulse wave) via `image` crate
+/// so Image/GIF Viewer and hover-enlarge showcase snapshots have authentic animated media.
+fn generate_demo_animated_gif(path: &Path) -> AppResult<()> {
+    const SIZE: u32 = 160;
+    const FRAME_COUNT: usize = 10;
+
+    let file = File::create(path)?;
+    let mut encoder = GifEncoder::new_with_speed(file, 15);
+    encoder
+        .set_repeat(Repeat::Infinite)
+        .map_err(|e| AppError::Config(format!("failed to set GIF repeat: {e}")))?;
+
+    let denom = (SIZE - 1) as f32;
+    for frame_idx in 0..FRAME_COUNT {
+        let phase = (frame_idx as f32 / FRAME_COUNT as f32) * std::f32::consts::TAU;
+        let mut buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(SIZE, SIZE);
+
+        for y in 0..SIZE {
+            let v = y as f32 / denom;
+            let dy = v - 0.5;
+            for x in 0..SIZE {
+                let u = x as f32 / denom;
+                let dx = u - 0.5;
+                let r = (dx * dx + dy * dy).sqrt();
+                let angle = dy.atan2(dx);
+
+                // Deep cosmic indigo backdrop
+                let mut c = [
+                    lerp_u8(14.0, 26.0, v),
+                    lerp_u8(16.0, 22.0, v),
+                    lerp_u8(42.0, 68.0, v),
+                ];
+
+                // Expanding glowing neon rings driven by phase
+                let ring_wave = ((r * 18.0 - phase).sin() * 0.5 + 0.5).powf(3.0);
+                let radial_fade = (1.0 - (r * 1.45)).clamp(0.0, 1.0);
+                let cyan_intensity = ring_wave * radial_fade * 0.92;
+                c = blend_rgb(c, [56, 226, 255], cyan_intensity);
+
+                // Rotating violet/magenta orbital ribbon
+                let swirl = ((angle * 2.0 + r * 8.0 - phase).cos() * 0.5 + 0.5).powf(4.0);
+                c = blend_rgb(c, [196, 98, 255], swirl * radial_fade * 0.65);
+
+                // Pulsing golden core orb
+                let core_radius = 0.13 + 0.025 * phase.sin();
+                if r < core_radius {
+                    let t = (1.0 - r / core_radius).clamp(0.0, 1.0);
+                    c = blend_rgb(c, [255, 224, 130], t * 0.95);
+                }
+
+                buf.put_pixel(x, y, Rgba([c[0], c[1], c[2], 255]));
+            }
+        }
+
+        let frame = Frame::from_parts(buf, 0, 0, Delay::from_numer_denom_ms(80, 1));
+        encoder.encode_frame(frame).map_err(|e| {
+            AppError::Config(format!(
+                "failed to encode demo GIF frame {frame_idx} for {}: {e}",
+                path.display()
+            ))
+        })?;
+    }
+
     Ok(())
 }
 
@@ -405,11 +511,15 @@ fn generate_demo_artworks(dir: &Path) -> AppResult<()> {
             lerp_u8(42.0, 68.0, v),
         ];
         let wave1 = 0.34 + 0.11 * (u * 5.2 + 0.4).sin() + 0.04 * (u * 11.0).cos();
-        let band1 = (1.0 - ((v - wave1).abs() / 0.16)).clamp(0.0, 1.0).powf(1.6);
+        let band1 = (1.0 - ((v - wave1).abs() / 0.16))
+            .clamp(0.0, 1.0)
+            .powf(1.6);
         c = blend_rgb(c, [46, 232, 178], band1 * 0.85);
 
         let wave2 = 0.46 + 0.09 * (u * 4.4 - 1.2).cos();
-        let band2 = (1.0 - ((v - wave2).abs() / 0.14)).clamp(0.0, 1.0).powf(1.8);
+        let band2 = (1.0 - ((v - wave2).abs() / 0.14))
+            .clamp(0.0, 1.0)
+            .powf(1.8);
         c = blend_rgb(c, [132, 92, 246], band2 * 0.72);
 
         // Glowing crescent moon
@@ -439,11 +549,7 @@ fn generate_demo_artworks(dir: &Path) -> AppResult<()> {
             let d = ((u - 0.5).powi(2) + (v - 0.44).powi(2)).sqrt();
             if d < 0.22 {
                 let st = ((v - 0.22) / 0.44).clamp(0.0, 1.0);
-                let sun = [
-                    255,
-                    lerp_u8(214.0, 74.0, st),
-                    lerp_u8(94.0, 136.0, st),
-                ];
+                let sun = [255, lerp_u8(214.0, 74.0, st), lerp_u8(94.0, 136.0, st)];
                 c = blend_rgb(c, sun, ((0.22 - d) * 28.0).clamp(0.0, 1.0));
             }
             c
@@ -488,13 +594,15 @@ fn generate_demo_artworks(dir: &Path) -> AppResult<()> {
             c = blend_rgb(c, [255, 240, 178], glow);
         }
 
-        let peak_back = 0.64 - 0.19 * (1.0 - (u * 2.2 - 0.7).abs()).max(0.0)
+        let peak_back = 0.64
+            - 0.19 * (1.0 - (u * 2.2 - 0.7).abs()).max(0.0)
             - 0.14 * (1.0 - (u * 2.5 - 1.8).abs()).max(0.0);
         if v > peak_back {
             c = [66, 38, 86];
         }
 
-        let peak_front = 0.79 - 0.18 * (1.0 - (u * 2.4 - 0.45).abs()).max(0.0)
+        let peak_front = 0.79
+            - 0.18 * (1.0 - (u * 2.4 - 0.45).abs()).max(0.0)
             - 0.21 * (1.0 - (u * 2.1 - 1.55).abs()).max(0.0);
         if v > peak_front {
             c = [28, 22, 48];
@@ -578,6 +686,9 @@ fn generate_demo_artworks(dir: &Path) -> AppResult<()> {
         }
         c
     })?;
+
+    // 7. Pulse_Wave.gif: Multi-frame animated neon wave GIF for built-in viewer & hover-enlarge demos
+    generate_demo_animated_gif(&dir.join("Pulse_Wave.gif"))?;
 
     Ok(())
 }
@@ -667,11 +778,13 @@ fn generate_demo_game_covers(dir: &Path) -> AppResult<()> {
 }
 
 /// Creates a clean, privacy-safe synthetic workspace under `temp_root` for public GitHub README
-/// showcase screenshots (`--snapshot-demo`) and returns a ready-to-render 6-category `AppConfig`
-/// (`Games`, `Work`, `Creative`, `Media`, `Photos`, `Files`).
+/// showcase screenshots (`--snapshot-demo`) and returns a ready-to-render v3 `AppConfig`
+/// (`version: 3`, 1 primary `DockBarConfig` named `"Main"` with 6 categories:
+/// `Games`, `Work`, `Creative`, `Media`, `Photos`, `Files`).
 ///
-/// Uses generated colorful synthetic PNG artwork, real subfolders, clean demo documents, and
-/// built-in Windows executables present on every Windows 11 installation.
+/// Uses generated colorful synthetic PNG artwork, a real multi-frame animated `.gif`, real
+/// subfolders, clean demo documents, and built-in Windows executables present on every Windows 11
+/// installation.
 pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
     fs::create_dir_all(temp_root)?;
 
@@ -714,7 +827,7 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
         fs::create_dir_all(photos_dir.join(sub))?;
     }
 
-    // Generate crisp procedural PNG artwork in Photos and copy into Projects / Wallpapers / Design Assets.
+    // Generate crisp procedural PNG artwork + animated GIF in Photos and copy into Projects / etc.
     generate_demo_artworks(&photos_dir)?;
     generate_demo_game_covers(&games_dir)?;
 
@@ -725,6 +838,7 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
         "Studio_Badge.png",
         "Synthwave.png",
         "Blueprint_01.png",
+        "Pulse_Wave.gif",
     ] {
         let src = photos_dir.join(art);
         fs::copy(&src, projects_dir.join(art))?;
@@ -758,11 +872,11 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
     // Write clean demo text, markdown, and JSON documents.
     fs::write(
         projects_dir.join("README.md"),
-        "# Desktop Folders Demo Workspace\n\nClean synthetic files for showcase previews.\n",
+        "# TileDock Demo Workspace\n\nClean synthetic files for showcase previews.\n",
     )?;
     fs::write(
         projects_dir.join("roadmap.txt"),
-        "1. Instant hover open\n2. In-app expanding File Explorer\n3. Portable open-source defaults\n",
+        "1. Multi-bar multi-monitor docks\n2. In-app expanding File Explorer\n3. Built-in Image, GIF & Video Viewer\n",
     )?;
     fs::write(
         projects_dir.join("workspace.json"),
@@ -770,7 +884,7 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
     )?;
     fs::write(
         photos_dir.join("README.md"),
-        "# Demo Artwork Gallery\n\nGenerated procedural PNG previews.\n",
+        "# Demo Artwork Gallery\n\nGenerated procedural PNG and animated GIF previews.\n",
     )?;
     fs::write(
         photos_dir.join("palette.json"),
@@ -782,7 +896,7 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
     )?;
     fs::write(
         archive_dir.join("changelog.md"),
-        "# Changelog\n\n- Initial release\n",
+        "# Changelog\n\n- TileDock v0.3.0\n",
     )?;
 
     let notepad = PathBuf::from(r"C:\Windows\notepad.exe");
@@ -791,15 +905,16 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
     let powershell = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
     let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
 
-    let pick_system_exe = |candidates: &[(&str, &str)], fallback: (&str, &str)| -> (String, PathBuf) {
-        for &(label, path) in candidates {
-            let p = PathBuf::from(path);
-            if p.exists() {
-                return (label.to_string(), p);
+    let pick_system_exe =
+        |candidates: &[(&str, &str)], fallback: (&str, &str)| -> (String, PathBuf) {
+            for &(label, path) in candidates {
+                let p = PathBuf::from(path);
+                if p.exists() {
+                    return (label.to_string(), p);
+                }
             }
-        }
-        (fallback.0.to_string(), PathBuf::from(fallback.1))
-    };
+            (fallback.0.to_string(), PathBuf::from(fallback.1))
+        };
 
     let (creative_app_label, creative_app_path) = pick_system_exe(
         &[
@@ -863,18 +978,8 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
         id: "work".to_string(),
         name: "Work".to_string(),
         items: vec![
-            item(
-                "work-powershell",
-                "PowerShell",
-                powershell,
-                ItemKind::App,
-            ),
-            item(
-                "work-command-prompt",
-                "Command Prompt",
-                cmd,
-                ItemKind::App,
-            ),
+            item("work-powershell", "PowerShell", powershell, ItemKind::App),
+            item("work-command-prompt", "Command Prompt", cmd, ItemKind::App),
             item("work-notepad", "Notepad", notepad, ItemKind::App),
             item("work-calculator", "Calculator", calc, ItemKind::App),
             item(
@@ -952,6 +1057,12 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
         name: "Media".to_string(),
         items: vec![
             item(
+                "media-pulse-wave",
+                "Pulse Wave",
+                photos_dir.join("Pulse_Wave.gif"),
+                ItemKind::Image,
+            ),
+            item(
                 "media-synthwave",
                 "Synthwave",
                 photos_dir.join("Synthwave.png"),
@@ -992,6 +1103,12 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
                 "photos-aurora",
                 "Aurora",
                 photos_dir.join("Aurora.png"),
+                ItemKind::Image,
+            ),
+            item(
+                "photos-pulse-wave",
+                "Pulse Wave",
+                photos_dir.join("Pulse_Wave.gif"),
                 ItemKind::Image,
             ),
             item(
@@ -1058,41 +1175,82 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
                 design_assets_dir,
                 ItemKind::Folder,
             ),
-            item("files-3d-models", "3D Models", models_3d_dir, ItemKind::Folder),
+            item(
+                "files-3d-models",
+                "3D Models",
+                models_3d_dir,
+                ItemKind::Folder,
+            ),
             item("files-scripts", "Scripts", scripts_dir, ItemKind::Folder),
             item("files-exports", "Exports", exports_dir, ItemKind::Folder),
         ],
     };
 
     Ok(AppConfig {
-        version: 1,
-        dock_edge: DockEdge::Top,
-        hide_main_icons: true,
-        categories: vec![games, work, creative, media, photos, files],
+        version: 3,
+        bars: vec![DockBarConfig {
+            id: "main".to_string(),
+            name: "Main".to_string(),
+            monitor_name: None,
+            dock_edge: DockEdge::Top,
+            orientation: BarOrientation::Horizontal,
+            position: None,
+            locked: true,
+            hide_monitor_icons: true,
+            categories: vec![games, work, creative, media, photos, files],
+        }],
+        ..AppConfig::default()
     })
 }
 
-/// Loads config from `%APPDATA%\DesktopFolders\config.json`, or creates & saves `default_config()`.
-pub fn load_or_create_config() -> AppResult<AppConfig> {
-    let path = config_path()?;
-    if path.exists() {
-        load_config_from(&path)
-    } else {
-        let cfg = default_config();
-        save_config_to(&cfg, &path)?;
-        Ok(cfg)
+/// Internal testable helper implementing primary load -> legacy migration -> default creation.
+fn load_or_create_config_at(
+    primary_path: &Path,
+    legacy_path: Option<&Path>,
+    default_scan_dirs: Option<&[PathBuf]>,
+) -> AppResult<AppConfig> {
+    if primary_path.exists() {
+        return load_config_from(primary_path);
     }
+
+    if let Some(legacy) = legacy_path {
+        if legacy.exists() {
+            let cfg = load_config_from(legacy)?;
+            save_config_to(&cfg, primary_path)?;
+            return Ok(cfg);
+        }
+    }
+
+    let cfg = match default_scan_dirs {
+        Some(dirs) => default_config_from_dirs(dirs),
+        None => default_config(),
+    };
+    save_config_to(&cfg, primary_path)?;
+    Ok(cfg)
 }
 
-/// Loads config from an explicit JSON file path.
+/// Loads config from `%APPDATA%\TileDock\config.json`, seamlessly migrating legacy
+/// `%APPDATA%\DesktopFolders\config.json` (normalizing v1/v2 into v3 `bars`) if present,
+/// or creates & saves `default_config()`.
+pub fn load_or_create_config() -> AppResult<AppConfig> {
+    let path = config_path()?;
+    let legacy = legacy_config_path().ok();
+    load_or_create_config_at(&path, legacy.as_deref(), None)
+}
+
+/// Loads config from an explicit JSON file path and upgrades v1/v2 schemas via `normalize_bars()`.
 pub fn load_config_from(path: &Path) -> AppResult<AppConfig> {
     let raw = fs::read_to_string(path)?;
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let config: AppConfig = serde_json::from_str(trimmed)?;
+    let mut config: AppConfig = serde_json::from_str(trimmed)?;
+    config.normalize_bars();
+    // Reset transient legacy serde-only fields after normalization so equality matches freshly saved v3.
+    config.dock_edge = DockEdge::default();
+    config.hide_main_icons = true;
     Ok(config)
 }
 
-/// Atomically saves config to `%APPDATA%\DesktopFolders\config.json`.
+/// Atomically saves config to `%APPDATA%\TileDock\config.json`.
 pub fn save_config(config: &AppConfig) -> AppResult<()> {
     let path = config_path()?;
     save_config_to(config, &path)
@@ -1146,7 +1304,7 @@ pub fn save_config_to(config: &AppConfig, path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Checks whether the current user startup registry value (`HKCU\...\Run\DesktopFolders`) exists.
+/// Checks whether the current user startup registry value (`HKCU\...\Run\TileDock`) exists.
 pub fn is_autostart_enabled() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
@@ -1177,7 +1335,8 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-/// Enables or disables launch-on-sign-in via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// Enables or disables launch-on-sign-in via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TileDock`,
+/// cleaning up any legacy `"DesktopFolders"` startup value on toggle.
 pub fn set_autostart_enabled(enabled: bool) -> AppResult<()> {
     let exe_cmd = if enabled {
         let exe = std::env::current_exe()?;
@@ -1199,6 +1358,9 @@ pub fn set_autostart_enabled(enabled: bool) -> AppResult<()> {
                 open_res.0
             )));
         }
+
+        // Clean up legacy DesktopFolders Run entry whenever toggling autostart.
+        let _ = RegDeleteValueW(hkey, LEGACY_RUN_VALUE_NAME);
 
         let op_res = if let Some(cmd) = exe_cmd {
             let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1230,12 +1392,11 @@ pub fn set_autostart_enabled(enabled: bool) -> AppResult<()> {
     }
 }
 
-/// Opens `config.json` in the user's default editor via ShellExecuteW.
+/// Opens `%APPDATA%\TileDock\config.json` in the user's default editor via ShellExecuteW.
 pub fn open_config_in_editor() -> AppResult<()> {
     let path = config_path()?;
     if !path.exists() {
-        let cfg = default_config();
-        save_config_to(&cfg, &path)?;
+        let _ = load_or_create_config()?;
     }
     launcher::shell_open_path(&path)
 }
@@ -1245,7 +1406,7 @@ pub fn open_config_file() -> AppResult<()> {
     open_config_in_editor()
 }
 
-/// Opens `%APPDATA%\DesktopFolders` in Windows Explorer.
+/// Opens `%APPDATA%\TileDock` in Windows Explorer.
 pub fn open_config_folder() -> AppResult<()> {
     let dir = app_data_dir()?;
     launcher::shell_open_path(&dir)
@@ -1254,13 +1415,16 @@ pub fn open_config_folder() -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::codecs::gif::GifDecoder;
+    use image::AnimationDecoder;
+    use std::io::BufReader;
 
     static CFG_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let seq = CFG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "desktop-folders-cfg-{label}-{}-{seq}",
+            "tiledock-cfg-{label}-{}-{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1269,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn default_config_scans_and_auto_categorizes_portable_desktop() {
+    fn default_config_scans_and_auto_categorizes_portable_desktop_including_videos() {
         let tmp = make_temp_dir("autocat");
         let user_desk = tmp.join("UserDesktop");
         let pub_desk = tmp.join("PublicDesktop");
@@ -1281,6 +1445,8 @@ mod tests {
         fs::write(user_desk.join("Space Quest.url"), b"[InternetShortcut]").unwrap();
         fs::write(user_desk.join("Visual Studio Code.lnk"), b"lnk").unwrap();
         fs::write(user_desk.join("OBS Studio.lnk"), b"lnk").unwrap();
+        fs::write(user_desk.join("Highlight.mp4"), b"mp4").unwrap();
+        fs::write(user_desk.join("Replay.webm"), b"webm").unwrap();
         fs::write(user_desk.join("PowerToys.lnk"), b"lnk").unwrap();
         fs::write(user_desk.join("Wallpaper.png"), b"img").unwrap();
         fs::create_dir_all(user_desk.join("Documents")).unwrap();
@@ -1290,34 +1456,45 @@ mod tests {
         fs::write(pub_desk.join("Steam.lnk"), b"public-game").unwrap();
 
         let cfg = default_config_from_dirs(&[user_desk.clone(), pub_desk.clone()]);
-        assert_eq!(cfg.version, 1);
-        assert_eq!(cfg.dock_edge, DockEdge::Top);
-        assert!(cfg.hide_main_icons);
+        assert_eq!(cfg.version, 3);
+        assert_eq!(cfg.bars.len(), 1);
+        let bar = &cfg.bars[0];
+        assert_eq!(bar.name, "Main");
+        assert_eq!(bar.dock_edge, DockEdge::Top);
+        assert_eq!(bar.orientation, BarOrientation::Horizontal);
+        assert!(bar.locked);
+        assert!(bar.hide_monitor_icons);
 
-        let names: Vec<&str> = cfg.categories.iter().map(|c| c.name.as_str()).collect();
+        let names: Vec<&str> = bar.categories.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
             vec!["Games", "Work", "Tools", "Media", "Images", "Files"]
         );
 
         // Games: Space Quest.url + Steam.lnk
-        assert_eq!(cfg.categories[CAT_GAMES].items.len(), 2);
+        assert_eq!(bar.categories[CAT_GAMES].items.len(), 2);
         // Work: Visual Studio Code.lnk
-        assert_eq!(cfg.categories[CAT_WORK].items.len(), 1);
-        assert_eq!(cfg.categories[CAT_WORK].items[0].label, "Visual Studio Code");
+        assert_eq!(bar.categories[CAT_WORK].items.len(), 1);
+        assert_eq!(bar.categories[CAT_WORK].items[0].label, "Visual Studio Code");
         // Tools: deduplicated PowerToys.lnk from User Desktop only
-        assert_eq!(cfg.categories[CAT_TOOLS].items.len(), 1);
+        assert_eq!(bar.categories[CAT_TOOLS].items.len(), 1);
         assert_eq!(
-            cfg.categories[CAT_TOOLS].items[0].path,
+            bar.categories[CAT_TOOLS].items[0].path,
             user_desk.join("PowerToys.lnk")
         );
-        // Media: OBS Studio.lnk
-        assert_eq!(cfg.categories[CAT_MEDIA].items.len(), 1);
+        // Media: Highlight.mp4 (Video), OBS Studio.lnk (App), Replay.webm (Video)
+        assert_eq!(bar.categories[CAT_MEDIA].items.len(), 3);
+        let videos: Vec<_> = bar.categories[CAT_MEDIA]
+            .items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Video)
+            .collect();
+        assert_eq!(videos.len(), 2);
         // Images: Wallpaper.png
-        assert_eq!(cfg.categories[CAT_IMAGES].items.len(), 1);
+        assert_eq!(bar.categories[CAT_IMAGES].items.len(), 1);
         // Files: Documents folder + Recycle Bin
-        assert_eq!(cfg.categories[CAT_FILES].items.len(), 2);
-        let recycle = cfg.categories[CAT_FILES]
+        assert_eq!(bar.categories[CAT_FILES].items.len(), 2);
+        let recycle = bar.categories[CAT_FILES]
             .items
             .iter()
             .find(|i| i.kind == ItemKind::ShellSpecial)
@@ -1328,11 +1505,13 @@ mod tests {
     }
 
     #[test]
-    fn default_config_returns_clean_non_empty_categories_on_empty_desktop() {
+    fn default_config_returns_clean_v3_bar_on_empty_desktop() {
         let tmp = make_temp_dir("empty");
         let cfg = default_config_from_dirs(&[tmp.clone()]);
-        assert_eq!(cfg.categories.len(), 6);
-        assert!(cfg.categories[CAT_FILES]
+        assert_eq!(cfg.version, 3);
+        assert_eq!(cfg.bars.len(), 1);
+        assert_eq!(cfg.bars[0].categories.len(), 6);
+        assert!(cfg.bars[0].categories[CAT_FILES]
             .items
             .iter()
             .any(|i| i.kind == ItemKind::ShellSpecial));
@@ -1340,17 +1519,72 @@ mod tests {
     }
 
     #[test]
-    fn build_demo_workspace_creates_valid_showcase_assets_and_six_categories() {
+    fn seamless_migration_from_legacy_desktop_folders_v1_config() {
+        let tmp = make_temp_dir("migrate");
+        let legacy_file = tmp.join("DesktopFolders").join("config.json");
+        let primary_file = tmp.join("TileDock").join("config.json");
+        fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+
+        let legacy_json = r#"{
+            "version": 1,
+            "dock_edge": "bottom",
+            "hide_main_icons": false,
+            "categories": [
+                {
+                    "id": "games",
+                    "name": "Games",
+                    "items": [
+                        {
+                            "id": "games-demo",
+                            "label": "Demo Quest",
+                            "path": "C:\\Demo\\Demo Quest.lnk",
+                            "kind": "app"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        fs::write(&legacy_file, legacy_json).unwrap();
+
+        assert!(!primary_file.exists());
+        let migrated = load_or_create_config_at(&primary_file, Some(&legacy_file), Some(&[]))
+            .expect("migration should succeed");
+        assert!(primary_file.exists(), "migrated config should be saved to TileDock");
+        assert_eq!(migrated.version, 3);
+        assert_eq!(migrated.bars.len(), 1);
+        assert_eq!(migrated.bars[0].dock_edge, DockEdge::Bottom);
+        assert_eq!(migrated.bars[0].orientation, BarOrientation::Horizontal);
+        assert!(!migrated.bars[0].hide_monitor_icons);
+        assert!(migrated.bars[0].locked);
+        assert_eq!(migrated.bars[0].categories.len(), 1);
+        assert_eq!(migrated.bars[0].categories[0].items[0].label, "Demo Quest");
+
+        // Reloading the newly saved TileDock config matches identically
+        let reloaded = load_config_from(&primary_file).unwrap();
+        assert_eq!(migrated, reloaded);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_demo_workspace_creates_valid_v3_showcase_assets_and_animated_gif() {
         let tmp = make_temp_dir("demo");
         let cfg = build_demo_workspace(&tmp).unwrap();
 
-        let names: Vec<&str> = cfg.categories.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cfg.version, 3);
+        assert_eq!(cfg.bars.len(), 1);
+        let bar = &cfg.bars[0];
+        assert_eq!(bar.name, "Main");
+        assert!(bar.locked);
+        assert!(bar.hide_monitor_icons);
+
+        let names: Vec<&str> = bar.categories.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
             vec!["Games", "Work", "Creative", "Media", "Photos", "Files"]
         );
 
-        for cat in &cfg.categories {
+        for cat in &bar.categories {
             assert!(
                 cat.items.len() >= 4,
                 "demo category {} should have at least 4 items for 2x2 preview",
@@ -1368,15 +1602,39 @@ mod tests {
             }
         }
 
+        // Verify generated Pulse_Wave.gif is a real multi-frame animated GIF
+        let gif_path = tmp.join("Photos").join("Pulse_Wave.gif");
+        assert!(gif_path.exists());
+        let decoder = GifDecoder::new(BufReader::new(File::open(&gif_path).unwrap())).unwrap();
+        let frames: Vec<_> = decoder.into_frames().collect_frames().unwrap();
+        assert!(
+            frames.len() >= 8,
+            "Pulse_Wave.gif should contain multiple animation frames, got {}",
+            frames.len()
+        );
+
         // Verify Projects & Photos contain real entries for the in-app File Explorer
         let proj_entries = catalog::list_directory_entries(&tmp.join("Projects")).unwrap();
-        assert!(proj_entries.iter().any(|e| e.is_dir && e.name == "Design Assets"));
-        assert!(proj_entries.iter().any(|e| !e.is_dir && e.name == "Aurora.png"));
-        assert!(proj_entries.iter().any(|e| !e.is_dir && e.name == "README.md"));
+        assert!(proj_entries
+            .iter()
+            .any(|e| e.is_dir && e.name == "Design Assets"));
+        assert!(proj_entries
+            .iter()
+            .any(|e| !e.is_dir && e.name == "Aurora.png"));
+        assert!(proj_entries
+            .iter()
+            .any(|e| !e.is_dir && e.name == "Pulse_Wave.gif"));
+        assert!(proj_entries
+            .iter()
+            .any(|e| !e.is_dir && e.name == "README.md"));
 
         let photo_entries = catalog::list_directory_entries(&tmp.join("Photos")).unwrap();
-        assert!(photo_entries.iter().any(|e| e.is_dir && e.name == "Wallpapers"));
-        assert!(photo_entries.iter().any(|e| !e.is_dir && e.name == "Synthwave.png"));
+        assert!(photo_entries
+            .iter()
+            .any(|e| e.is_dir && e.name == "Wallpapers"));
+        assert!(photo_entries
+            .iter()
+            .any(|e| !e.is_dir && e.name == "Synthwave.png"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1391,10 +1649,19 @@ mod tests {
         let loaded = load_config_from(&cfg_file).unwrap();
         assert_eq!(cfg, loaded);
 
-        // Mutate and overwrite atomically
-        cfg.dock_edge = DockEdge::Right;
-        cfg.hide_main_icons = false;
-        cfg.categories[0].name = "Gaming".to_string();
+        // Mutate multi-bar v3 state and overwrite atomically
+        cfg.bars[0].dock_edge = DockEdge::Right;
+        cfg.bars[0].orientation = BarOrientation::Vertical;
+        cfg.bars[0].hide_monitor_icons = false;
+        cfg.bars[0].position = Some((24, 96));
+        cfg.bars[0].categories[0].name = "Gaming".to_string();
+        catalog::add_bar(
+            &mut cfg,
+            "Secondary",
+            Some(r"\\.\DISPLAY2".to_string()),
+            DockEdge::Bottom,
+        );
+
         save_config_to(&cfg, &cfg_file).unwrap();
         let reloaded = load_config_from(&cfg_file).unwrap();
         assert_eq!(cfg, reloaded);
@@ -1426,13 +1693,14 @@ mod tests {
     }
 
     #[test]
-    fn app_data_paths_point_to_desktop_folders() {
+    fn app_data_paths_point_to_tiledock() {
         let cfg_p = config_path().unwrap();
-        assert!(cfg_p.ends_with(Path::new("DesktopFolders").join("config.json")));
+        assert!(cfg_p.ends_with(Path::new("TileDock").join("config.json")));
+
+        let legacy_p = legacy_config_path().unwrap();
+        assert!(legacy_p.ends_with(Path::new("DesktopFolders").join("config.json")));
 
         let bak_p = icon_backup_path().unwrap();
-        assert!(bak_p.ends_with(
-            Path::new("DesktopFolders").join("icon_positions_backup.json")
-        ));
+        assert!(bak_p.ends_with(Path::new("TileDock").join("icon_positions_backup.json")));
     }
 }

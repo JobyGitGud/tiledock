@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use desktop_folders::app;
-use desktop_folders::types::CliCommand;
+use tiledock::app;
+use tiledock::types::CliCommand;
 
 fn parse_cli() -> CliCommand {
     let mut args = std::env::args().skip(1);
@@ -39,7 +39,7 @@ fn main() {
     };
 
     if let Err(err) = res {
-        eprintln!("desktop-folders error: {err}");
+        eprintln!("tiledock error: {err}");
         std::process::exit(1);
     }
 }

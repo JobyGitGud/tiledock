@@ -1,8 +1,9 @@
 //! Monitor enumeration, DPI awareness, `Progman`/`WorkerW` desktop host lookup, and reversible
-//! per-monitor `SysListView32` icon hiding via `SetWindowRgn` (`RGN_DIFF`) — zero icon or file
-//! moves, leaving far-left (`DISPLAY3`) and right (`DISPLAY2`) monitors 100% untouched.
+//! per-icon categorized `SysListView32` masking via `SetWindowRgn` (`RGN_DIFF`) — zero icon or
+//! file moves, leaving empty wallpaper 100% interactive (rubber-band selection marquee & newly
+//! dragged shortcuts remain fully visible) and non-target monitors 100% untouched.
 //!
-//! Owned by Builder 3 (`win-host`).
+//! Owned by Builder 4 (`win-host-v3`).
 
 use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
@@ -26,8 +27,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::Controls::{
-    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMPOSITION, LVM_GETITEMTEXTW, LVM_SETITEMPOSITION32,
-    LVS_AUTOARRANGE,
+    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMPOSITION, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
+    LVM_SETITEMPOSITION32, LVS_AUTOARRANGE,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -41,8 +42,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config;
 use crate::types::{AppError, AppResult, DesktopIconBackup, DesktopIconPos, MonitorInfo, ScreenRect};
 
-/// Maximum UTF-16 code units read per desktop icon label (used for legacy backup restore & diagnostics).
+/// Maximum UTF-16 code units read per desktop icon label.
 const MAX_ICON_TEXT_LEN: usize = 260;
+
+/// Win32 `LVIR_BOUNDS` (0): full bounding rectangle of an icon + label in `LVM_GETITEMRECT`.
+const LVIR_BOUNDS_CODE: i32 = 0;
 
 /// Enables Per-Monitor V2 DPI awareness for the current process.
 /// Safe to call multiple times or in headless/isolated sessions (errors are ignored).
@@ -124,6 +128,36 @@ pub fn primary_monitor() -> MonitorInfo {
         .unwrap_or_else(MonitorInfo::fallback_primary)
 }
 
+/// Resolves a monitor by device name (`\\.\DISPLAY2` or `DISPLAY2`), falling back to the primary monitor.
+pub fn resolve_monitor(monitors: &[MonitorInfo], name: Option<&str>) -> MonitorInfo {
+    if let Some(target) = name {
+        if let Some(found) = monitors.iter().find(|m| {
+            m.name.eq_ignore_ascii_case(target)
+                || m.short_name()
+                    .eq_ignore_ascii_case(target.trim_start_matches("\\\\.\\"))
+        }) {
+            return found.clone();
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .unwrap_or_else(MonitorInfo::fallback_primary)
+}
+
+/// Finds the monitor whose bounds contain `(x, y)`, falling back to the primary monitor.
+pub fn monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> MonitorInfo {
+    monitors
+        .iter()
+        .find(|m| m.bounds.contains(x, y))
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .cloned()
+        .unwrap_or_else(MonitorInfo::fallback_primary)
+}
+
 /// Locates the top-level desktop host window (`Progman` or `WorkerW`) and its `SHELLDLL_DefView`.
 /// Handles all Windows 10 / Windows 11 23H2 / Windows 11 24H2+ desktop hierarchies:
 /// 1. `Progman -> SHELLDLL_DefView` (direct child)
@@ -193,7 +227,7 @@ fn find_desktop_host_and_defview() -> Option<(HWND, HWND)> {
 }
 
 /// Locates the `Progman` or `WorkerW` window currently hosting `SHELLDLL_DefView`.
-/// Used as `GWLP_HWNDPARENT` owner for the dock window so it stays on the desktop and survives Win+D.
+/// Used as `GWLP_HWNDPARENT` owner for dock windows so they stay on the desktop and survive Win+D.
 pub fn find_desktop_host_hwnd() -> Option<isize> {
     find_desktop_host_and_defview().map(|(host, _)| host.0 as isize)
 }
@@ -224,7 +258,8 @@ pub fn find_desktop_listview_hwnd() -> Option<isize> {
     }
 }
 
-/// Single enumerated desktop icon with both ListView-client and virtual-screen coordinates.
+/// Single enumerated desktop icon with ListView-client position, virtual-screen position, and
+/// client-relative bounding rect (`LVM_GETITEMRECT` with `LVIR_BOUNDS`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumeratedDesktopIcon {
     pub index: usize,
@@ -233,13 +268,140 @@ pub struct EnumeratedDesktopIcon {
     pub lv_y: i32,
     pub screen_x: i32,
     pub screen_y: i32,
+    pub bounds_lv: ScreenRect,
+}
+
+/// Pure predicate: checks whether a desktop icon's display label matches any normalized entry
+/// in `categorized_names` (exact lowercased match, stripped `.lnk`/`.url` stem, plus `"recycle bin"`).
+pub fn icon_matches_categorized_names(
+    icon_name: &str,
+    categorized_names: &HashSet<String>,
+) -> bool {
+    let lower = icon_name.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if categorized_names.contains(&lower) {
+        return true;
+    }
+    if let Some(stem) = lower
+        .strip_suffix(".lnk")
+        .or_else(|| lower.strip_suffix(".url"))
+    {
+        if !stem.is_empty() && categorized_names.contains(stem) {
+            return true;
+        }
+    }
+    if lower == "recycle bin" && categorized_names.contains("shell:recyclebinfolder") {
+        return true;
+    }
+    false
+}
+
+/// Computed per-icon cutout geometry for `SetWindowRgn` (`RGN_DIFF`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategorizedMaskPlan {
+    /// Full `SysListView32` window-relative bounds `(0, 0, lv_w, lv_h)`.
+    pub lv_local: ScreenRect,
+    /// Window-relative bounding rects of ONLY categorized icons sitting on target `monitors`.
+    pub cutout_rects: Vec<ScreenRect>,
+    /// Number of categorized desktop icons matched and masked on target `monitors`.
+    pub matched_count: usize,
+    /// Number of uncategorized desktop icons left 100% visible on target `monitors`.
+    pub uncategorized_visible_count: usize,
+    /// Sample display names of visible uncategorized icons (for diagnostics).
+    pub visible_sample_names: Vec<String>,
+}
+
+/// Pure geometry planner computing per-icon `SysListView32` window-relative cutout rects.
+///
+/// - STRICTLY filters to icons whose `(screen_x, screen_y)` lies inside one of `monitors`
+///   (non-target monitors such as far-left `DISPLAY3` are NEVER touched).
+/// - STRICTLY selects only icons matching `categorized_names` so empty wallpaper and newly
+///   dragged uncategorized shortcuts remain 100% visible & interactive.
+/// - Clamps every cutout rect to both `lv_local` and its owning monitor's window-relative bounds.
+pub fn compute_categorized_icon_cutouts(
+    icons: &[EnumeratedDesktopIcon],
+    lv_window_screen: ScreenRect,
+    lv_client_origin_screen: (i32, i32),
+    monitors: &[MonitorInfo],
+    categorized_names: &HashSet<String>,
+) -> CategorizedMaskPlan {
+    let lv_w = lv_window_screen.width();
+    let lv_h = lv_window_screen.height();
+    let lv_local = ScreenRect::new(0, 0, lv_w, lv_h);
+
+    if lv_w <= 0 || lv_h <= 0 || monitors.is_empty() {
+        return CategorizedMaskPlan {
+            lv_local,
+            cutout_rects: Vec::new(),
+            matched_count: 0,
+            uncategorized_visible_count: 0,
+            visible_sample_names: Vec::new(),
+        };
+    }
+
+    let client_to_win_x = lv_client_origin_screen.0 - lv_window_screen.left;
+    let client_to_win_y = lv_client_origin_screen.1 - lv_window_screen.top;
+
+    let mut cutout_rects = Vec::new();
+    let mut matched_count = 0usize;
+    let mut uncategorized_visible_count = 0usize;
+    let mut visible_sample_names = Vec::new();
+
+    for icon in icons {
+        let Some(target_mon) = monitors
+            .iter()
+            .find(|m| m.bounds.contains(icon.screen_x, icon.screen_y))
+        else {
+            continue;
+        };
+
+        if icon_matches_categorized_names(&icon.name, categorized_names) {
+            let mon_min_x = (target_mon.bounds.left - lv_window_screen.left).clamp(0, lv_w);
+            let mon_min_y = (target_mon.bounds.top - lv_window_screen.top).clamp(0, lv_h);
+            let mon_max_x = (target_mon.bounds.right - lv_window_screen.left).clamp(0, lv_w);
+            let mon_max_y = (target_mon.bounds.bottom - lv_window_screen.top).clamp(0, lv_h);
+
+            let left = (icon.bounds_lv.left + client_to_win_x).clamp(mon_min_x, mon_max_x);
+            let top = (icon.bounds_lv.top + client_to_win_y).clamp(mon_min_y, mon_max_y);
+            let right = (icon.bounds_lv.right + client_to_win_x).clamp(mon_min_x, mon_max_x);
+            let bottom = (icon.bounds_lv.bottom + client_to_win_y).clamp(mon_min_y, mon_max_y);
+
+            if right > left && bottom > top {
+                cutout_rects.push(ScreenRect::new(left, top, right, bottom));
+                matched_count += 1;
+            }
+        } else {
+            uncategorized_visible_count += 1;
+            if visible_sample_names.len() < 12 {
+                visible_sample_names.push(icon.name.clone());
+            }
+        }
+    }
+
+    CategorizedMaskPlan {
+        lv_local,
+        cutout_rects,
+        matched_count,
+        uncategorized_visible_count,
+        visible_sample_names,
+    }
+}
+
+/// Pure predicate: returns `true` if a `SysListView32`-local coordinate `(x, y)` remains active
+/// (visible & receiving mouse rubber-band marquee / right-click) after subtracting all `cutouts`.
+pub fn is_point_visible_after_cutouts(
+    x: i32,
+    y: i32,
+    lv_local: ScreenRect,
+    cutouts: &[ScreenRect],
+) -> bool {
+    lv_local.contains(x, y) && !cutouts.iter().any(|c| c.contains(x, y))
 }
 
 /// Pure geometry helper computing the `SysListView32` window-relative bounds and primary-monitor
-/// exclusion rectangle for `SetWindowRgn(..., RGN_DIFF)`.
-///
-/// `lv_window_screen` is `GetWindowRect(lv_hwnd)` in virtual screen coordinates (e.g. `(-1920, 0, 3840, 1080)`).
-/// Returns `(lv_local_bounds, primary_exclusion_rect)` where both are in `lv_hwnd`-local window coords.
+/// rectangle.
 pub fn compute_primary_exclusion_rect(
     lv_window_screen: ScreenRect,
     primary_bounds: ScreenRect,
@@ -257,19 +419,7 @@ pub fn compute_primary_exclusion_rect(
     (lv_local, primary_local)
 }
 
-/// Pure predicate: returns `true` if a `SysListView32`-local coordinate `(x, y)` remains visible
-/// after subtracting `primary_local` from `lv_local` (`RGN_DIFF`).
-pub fn is_point_visible_after_rgn_diff(
-    x: i32,
-    y: i32,
-    lv_local: ScreenRect,
-    primary_local: ScreenRect,
-) -> bool {
-    lv_local.contains(x, y) && !primary_local.contains(x, y)
-}
-
 /// Pure predicate: returns `true` ONLY when `(screen_x, screen_y)` falls strictly inside `primary_bounds`.
-/// Far-left monitor icons (`x < 0`, e.g. `DISPLAY3`) and right-monitor icons (`x >= 1920`) always return `false`.
 pub fn is_icon_on_primary_monitor(screen_x: i32, screen_y: i32, primary_bounds: ScreenRect) -> bool {
     primary_bounds.contains(screen_x, screen_y)
 }
@@ -456,6 +606,61 @@ fn read_icon_position(
     Ok((pt.x, pt.y))
 }
 
+fn read_icon_rect(
+    lv_hwnd: HWND,
+    hproc: HANDLE,
+    remote_rect: *mut c_void,
+    index: usize,
+) -> AppResult<ScreenRect> {
+    // Win32 LVM_GETITEMRECT contract: caller sets RECT.left = LVIR_BOUNDS (0) before sending.
+    let req = RECT {
+        left: LVIR_BOUNDS_CODE,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut written = 0usize;
+    unsafe {
+        WriteProcessMemory(
+            hproc,
+            remote_rect,
+            (&req as *const RECT).cast(),
+            std::mem::size_of::<RECT>(),
+            Some(&mut written),
+        )
+    }
+    .map_err(|e| AppError::Win32(format!("WriteProcessMemory(RECT) failed: {e}")))?;
+
+    let ok = unsafe {
+        SendMessageW(
+            lv_hwnd,
+            LVM_GETITEMRECT,
+            WPARAM(index),
+            LPARAM(remote_rect as isize),
+        )
+    };
+    if ok.0 == 0 {
+        return Err(AppError::Win32(format!(
+            "LVM_GETITEMRECT failed for icon index {index}"
+        )));
+    }
+
+    let mut out = RECT::default();
+    let mut read_bytes = 0usize;
+    unsafe {
+        ReadProcessMemory(
+            hproc,
+            remote_rect,
+            (&mut out as *mut RECT).cast(),
+            std::mem::size_of::<RECT>(),
+            Some(&mut read_bytes),
+        )
+    }
+    .map_err(|e| AppError::Win32(format!("ReadProcessMemory(RECT) failed: {e}")))?;
+
+    Ok(ScreenRect::new(out.left, out.top, out.right, out.bottom))
+}
+
 fn write_icon_position(
     lv_hwnd: HWND,
     hproc: HANDLE,
@@ -560,6 +765,7 @@ fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIco
 
     let hproc = open_listview_process(lv_hwnd)?;
     let pt_buf = RemoteBuffer::alloc(hproc.0, std::mem::size_of::<POINT>())?;
+    let rect_buf = RemoteBuffer::alloc(hproc.0, std::mem::size_of::<RECT>())?;
     let text_region_size = ((std::mem::size_of::<LVITEMW>() + 7) & !7)
         + MAX_ICON_TEXT_LEN * std::mem::size_of::<u16>()
         + 16;
@@ -568,6 +774,8 @@ fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIco
     let mut items = Vec::with_capacity(count as usize);
     for idx in 0..(count as usize) {
         let (lv_x, lv_y) = read_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, idx)?;
+        let bounds_lv = read_icon_rect(lv_hwnd, hproc.0, rect_buf.ptr, idx)
+            .unwrap_or_else(|_| ScreenRect::new(lv_x - 24, lv_y - 4, lv_x + 56, lv_y + 72));
         let name = read_icon_text(lv_hwnd, hproc.0, text_buf.ptr, idx)?;
 
         let mut screen_pt = POINT { x: lv_x, y: lv_y };
@@ -585,6 +793,7 @@ fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIco
             lv_y,
             screen_x: screen_pt.x,
             screen_y: screen_pt.y,
+            bounds_lv,
         });
     }
     Ok(items)
@@ -615,12 +824,16 @@ fn repaint_desktop_surfaces(host: HWND, defview: HWND, lv_hwnd: HWND) {
     }
 }
 
-/// Manages reversible per-monitor hiding & restoration of main-monitor desktop icons via
-/// `SetWindowRgn(..., RGN_DIFF)` on Explorer's `SysListView32` (zero icon or file moves).
+/// Manages reversible per-icon masking & restoration of categorized desktop icons via
+/// `SetWindowRgn(..., RGN_DIFF)` on Explorer's `SysListView32` (zero icon or file moves;
+/// empty wallpaper & uncategorized desktop icons remain 100% interactive and visible).
 pub struct DesktopIconManager {
     backup_path: PathBuf,
     stashed: bool,
     last_diagnostics: Vec<String>,
+    /// Cached `(lv_window_screen, cutout_rects)` from the most recent applied mask so periodic
+    /// background checks do zero `SetWindowRgn`/repaints when nothing changed.
+    last_mask_signature: Option<(ScreenRect, Vec<ScreenRect>)>,
 }
 
 impl DesktopIconManager {
@@ -630,6 +843,7 @@ impl DesktopIconManager {
             backup_path,
             stashed: legacy_stashed,
             last_diagnostics: Vec::new(),
+            last_mask_signature: None,
         }
     }
 
@@ -664,43 +878,25 @@ impl DesktopIconManager {
         Ok((style & LVS_AUTOARRANGE) != 0)
     }
 
-    /// Returns whether main-monitor icons are currently hidden/clipped.
+    /// Returns whether per-icon desktop masking is currently active.
     pub fn is_stashed(&self) -> bool {
         self.stashed
     }
 
-    /// Hides ONLY desktop icons on `main_monitor.bounds` using `SetWindowRgn` (`RGN_DIFF`) on
-    /// Explorer's `SysListView32`. Leaves far-left (`DISPLAY3`) and right (`DISPLAY2`) monitors
-    /// 100% untouched and NEVER moves any icon coordinates or files on disk.
-    /// Returns the number of primary-monitor icons hidden (or 1 if region clipped without icon count).
-    pub fn stash_main_monitor_icons(
-        &mut self,
-        main_monitor: &MonitorInfo,
-        _dock_rect: Option<ScreenRect>,
-    ) -> AppResult<usize> {
-        self.last_diagnostics.clear();
+    fn query_plan(
+        monitors: &[MonitorInfo],
+        categorized_names: &HashSet<String>,
+    ) -> AppResult<(HWND, HWND, HWND, ScreenRect, RECT, usize, CategorizedMaskPlan)> {
         let Some((host, defview)) = find_desktop_host_and_defview() else {
-            let msg = "Explorer desktop host/SHELLDLL_DefView is unavailable in this session";
-            self.last_diagnostics.push(format!("error: {msg}"));
-            return Err(AppError::Win32(msg.into()));
+            return Err(AppError::Win32(
+                "Explorer desktop host/SHELLDLL_DefView is unavailable in this session".into(),
+            ));
         };
         let lv_raw = find_desktop_listview_hwnd().ok_or_else(|| {
-            let msg = "Explorer desktop SysListView32 is unavailable in this session";
-            self.last_diagnostics.push(format!("error: {msg}"));
-            AppError::Win32(msg.into())
+            AppError::Win32("Explorer desktop SysListView32 is unavailable in this session".into())
         })?;
         let lv_hwnd = HWND(lv_raw as *mut c_void);
 
-        self.last_diagnostics.push(format!(
-            "handles: host={} defview={} listview={}",
-            host.0 as isize, defview.0 as isize, lv_raw
-        ));
-
-        let legacy_backup_exists = self.backup_path.exists();
-        self.last_diagnostics
-            .push(format!("legacy_backup_exists={legacy_backup_exists}"));
-
-        // Query SysListView32 window & client rects.
         let mut win_rc = RECT::default();
         unsafe {
             GetWindowRect(lv_hwnd, &mut win_rc)
@@ -710,65 +906,105 @@ impl DesktopIconManager {
         unsafe {
             let _ = GetClientRect(lv_hwnd, &mut client_rc);
         }
+        let mut client_origin = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = ClientToScreen(lv_hwnd, &mut client_origin);
+        }
 
         let lv_win_screen = ScreenRect::new(win_rc.left, win_rc.top, win_rc.right, win_rc.bottom);
-        let (lv_local, main_local) =
-            compute_primary_exclusion_rect(lv_win_screen, main_monitor.bounds);
+        let icons = enumerate_listview_icons(lv_hwnd)?;
+        let total_icons = icons.len();
 
+        let plan = compute_categorized_icon_cutouts(
+            &icons,
+            lv_win_screen,
+            (client_origin.x, client_origin.y),
+            monitors,
+            categorized_names,
+        );
+
+        Ok((host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan))
+    }
+
+    /// Applies per-icon bounding-rect `SetWindowRgn` masking on Explorer's `SysListView32`:
+    /// - Subtracts **ONLY** the `LVIR_BOUNDS` bounding rects of icons sitting inside `monitors`
+    ///   whose display name matches `categorized_names`.
+    /// - Empty desktop wallpaper remains 100% active `SysListView32` (rubber-band selection marquee
+    ///   and desktop right-click work normally!).
+    /// - Newly dragged / uncategorized desktop shortcuts remain 100% VISIBLE until categorized!
+    /// - Non-target monitors (e.g. far-left `DISPLAY3`) are NEVER touched!
+    pub fn apply_categorized_icon_mask(
+        &mut self,
+        monitors: &[MonitorInfo],
+        categorized_names: &HashSet<String>,
+    ) -> AppResult<usize> {
+        self.last_diagnostics.clear();
+        let (host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan) =
+            match Self::query_plan(monitors, categorized_names) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.last_diagnostics.push(format!("error: {err}"));
+                    return Err(err);
+                }
+            };
+
+        let target_names: Vec<&str> = monitors.iter().map(|m| m.short_name()).collect();
+        self.last_diagnostics.push(format!(
+            "handles: host={} defview={} listview={}",
+            host.0 as isize, defview.0 as isize, lv_hwnd.0 as isize
+        ));
+        self.last_diagnostics.push(format!(
+            "target_monitors={target_names:?} categorized_name_keys={}",
+            categorized_names.len()
+        ));
         self.last_diagnostics.push(format!(
             "lv_win_rect=({},{},{},{}) lv_client_rect=({},{},{},{})",
-            win_rc.left,
-            win_rc.top,
-            win_rc.right,
-            win_rc.bottom,
+            lv_win_screen.left,
+            lv_win_screen.top,
+            lv_win_screen.right,
+            lv_win_screen.bottom,
             client_rc.left,
             client_rc.top,
             client_rc.right,
             client_rc.bottom
         ));
         self.last_diagnostics.push(format!(
-            "rgn_diff: lv_local=({},{},{},{}) main_excl_rect=({},{},{},{})",
-            lv_local.left,
-            lv_local.top,
-            lv_local.right,
-            lv_local.bottom,
-            main_local.left,
-            main_local.top,
-            main_local.right,
-            main_local.bottom
+            "per_icon_mask: total_icons={} matched_hidden={} uncategorized_visible={} non_target_monitors={}",
+            total_icons,
+            plan.matched_count,
+            plan.uncategorized_visible_count,
+            total_icons.saturating_sub(plan.matched_count + plan.uncategorized_visible_count)
         ));
+        if !plan.visible_sample_names.is_empty() {
+            self.last_diagnostics.push(format!(
+                "uncategorized_visible_sample={:?}",
+                plan.visible_sample_names
+            ));
+        }
 
-        if lv_local.width() <= 0 || lv_local.height() <= 0 {
+        if plan.lv_local.width() <= 0 || plan.lv_local.height() <= 0 {
             let msg = "SysListView32 reported empty bounds";
             self.last_diagnostics.push(format!("error: {msg}"));
             return Err(AppError::Win32(msg.into()));
         }
 
-        // Count primary icons purely for diagnostics/return value (non-fatal if enumeration fails).
-        let primary_count = match enumerate_listview_icons(lv_hwnd) {
-            Ok(all_icons) => {
-                let prim = filter_primary_monitor_icons(&all_icons, main_monitor.bounds);
-                self.last_diagnostics.push(format!(
-                    "icons: total={} primary={} non_primary={}",
-                    all_icons.len(),
-                    prim.len(),
-                    all_icons.len().saturating_sub(prim.len())
-                ));
-                prim.len()
-            }
-            Err(err) => {
-                self.last_diagnostics
-                    .push(format!("icon_count_note: {err} (continuing with SetWindowRgn)"));
-                0
-            }
-        };
+        if plan.cutout_rects.is_empty() {
+            let set_rc = unsafe { SetWindowRgn(lv_hwnd, HRGN::default(), true) };
+            self.last_diagnostics.push(format!(
+                "SetWindowRgn(NULL, no cutouts): set_rc={set_rc}"
+            ));
+            repaint_desktop_surfaces(host, defview, lv_hwnd);
+            self.stashed = false;
+            self.last_mask_signature = Some((lv_win_screen, Vec::new()));
+            return Ok(0);
+        }
 
         unsafe {
             let rgn_result = CreateRectRgn(
-                lv_local.left,
-                lv_local.top,
-                lv_local.right,
-                lv_local.bottom,
+                plan.lv_local.left,
+                plan.lv_local.top,
+                plan.lv_local.right,
+                plan.lv_local.bottom,
             );
             if rgn_result.is_invalid() {
                 let msg = "CreateRectRgn(lv_local) failed";
@@ -776,34 +1012,24 @@ impl DesktopIconManager {
                 return Err(AppError::Win32(msg.into()));
             }
 
-            let rgn_main = CreateRectRgn(
-                main_local.left,
-                main_local.top,
-                main_local.right,
-                main_local.bottom,
-            );
-            if rgn_main.is_invalid() {
-                let _ = DeleteObject(rgn_result);
-                let msg = "CreateRectRgn(main_local) failed";
-                self.last_diagnostics.push(format!("error: {msg}"));
-                return Err(AppError::Win32(msg.into()));
-            }
-
-            let combine_rc = CombineRgn(rgn_result, rgn_result, rgn_main, RGN_DIFF);
-            // Always free rgn_main; rgn_result is freed ONLY if CombineRgn or SetWindowRgn fails.
-            let _ = DeleteObject(rgn_main);
-
-            if combine_rc.0 == 0 {
-                let _ = DeleteObject(rgn_result);
-                let msg = "CombineRgn(RGN_DIFF) failed";
-                self.last_diagnostics.push(format!("error: {msg}"));
-                return Err(AppError::Win32(msg.into()));
+            let mut subtracted = 0usize;
+            for rc in &plan.cutout_rects {
+                let rgn_icon = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+                if rgn_icon.is_invalid() {
+                    continue;
+                }
+                let combine_rc = CombineRgn(rgn_result, rgn_result, rgn_icon, RGN_DIFF);
+                let _ = DeleteObject(rgn_icon);
+                if combine_rc.0 != 0 {
+                    subtracted += 1;
+                }
             }
 
             let set_rc = SetWindowRgn(lv_hwnd, rgn_result, true);
             self.last_diagnostics.push(format!(
-                "SetWindowRgn(RGN_DIFF): combine_type={} set_rc={set_rc}",
-                combine_rc.0
+                "SetWindowRgn(per_icon RGN_DIFF): cutouts={} subtracted={} set_rc={set_rc}",
+                plan.cutout_rects.len(),
+                subtracted
             ));
 
             if set_rc == 0 {
@@ -814,10 +1040,29 @@ impl DesktopIconManager {
             }
         }
 
-        // Win32 now owns `rgn_result`. Repaint desktop wallpaper so clipped icons vanish cleanly.
+        // Win32 now owns `rgn_result`. Repaint desktop surfaces cleanly.
         repaint_desktop_surfaces(host, defview, lv_hwnd);
         self.stashed = true;
-        Ok(primary_count)
+        self.last_mask_signature = Some((lv_win_screen, plan.cutout_rects));
+        Ok(plan.matched_count)
+    }
+
+    /// Lightweight background refresh (~2s timer): enumerates `SysListView32` icons and only
+    /// reapplies `SetWindowRgn` when the window rect or any matched icon bounding rect changed.
+    /// Returns `Ok(None)` when unchanged (zero flicker, zero unnecessary repaints).
+    pub fn refresh_categorized_mask_if_changed(
+        &mut self,
+        monitors: &[MonitorInfo],
+        categorized_names: &HashSet<String>,
+    ) -> AppResult<Option<usize>> {
+        let (_, _, _, lv_win_screen, _, _, plan) = Self::query_plan(monitors, categorized_names)?;
+        if let Some((prev_lv, prev_cutouts)) = &self.last_mask_signature {
+            if *prev_lv == lv_win_screen && *prev_cutouts == plan.cutout_rects {
+                return Ok(None);
+            }
+        }
+        let count = self.apply_categorized_icon_mask(monitors, categorized_names)?;
+        Ok(Some(count))
     }
 
     /// Restores the full `SysListView32` window region (`SetWindowRgn(lv_hwnd, NULL, true)`),
@@ -825,6 +1070,7 @@ impl DesktopIconManager {
     /// `icon_positions_backup.json` from earlier versions if present.
     pub fn restore_main_monitor_icons(&mut self) -> AppResult<usize> {
         self.last_diagnostics.clear();
+        self.last_mask_signature = None;
         let Some((host, defview)) = find_desktop_host_and_defview() else {
             self.stashed = false;
             return Err(AppError::Win32(
@@ -907,60 +1153,123 @@ mod tests {
         (primary.clone(), vec![far_left, primary, right])
     }
 
+    fn make_icon(
+        index: usize,
+        name: &str,
+        lv_x: i32,
+        lv_y: i32,
+        screen_x: i32,
+        screen_y: i32,
+    ) -> EnumeratedDesktopIcon {
+        EnumeratedDesktopIcon {
+            index,
+            name: name.into(),
+            lv_x,
+            lv_y,
+            screen_x,
+            screen_y,
+            bounds_lv: ScreenRect::new(lv_x - 16, lv_y - 4, lv_x + 60, lv_y + 72),
+        }
+    }
+
     #[test]
-    fn rgn_diff_math_keeps_far_left_and_right_monitors_and_excludes_main() {
+    fn per_icon_mask_keeps_wallpaper_marquee_uncategorized_shortcuts_and_other_monitors_active() {
         let (primary, _) = three_monitor_setup();
         // Virtual screen across DISPLAY3 (-1920..0), DISPLAY1 (0..1920), DISPLAY2 (1920..3840).
         let lv_win_screen = ScreenRect::new(-1920, 0, 3840, 1080);
+        let lv_client_origin = (-1920, 0);
 
-        let (lv_local, main_local) = compute_primary_exclusion_rect(lv_win_screen, primary.bounds);
-        assert_eq!(lv_local, ScreenRect::new(0, 0, 5760, 1080));
-        assert_eq!(main_local, ScreenRect::new(1920, 0, 3840, 1080));
+        let icons = vec![
+            // Far-left DISPLAY3 icon sharing a categorized name -> MUST stay 100% VISIBLE!
+            make_icon(0, "Code Editor", 520, 120, -1400, 120),
+            // Main DISPLAY1 categorized icons -> MUST be masked out!
+            make_icon(1, "Code Editor", 1960, 40, 40, 40),
+            make_icon(2, "Recycle Bin", 1960, 140, 40, 140),
+            make_icon(3, "Notes.lnk", 2060, 40, 140, 40),
+            // Main DISPLAY1 brand-new uncategorized shortcut (e.g. PowerShell) -> MUST stay 100% VISIBLE!
+            make_icon(4, "PowerShell", 2160, 40, 240, 40),
+            // Right DISPLAY2 icon sharing a categorized name -> MUST stay 100% VISIBLE!
+            make_icon(5, "Code Editor", 3900, 40, 1980, 40),
+        ];
 
-        // Pure predicate checks:
-        // Far-left DISPLAY3 (local x=0..1920) -> VISIBLE
-        assert!(is_point_visible_after_rgn_diff(0, 0, lv_local, main_local));
-        assert!(is_point_visible_after_rgn_diff(525, 980, lv_local, main_local));
-        assert!(is_point_visible_after_rgn_diff(1919, 1079, lv_local, main_local));
+        let categorized: HashSet<String> = ["code editor", "recycle bin", "notes"]
+            .into_iter()
+            .map(String::from)
+            .collect();
 
-        // Main DISPLAY1 (local x=1920..3840) -> EXCLUDED (hidden)
-        assert!(!is_point_visible_after_rgn_diff(1920, 0, lv_local, main_local));
-        assert!(!is_point_visible_after_rgn_diff(2520, 392, lv_local, main_local));
-        assert!(!is_point_visible_after_rgn_diff(3839, 1079, lv_local, main_local));
+        let plan = compute_categorized_icon_cutouts(
+            &icons,
+            lv_win_screen,
+            lv_client_origin,
+            &[primary],
+            &categorized,
+        );
 
-        // Right DISPLAY2 (local x=3840..5760) -> VISIBLE
-        assert!(is_point_visible_after_rgn_diff(3840, 0, lv_local, main_local));
-        assert!(is_point_visible_after_rgn_diff(4500, 500, lv_local, main_local));
-        assert!(is_point_visible_after_rgn_diff(5759, 1079, lv_local, main_local));
+        assert_eq!(plan.lv_local, ScreenRect::new(0, 0, 5760, 1080));
+        assert_eq!(plan.matched_count, 3);
+        assert_eq!(plan.uncategorized_visible_count, 1);
+        assert_eq!(plan.visible_sample_names, vec!["PowerShell"]);
+        assert_eq!(plan.cutout_rects.len(), 3);
 
-        // Verify with real Win32 HRGN + CombineRgn(RGN_DIFF) + PtInRegion!
+        // Verify pure predicate AND real Win32 HRGN + CombineRgn(RGN_DIFF) + PtInRegion!
         unsafe {
-            let rgn_all =
-                CreateRectRgn(lv_local.left, lv_local.top, lv_local.right, lv_local.bottom);
-            let rgn_main = CreateRectRgn(
-                main_local.left,
-                main_local.top,
-                main_local.right,
-                main_local.bottom,
+            let rgn = CreateRectRgn(
+                plan.lv_local.left,
+                plan.lv_local.top,
+                plan.lv_local.right,
+                plan.lv_local.bottom,
             );
-            assert!(!rgn_all.is_invalid() && !rgn_main.is_invalid());
-            let rc = CombineRgn(rgn_all, rgn_all, rgn_main, RGN_DIFF);
-            assert_ne!(rc.0, 0);
-            let _ = DeleteObject(rgn_main);
+            assert!(!rgn.is_invalid());
+            for rc in &plan.cutout_rects {
+                let rgn_icon = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+                assert!(!rgn_icon.is_invalid());
+                let combine = CombineRgn(rgn, rgn, rgn_icon, RGN_DIFF);
+                assert_ne!(combine.0, 0);
+                let _ = DeleteObject(rgn_icon);
+            }
 
-            // Far-left DISPLAY3 icons stay inside region
-            assert!(PtInRegion(rgn_all, 525, 980).as_bool());
-            assert!(PtInRegion(rgn_all, 1919, 980).as_bool());
-            // Primary DISPLAY1 icons excluded from region
-            assert!(!PtInRegion(rgn_all, 1920, 0).as_bool());
-            assert!(!PtInRegion(rgn_all, 2520, 392).as_bool());
-            assert!(!PtInRegion(rgn_all, 3839, 1079).as_bool());
-            // Right DISPLAY2 icons stay inside region
-            assert!(PtInRegion(rgn_all, 3840, 100).as_bool());
-            assert!(PtInRegion(rgn_all, 5759, 1079).as_bool());
+            // Categorized icons on DISPLAY1 are EXCLUDED (hidden):
+            assert!(!is_point_visible_after_cutouts(1960, 40, plan.lv_local, &plan.cutout_rects));
+            assert!(!PtInRegion(rgn, 1960, 40).as_bool());
+            assert!(!PtInRegion(rgn, 1960, 140).as_bool());
+            assert!(!PtInRegion(rgn, 2060, 40).as_bool());
 
-            let _ = DeleteObject(rgn_all);
+            // Uncategorized PowerShell shortcut on DISPLAY1 stays 100% ACTIVE & VISIBLE:
+            assert!(is_point_visible_after_cutouts(2160, 40, plan.lv_local, &plan.cutout_rects));
+            assert!(PtInRegion(rgn, 2160, 40).as_bool());
+
+            // Empty wallpaper on DISPLAY1 stays 100% ACTIVE (rubber-band selection marquee works!):
+            assert!(is_point_visible_after_cutouts(2800, 540, plan.lv_local, &plan.cutout_rects));
+            assert!(PtInRegion(rgn, 2800, 540).as_bool());
+            assert!(PtInRegion(rgn, 3400, 900).as_bool());
+
+            // Far-left DISPLAY3 & right DISPLAY2 icons stay 100% ACTIVE & VISIBLE even on name match:
+            assert!(PtInRegion(rgn, 520, 120).as_bool());
+            assert!(PtInRegion(rgn, 3900, 40).as_bool());
+
+            let _ = DeleteObject(rgn);
         }
+    }
+
+    #[test]
+    fn icon_name_matching_handles_case_lnk_url_and_recycle_bin() {
+        let names: HashSet<String> = [
+            "terminal",
+            "web docs",
+            "photo.png",
+            "recycle bin",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert!(icon_matches_categorized_names("Terminal", &names));
+        assert!(icon_matches_categorized_names("Terminal.lnk", &names));
+        assert!(icon_matches_categorized_names("Web Docs.url", &names));
+        assert!(icon_matches_categorized_names("Photo.PNG", &names));
+        assert!(icon_matches_categorized_names("Recycle Bin", &names));
+        assert!(!icon_matches_categorized_names("PowerShell", &names));
+        assert!(!icon_matches_categorized_names("", &names));
     }
 
     #[test]
@@ -969,69 +1278,20 @@ mod tests {
 
         let icons = vec![
             // Far-left DISPLAY3 icons (x < 0) — MUST NEVER be selected
-            EnumeratedDesktopIcon {
-                index: 0,
-                name: "sample_photo.webp".into(),
-                lv_x: 525,
-                lv_y: 980,
-                screen_x: -1395,
-                screen_y: 980,
-            },
-            EnumeratedDesktopIcon {
-                index: 1,
-                name: "Workspace Shortcut.lnk".into(),
-                lv_x: 1650,
-                lv_y: 980,
-                screen_x: -270,
-                screen_y: 980,
-            },
-            EnumeratedDesktopIcon {
-                index: 2,
-                name: "BoundaryLeftEdge".into(),
-                lv_x: 1919,
-                lv_y: 500,
-                screen_x: -1,
-                screen_y: 500,
-            },
+            make_icon(0, "sample_photo.webp", 525, 980, -1395, 980),
+            make_icon(1, "Workspace Shortcut.lnk", 1650, 980, -270, 980),
+            make_icon(2, "BoundaryLeftEdge", 1919, 500, -1, 500),
             // Main DISPLAY1 icons (0 <= x < 1920, 0 <= y < 1080) — MUST be selected
-            EnumeratedDesktopIcon {
-                index: 3,
-                name: "Recycle Bin".into(),
-                lv_x: 1920,
-                lv_y: 0,
-                screen_x: 0,
-                screen_y: 0,
-            },
-            EnumeratedDesktopIcon {
-                index: 4,
-                name: "OBS Studio".into(),
-                lv_x: 2520,
-                lv_y: 392,
-                screen_x: 600,
-                screen_y: 392,
-            },
-            EnumeratedDesktopIcon {
-                index: 5,
-                name: "MainBottomRight".into(),
-                lv_x: 3839,
-                lv_y: 1079,
-                screen_x: 1919,
-                screen_y: 1079,
-            },
+            make_icon(3, "Recycle Bin", 1920, 0, 0, 0),
+            make_icon(4, "Studio Recorder", 2520, 392, 600, 392),
+            make_icon(5, "MainBottomRight", 3839, 1079, 1919, 1079),
             // Right DISPLAY2 icon (x >= 1920) — MUST NEVER be selected
-            EnumeratedDesktopIcon {
-                index: 6,
-                name: "RightMonitorIcon".into(),
-                lv_x: 3840,
-                lv_y: 100,
-                screen_x: 1920,
-                screen_y: 100,
-            },
+            make_icon(6, "RightMonitorIcon", 3840, 100, 1920, 100),
         ];
 
         let filtered = filter_primary_monitor_icons(&icons, primary.bounds);
         let names: Vec<&str> = filtered.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["Recycle Bin", "OBS Studio", "MainBottomRight"]);
+        assert_eq!(names, vec!["Recycle Bin", "Studio Recorder", "MainBottomRight"]);
         assert!(filtered.iter().all(|i| i.screen_x >= 0 && i.screen_x < 1920));
     }
 
@@ -1053,33 +1313,27 @@ mod tests {
         ];
 
         let current = vec![
-            EnumeratedDesktopIcon {
-                index: 0,
-                name: "SharedName.jpg".into(),
-                lv_x: 1125,
-                lv_y: 980,
-                screen_x: -795, // Far-left DISPLAY3 — MUST NEVER be touched!
-                screen_y: 980,
-            },
-            EnumeratedDesktopIcon {
-                index: 1,
-                name: "Photo Editor".into(),
-                lv_x: 4020,
-                lv_y: 100,
-                screen_x: 2100, // Right DISPLAY2 — MUST NEVER be touched!
-                screen_y: 100,
-            },
-            EnumeratedDesktopIcon {
-                index: 2,
-                name: "Photo Editor".into(),
-                lv_x: 2520,
-                lv_y: 2280,
-                screen_x: 600,
-                screen_y: 2280,
-            },
+            make_icon(0, "SharedName.jpg", 1125, 980, -795, 980), // DISPLAY3
+            make_icon(1, "Photo Editor", 4020, 100, 2100, 100),   // DISPLAY2
+            make_icon(2, "Photo Editor", 2520, 2280, 600, 2280),  // Stashed off DISPLAY1
         ];
 
         let matches = match_restore_candidates(&saved, &current, primary.bounds);
         assert_eq!(matches, vec![(2, 2520, 98)]);
+    }
+
+    #[test]
+    fn resolve_monitor_matches_full_and_short_device_names() {
+        let (_, monitors) = three_monitor_setup();
+        assert_eq!(
+            resolve_monitor(&monitors, Some("\\\\.\\DISPLAY2")).name,
+            "\\\\.\\DISPLAY2"
+        );
+        assert_eq!(
+            resolve_monitor(&monitors, Some("DISPLAY3")).name,
+            "\\\\.\\DISPLAY3"
+        );
+        assert!(resolve_monitor(&monitors, Some("DISPLAY99")).is_primary);
+        assert!(resolve_monitor(&monitors, None).is_primary);
     }
 }

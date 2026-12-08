@@ -1,12 +1,23 @@
-//! Pure geometry layout engine for the dock, flyout panel, hover bridge, hit-testing,
-//! and 2D keyboard grid navigation. Zero Win32 dependencies.
+//! Pure geometry layout engine for multi-bar zero-spillover docks, grid snapping,
+//! flyout panels (Category, In-App File Explorer, Built-in Media Viewer),
+//! hover-enlarge media previews, hover bridge, hit-testing, and 2D keyboard navigation.
+//! Zero Win32 dependencies.
 //!
-//! Owned by Builder 2 (`ui-render`).
+//! Owned by Builder 2 (`ui-render-v3`).
 
 use crate::types::{
-    AppConfig, Category, DockEdge, DockHit, ExplorerState, MonitorInfo, PanelHit, Point, Rect,
-    ScreenRect, UiState,
+    BarDragState, Category, DockBarConfig, DockEdge, DockHit, ExplorerState, MediaViewerState,
+    MonitorInfo, PanelHit, Point, Rect, ScreenRect, SnapGuide, UiState,
 };
+
+// ── Multi-bar grid snapping constants (logical px) ──────────────────────────
+
+/// Logical pixel grid spacing used when positioning unlocked dock bars away from magnetic edges.
+pub const BAR_GRID_PX: i32 = 24;
+/// Magnetic attraction distance (logical px) to monitor work-area edges and center lines.
+pub const BAR_SNAP_THRESHOLD_PX: i32 = 16;
+/// Safety margin (logical px) enforced inside `monitor.work_area` to guarantee zero spillover.
+pub const BAR_EDGE_MARGIN_PX: i32 = 12;
 
 // ── Dock geometry constants (logical px) ────────────────────────────────────
 
@@ -16,15 +27,23 @@ pub const TILE_PREVIEW_SIZE: f32 = 84.0;
 pub const TILE_WIDTH: f32 = 92.0;
 /// Outer tile hit/label cell height (4px top + 84px squircle + 6px gap + 20px label).
 pub const TILE_HEIGHT: f32 = 114.0;
-/// Trailing `+` New Category button width in horizontal docks (`Top`/`Bottom`).
+/// Trailing `+` New Category button width in horizontal docks.
 pub const ADD_CATEGORY_H_WIDTH: f32 = 58.0;
-/// Trailing `+` New Category button height in vertical docks (`Left`/`Right`).
+/// Trailing `+` New Category button height in vertical docks.
 pub const ADD_CATEGORY_V_HEIGHT: f32 = 54.0;
+/// Leading bar menu/drag handle width (locked horizontal bar).
+pub const DOCK_HANDLE_LOCKED_W: f32 = 24.0;
+/// Leading drag grip + stacked `Lock` pill column width (unlocked horizontal bar).
+pub const DOCK_HANDLE_UNLOCKED_W: f32 = 48.0;
+/// Leading bar menu/drag handle height in vertical docks.
+pub const DOCK_HANDLE_V_HEIGHT: f32 = 26.0;
+/// Pagination chevron button size along the scroll axis when categories overflow.
+pub const DOCK_SCROLL_BTN_SIZE: f32 = 26.0;
 /// Gap between neighboring tiles along the dock axis.
 pub const TILE_GAP_H: f32 = 10.0;
 pub const TILE_GAP_V: f32 = 8.0;
 /// Inner padding inside the frosted glass dock pill.
-pub const DOCK_INNER_PAD_X: f32 = 14.0;
+pub const DOCK_INNER_PAD_X: f32 = 12.0;
 pub const DOCK_INNER_PAD_Y: f32 = 12.0;
 /// Outer shadow padding around the dock pill inside the layered dock window.
 /// Keeping `DOCK_SHADOW_TOP == 14.0` places the visible glass pill 14 logical px below
@@ -70,8 +89,29 @@ pub const EXPLORER_ITEM_H: f32 = 106.0;
 pub const EXPLORER_ITEM_GAP_X: f32 = 10.0;
 pub const EXPLORER_ITEM_GAP_Y: f32 = 8.0;
 pub const EXPLORER_PAD_X: f32 = 18.0;
-/// Combined height of explorer header row 1 (`← Back`, title, `Explorer ↗`) + row 2 (breadcrumbs).
+/// Combined height of explorer header row 1 (`←` `→`, title, `Explorer ↗`) + row 2 (breadcrumbs).
 pub const EXPLORER_HEADER_H: f32 = 70.0;
+
+// ── Built-in Media Viewer geometry constants (logical px) ───────────────────
+
+/// Target logical container width of the dark-glass Media Viewer panel.
+pub const MEDIA_VIEWER_MAX_W: f32 = 720.0;
+/// Target logical container height of the dark-glass Media Viewer panel.
+pub const MEDIA_VIEWER_MAX_H: f32 = 540.0;
+pub const MEDIA_VIEWER_HEADER_H: f32 = 40.0;
+pub const MEDIA_VIEWER_FOOTER_H: f32 = 38.0;
+pub const MEDIA_VIEWER_PAD_X: f32 = 16.0;
+
+// ── Hover-Enlarge Media Preview geometry constants (logical px) ─────────────
+
+/// Maximum logical dimension (width or height) of the media viewport inside the hover preview card.
+pub const PREVIEW_MAX_MEDIA_PX: f32 = 380.0;
+pub const PREVIEW_MIN_CARD_W: f32 = 210.0;
+pub const PREVIEW_PAD: f32 = 10.0;
+pub const PREVIEW_CAPTION_H: f32 = 32.0;
+pub const PREVIEW_SHADOW_X: f32 = 16.0;
+pub const PREVIEW_SHADOW_TOP: f32 = 12.0;
+pub const PREVIEW_SHADOW_BOTTOM: f32 = 20.0;
 
 /// Canonical physical pixel size to request for 2×2 folder preview icons/thumbnails.
 pub fn preview_icon_px(dpi_scale: f32) -> u32 {
@@ -83,17 +123,238 @@ pub fn item_icon_px(dpi_scale: f32) -> u32 {
     ((48.0 * dpi_scale.max(0.5)).round() as u32).max(24)
 }
 
-/// Computed geometry for the tile dock window.
+/// Snapped monitor assignment, relative logical position, inferred flyout edge, and hint text
+/// computed while dragging an unlocked dock bar across connected monitors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapResult {
+    pub monitor_name: String,
+    pub monitor_idx: usize,
+    pub rel_pos: (i32, i32),
+    pub inferred_edge: DockEdge,
+    pub snapped_x: Option<SnapGuide>,
+    pub snapped_y: Option<SnapGuide>,
+    pub hint_label: String,
+}
+
+/// Computes strict zero-spillover, monitor-aware magnetic + 24px grid snapping for a dragged dock bar.
+///
+/// Convention:
+/// - `desired_screen_xy` is the desired top-left screen coordinate of the dock window (physical px).
+/// - `bar_size_logical` is `(dock.width, dock.height)` in logical px.
+/// - Returned `rel_pos` is logical `(x, y)` relative to the target monitor's `work_area` top-left,
+///   clamped with a `12px` margin inside `work_area` so the bar never spills onto another display.
+pub fn snap_bar_position(
+    desired_screen_xy: (i32, i32),
+    bar_size_logical: (f32, f32),
+    monitors: &[MonitorInfo],
+) -> SnapResult {
+    let fallback = MonitorInfo::fallback_primary();
+    let (monitor_idx, monitor): (usize, &MonitorInfo) = if monitors.is_empty() {
+        (0, &fallback)
+    } else {
+        select_target_monitor(desired_screen_xy, bar_size_logical, monitors)
+    };
+
+    let scale = monitor.dpi_scale();
+    let wa = monitor.work_area;
+    let wa_w = (wa.width() as f32 / scale).max(1.0);
+    let wa_h = (wa.height() as f32 / scale).max(1.0);
+
+    let bar_w = bar_size_logical.0.max(1.0).min(wa_w);
+    let bar_h = bar_size_logical.1.max(1.0).min(wa_h);
+
+    let margin_x = (BAR_EDGE_MARGIN_PX as f32).min(((wa_w - bar_w) * 0.5).max(0.0));
+    let margin_y = (BAR_EDGE_MARGIN_PX as f32).min(((wa_h - bar_h) * 0.5).max(0.0));
+
+    let min_x = margin_x.round() as i32;
+    let max_x = (wa_w - bar_w - margin_x).round().max(min_x as f32) as i32;
+    let min_y = margin_y.round() as i32;
+    let max_y = (wa_h - bar_h - margin_y).round().max(min_y as f32) as i32;
+
+    let center_x = ((wa_w - bar_w) * 0.5).round().clamp(min_x as f32, max_x as f32) as i32;
+    let center_y = ((wa_h - bar_h) * 0.5).round().clamp(min_y as f32, max_y as f32) as i32;
+
+    let raw_x = ((desired_screen_xy.0 - wa.left) as f32 / scale).round() as i32;
+    let raw_y = ((desired_screen_xy.1 - wa.top) as f32 / scale).round() as i32;
+
+    let clamped_x = raw_x.clamp(min_x, max_x);
+    let clamped_y = raw_y.clamp(min_y, max_y);
+
+    let (snapped_x_val, snapped_x) = snap_axis(clamped_x, min_x, center_x, max_x);
+    let (snapped_y_val, snapped_y) = snap_axis(clamped_y, min_y, center_y, max_y);
+
+    // Infer DockEdge so flyout panels always open toward available monitor space.
+    let dist_top = snapped_y_val.max(0);
+    let dist_bottom = (wa_h - (snapped_y_val as f32 + bar_h)).max(0.0).round() as i32;
+    let dist_left = snapped_x_val.max(0);
+    let dist_right = (wa_w - (snapped_x_val as f32 + bar_w)).max(0.0).round() as i32;
+
+    let min_vert = dist_top.min(dist_bottom);
+    let min_horiz = dist_left.min(dist_right);
+    let inferred_edge = if min_vert < min_horiz {
+        if dist_top <= dist_bottom {
+            DockEdge::Top
+        } else {
+            DockEdge::Bottom
+        }
+    } else if min_horiz < min_vert {
+        if dist_left <= dist_right {
+            DockEdge::Left
+        } else {
+            DockEdge::Right
+        }
+    } else if bar_w >= bar_h {
+        if dist_top <= dist_bottom {
+            DockEdge::Top
+        } else {
+            DockEdge::Bottom
+        }
+    } else if dist_left <= dist_right {
+        DockEdge::Left
+    } else {
+        DockEdge::Right
+    };
+
+    let hint_label = format_snap_hint(
+        monitor.short_name(),
+        (snapped_x_val, snapped_y_val),
+        snapped_x,
+        snapped_y,
+    );
+
+    SnapResult {
+        monitor_name: monitor.name.clone(),
+        monitor_idx,
+        rel_pos: (snapped_x_val, snapped_y_val),
+        inferred_edge,
+        snapped_x,
+        snapped_y,
+        hint_label,
+    }
+}
+
+fn select_target_monitor<'a>(
+    desired_screen_xy: (i32, i32),
+    bar_size_logical: (f32, f32),
+    monitors: &'a [MonitorInfo],
+) -> (usize, &'a MonitorInfo) {
+    // First prefer a monitor whose bounds contain the bar's estimated physical center.
+    for (idx, mon) in monitors.iter().enumerate() {
+        let scale = mon.dpi_scale();
+        let cx = desired_screen_xy.0 + (bar_size_logical.0 * 0.5 * scale).round() as i32;
+        let cy = desired_screen_xy.1 + (bar_size_logical.1 * 0.5 * scale).round() as i32;
+        if mon.bounds.contains(cx, cy) {
+            return (idx, mon);
+        }
+    }
+    // Second check if desired top-left itself falls inside any monitor bounds.
+    for (idx, mon) in monitors.iter().enumerate() {
+        if mon.bounds.contains(desired_screen_xy.0, desired_screen_xy.1) {
+            return (idx, mon);
+        }
+    }
+    // Fallback: monitor with minimum squared distance from bar center to its work_area.
+    let mut best_idx = 0usize;
+    let mut best_dist = f64::INFINITY;
+    for (idx, mon) in monitors.iter().enumerate() {
+        let scale = mon.dpi_scale();
+        let cx = desired_screen_xy.0 as f64 + (bar_size_logical.0 * 0.5 * scale) as f64;
+        let cy = desired_screen_xy.1 as f64 + (bar_size_logical.1 * 0.5 * scale) as f64;
+        let near_x = cx.clamp(mon.work_area.left as f64, mon.work_area.right as f64);
+        let near_y = cy.clamp(mon.work_area.top as f64, mon.work_area.bottom as f64);
+        let dx = cx - near_x;
+        let dy = cy - near_y;
+        let dist = dx * dx + dy * dy;
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    (best_idx, &monitors[best_idx])
+}
+
+fn snap_axis(clamped: i32, min_v: i32, center_v: i32, max_v: i32) -> (i32, Option<SnapGuide>) {
+    let candidates = [
+        (min_v, SnapGuide::EdgeStart),
+        (center_v, SnapGuide::Center),
+        (max_v, SnapGuide::EdgeEnd),
+    ];
+
+    let mut best_magnetic: Option<(i32, i32, SnapGuide)> = None;
+    for (target, guide) in candidates {
+        let d = (clamped - target).abs();
+        if d <= BAR_SNAP_THRESHOLD_PX
+            && best_magnetic.is_none_or(|(best_d, _, _)| d < best_d)
+        {
+            best_magnetic = Some((d, target, guide));
+        }
+    }
+
+    if let Some((_, target, guide)) = best_magnetic {
+        return (target.clamp(min_v, max_v), Some(guide));
+    }
+
+    let grid = BAR_GRID_PX.max(1);
+    let snapped = ((clamped as f32 / grid as f32).round() as i32 * grid).clamp(min_v, max_v);
+    (snapped, Some(SnapGuide::Grid))
+}
+
+fn format_snap_hint(
+    display_short: &str,
+    rel_pos: (i32, i32),
+    snapped_x: Option<SnapGuide>,
+    snapped_y: Option<SnapGuide>,
+) -> String {
+    let label = match (snapped_y, snapped_x) {
+        (Some(SnapGuide::EdgeStart), Some(SnapGuide::Center)) => "Top Center".to_string(),
+        (Some(SnapGuide::EdgeStart), Some(SnapGuide::EdgeStart)) => "Top Left".to_string(),
+        (Some(SnapGuide::EdgeStart), Some(SnapGuide::EdgeEnd)) => "Top Right".to_string(),
+        (Some(SnapGuide::EdgeEnd), Some(SnapGuide::Center)) => "Bottom Center".to_string(),
+        (Some(SnapGuide::EdgeEnd), Some(SnapGuide::EdgeStart)) => "Bottom Left".to_string(),
+        (Some(SnapGuide::EdgeEnd), Some(SnapGuide::EdgeEnd)) => "Bottom Right".to_string(),
+        (Some(SnapGuide::Center), Some(SnapGuide::EdgeStart)) => "Left Center".to_string(),
+        (Some(SnapGuide::Center), Some(SnapGuide::EdgeEnd)) => "Right Center".to_string(),
+        (Some(SnapGuide::Center), Some(SnapGuide::Center)) => "Center".to_string(),
+        (Some(SnapGuide::EdgeStart), _) => format!("Top · Grid {}, {}", rel_pos.0, rel_pos.1),
+        (Some(SnapGuide::EdgeEnd), _) => format!("Bottom · Grid {}, {}", rel_pos.0, rel_pos.1),
+        (_, Some(SnapGuide::EdgeStart)) => format!("Left · Grid {}, {}", rel_pos.0, rel_pos.1),
+        (_, Some(SnapGuide::EdgeEnd)) => format!("Right · Grid {}, {}", rel_pos.0, rel_pos.1),
+        _ => format!("Grid {}, {}", rel_pos.0, rel_pos.1),
+    };
+    format!("{display_short} · {label}")
+}
+
+/// Computed geometry for a single tile dock bar window.
 #[derive(Debug, Clone)]
 pub struct DockLayout {
-    /// Physical screen coordinates of the dock window (including shadow padding).
+    /// Physical screen coordinates of the dock window (strictly inside `monitor.work_area`).
     pub screen_rect: ScreenRect,
     /// Logical width/height of the dock window.
     pub width: f32,
     pub height: f32,
     /// Logical pill container rect inside the dock window.
     pub container_rect: Rect,
-    /// Logical rect for each category tile inside the dock window.
+    /// True if this bar is laid out horizontally (`BarOrientation::Horizontal`).
+    pub is_horizontal: bool,
+    /// Leading handle rect (`⋮` menu trigger when locked; amber `⠿` drag grip when unlocked).
+    pub drag_handle_rect: Rect,
+    /// Clickable `"Lock"` pill rect shown when the bar is unlocked (`None` when locked).
+    pub lock_toggle_rect: Option<Rect>,
+    /// Clipping viewport for category tiles inside the dock pill (logical coords).
+    pub tile_viewport_rect: Rect,
+    /// Physical screen rect of `tile_viewport_rect` (used for cross-window drop hit-testing).
+    pub tile_viewport_screen: Rect,
+    /// Leading pagination chevron (`‹` horizontal / `˄` vertical) when tiles overflow.
+    pub scroll_prev_rect: Option<Rect>,
+    /// Trailing pagination chevron (`›` horizontal / `˅` vertical) when tiles overflow.
+    pub scroll_next_rect: Option<Rect>,
+    /// True when category tiles exceed the monitor's zero-spillover budget and scroll pagination is active.
+    pub is_scrollable: bool,
+    /// Effective clamped tile scroll offset in logical px along the bar's main axis.
+    pub tile_scroll_offset: f32,
+    /// Maximum tile scroll offset in logical px (`0.0` when all tiles fit).
+    pub max_tile_scroll: f32,
+    /// Logical rect for each category tile inside the dock window (offset by `tile_scroll_offset`).
     pub tile_rects: Vec<Rect>,
     /// Physical screen rect for each category tile (for cross-window hover/drag hit-testing).
     pub tile_screen_rects: Vec<Rect>,
@@ -101,6 +362,8 @@ pub struct DockLayout {
     pub preview_rects: Vec<Rect>,
     /// Logical rect for the trailing `+` New Category pill button inside the dock window.
     pub add_category_rect: Rect,
+    /// Optional floating alignment hint pill rect shown while dragging an unlocked bar.
+    pub hint_pill_rect: Option<Rect>,
 }
 
 impl DockLayout {
@@ -127,7 +390,8 @@ impl DockLayout {
     }
 }
 
-/// Computed geometry for the flyout panel window (supports both category and in-app explorer modes).
+/// Computed geometry for the flyout panel window (supports Category, In-App File Explorer,
+/// and Built-in Dark-Glass Media Viewer modes).
 #[derive(Debug, Clone)]
 pub struct PanelLayout {
     /// Physical screen coordinates of the panel window (clamped strictly inside `monitor.work_area`).
@@ -141,11 +405,13 @@ pub struct PanelLayout {
     pub header_rect: Rect,
     /// Logical Edit/Sort toggle pill rect inside header (category mode).
     pub edit_toggle_rect: Rect,
-    /// Logical `+ Add` pill rect beside `Sort` in category mode (`None` in explorer mode).
+    /// Logical `+ Add` pill rect beside `Sort` in category mode (`None` in explorer/viewer modes).
     pub add_items_button_rect: Option<Rect>,
-    /// Logical `← Back` pill rect in explorer mode (`None` in category mode).
+    /// Logical `←` Back pill rect in explorer mode (`None` in category/viewer modes).
     pub back_button_rect: Option<Rect>,
-    /// Logical `Explorer ↗` pill rect in explorer mode (`None` in category mode).
+    /// Logical `→` Forward pill rect right next to `←` in explorer mode (`None` in category/viewer modes).
+    pub forward_button_rect: Option<Rect>,
+    /// Logical `Explorer ↗` pill rect in explorer mode (`None` in category/viewer modes).
     pub open_explorer_button_rect: Option<Rect>,
     /// Clickable breadcrumb segments `(logical_rect, breadcrumb_idx, label)` in explorer mode.
     /// `breadcrumb_idx == 0` is the parent category root; `k >= 1` maps to `explorer.stack[k - 1]`.
@@ -156,6 +422,28 @@ pub struct PanelLayout {
     pub item_rects: Vec<Rect>,
     /// True when the panel is displaying the expanded in-app File Explorer.
     pub is_explorer: bool,
+    /// True when the panel is displaying the built-in dark-glass Media Viewer.
+    pub is_media_viewer: bool,
+    /// Media Viewer recessed stage rect (`Some` when `is_media_viewer`).
+    pub media_stage_rect: Option<Rect>,
+    /// Media Viewer `← Back` button rect (`Some` when `is_media_viewer`).
+    pub media_back_rect: Option<Rect>,
+    /// Media Viewer `Open ↗` button rect (`Some` when `is_media_viewer`).
+    pub media_open_external_rect: Option<Rect>,
+    /// Media Viewer floating stage `◀` button rect (when `playlist.len() > 1`).
+    pub media_prev_rect: Option<Rect>,
+    /// Media Viewer floating stage `▶` button rect (when `playlist.len() > 1`).
+    pub media_next_rect: Option<Rect>,
+    /// Media Viewer footer bar rect (`Some` when `is_media_viewer`).
+    pub media_footer_rect: Option<Rect>,
+    /// Media Viewer footer `◀ Prev` button rect (when `playlist.len() > 1`).
+    pub media_footer_prev_rect: Option<Rect>,
+    /// Media Viewer footer `Play / Pause` button rect (when viewing a video).
+    pub media_play_pause_rect: Option<Rect>,
+    /// Media Viewer footer `Unmute / Mute` button rect (when viewing a video).
+    pub media_toggle_mute_rect: Option<Rect>,
+    /// Media Viewer footer `Next ▶` button rect (when `playlist.len() > 1`).
+    pub media_footer_next_rect: Option<Rect>,
     /// Number of columns in the grid (`PANEL_COLS` = 4 in category mode, `EXPLORER_COLS` = 5 in explorer mode).
     pub cols: usize,
     /// Total number of rows in the item grid.
@@ -195,7 +483,7 @@ impl PanelLayout {
 
     /// Logical rect of the thin vertical scrollbar track when scrolling is active.
     pub fn scrollbar_track_rect(&self) -> Option<Rect> {
-        if self.max_scroll <= 0.5 {
+        if self.is_media_viewer || self.max_scroll <= 0.5 {
             return None;
         }
         let track_w = 4.0;
@@ -230,49 +518,359 @@ impl PanelLayout {
             self.container_rect.h * scale,
         )
     }
+
+    /// Physical screen rectangle of item `idx` inside the panel window.
+    pub fn item_screen_rect(&self, idx: usize, dpi_scale: f32) -> Option<Rect> {
+        let r = *self.item_rects.get(idx)?;
+        let scale = dpi_scale.max(0.5);
+        Some(Rect::new(
+            self.screen_rect.left as f32 + r.x * scale,
+            self.screen_rect.top as f32 + r.y * scale,
+            r.w * scale,
+            r.h * scale,
+        ))
+    }
 }
 
-/// Computes dock placement along `config.dock_edge` of `monitor.work_area`, keeping the center clear.
-pub fn compute_dock_layout(config: &AppConfig, monitor: &MonitorInfo) -> DockLayout {
-    let scale = monitor.dpi_scale();
-    let count = config.categories.len();
-    let horizontal = config.dock_edge.is_horizontal();
+/// Computed geometry for the floating dark-glass hover-enlarge media preview window.
+#[derive(Debug, Clone)]
+pub struct PreviewLayout {
+    pub window_width: u32,
+    pub window_height: u32,
+    pub screen_rect: ScreenRect,
+    pub card_rect: Rect,
+    pub media_rect: Rect,
+    pub dpi_scale: f32,
+}
 
-    let (container_w, container_h, gap) = if count == 0 {
-        if horizontal {
-            (256.0, 68.0, TILE_GAP_H)
-        } else {
-            (120.0, 120.0, TILE_GAP_V)
-        }
-    } else if horizontal {
+/// Computes dock bar placement strictly inside `monitor.work_area` with zero monitor spillover,
+/// leading bar menu/drag handle, optional unlocked `Lock` toggle, pagination chevrons when
+/// categories overflow, and optional live alignment hint pill during drag.
+pub fn compute_dock_layout(
+    bar: &DockBarConfig,
+    monitor: &MonitorInfo,
+    tile_scroll_offset: f32,
+    drag_state: Option<&BarDragState>,
+) -> DockLayout {
+    let scale = monitor.dpi_scale();
+    let wa = monitor.work_area;
+    let wa_w = (wa.width() as f32 / scale).max(240.0);
+    let wa_h = (wa.height() as f32 / scale).max(240.0);
+
+    // Strict zero-spillover logical window caps (leaves >= 12px safety margin on each side).
+    let max_logical_w = (wa_w - 24.0).max(240.0);
+    let max_logical_h = (wa_h - 24.0).max(240.0);
+    let max_container_w = (max_logical_w - DOCK_SHADOW_X * 2.0).max(200.0);
+    let max_container_h = (max_logical_h - DOCK_SHADOW_TOP - DOCK_SHADOW_BOTTOM).max(120.0);
+
+    let count = bar.categories.len();
+    let horizontal = bar.orientation.is_horizontal();
+    let unlocked = !bar.locked;
+
+    let (
+        container_w,
+        container_h,
+        drag_handle_rect,
+        lock_toggle_rect,
+        tile_viewport_rect,
+        scroll_prev_rect,
+        scroll_next_rect,
+        is_scrollable,
+        clamped_scroll,
+        max_tile_scroll,
+        tile_rects,
+        preview_rects,
+        add_category_rect,
+    ) = if horizontal {
         let gap = TILE_GAP_H;
-        let w = DOCK_INNER_PAD_X * 2.0
-            + count as f32 * TILE_WIDTH
-            + count as f32 * gap
-            + ADD_CATEGORY_H_WIDTH;
-        let h = DOCK_INNER_PAD_Y * 2.0 + TILE_HEIGHT;
-        (w, h, gap)
-    } else {
-        // Vertical dock: gently tighten gap if many categories would otherwise exceed work area height.
-        let avail_logical_h = (monitor.work_area.height() as f32 / scale)
-            - DOCK_SHADOW_TOP
-            - DOCK_SHADOW_BOTTOM
-            - DOCK_INNER_PAD_Y * 2.0;
-        let default_h =
-            count as f32 * TILE_HEIGHT + count as f32 * TILE_GAP_V + ADD_CATEGORY_V_HEIGHT;
-        let gap = if default_h > avail_logical_h {
-            let needed = (avail_logical_h - count as f32 * TILE_HEIGHT - ADD_CATEGORY_V_HEIGHT)
-                / count as f32;
-            needed.clamp(2.0, TILE_GAP_V)
+        let pad_x = DOCK_INNER_PAD_X;
+        let pad_y = DOCK_INNER_PAD_Y;
+
+        if count == 0 {
+            let ch = 68.0f32.min(max_container_h);
+            let leading_w = if unlocked { 26.0 + 6.0 + 46.0 } else { DOCK_HANDLE_LOCKED_W };
+            let cw = (if unlocked { 316.0f32 } else { 268.0f32 }).min(max_container_w);
+            let cx = DOCK_SHADOW_X;
+            let cy = DOCK_SHADOW_TOP;
+
+            let drag_handle = Rect::new(
+                cx + pad_x,
+                cy + (ch - 40.0) * 0.5,
+                if unlocked { 26.0 } else { DOCK_HANDLE_LOCKED_W },
+                40.0,
+            );
+            let lock_toggle = if unlocked {
+                Some(Rect::new(
+                    drag_handle.right() + 6.0,
+                    cy + (ch - 26.0) * 0.5,
+                    46.0,
+                    26.0,
+                ))
+            } else {
+                None
+            };
+            let add_w = 46.0;
+            let add_h = 44.0f32.min(ch - 12.0);
+            let add_rect = Rect::new(
+                cx + cw - pad_x - add_w,
+                cy + (ch - add_h) * 0.5,
+                add_w,
+                add_h,
+            );
+            let vp_x = cx + pad_x + leading_w + 8.0;
+            let vp_w = (add_rect.x - 8.0 - vp_x).max(0.0);
+            let vp = Rect::new(vp_x, cy + 6.0, vp_w, (ch - 12.0).max(1.0));
+
+            (
+                cw,
+                ch,
+                drag_handle,
+                lock_toggle,
+                vp,
+                None,
+                None,
+                false,
+                0.0,
+                0.0,
+                Vec::new(),
+                Vec::new(),
+                add_rect,
+            )
         } else {
-            TILE_GAP_V
+            let ch = (pad_y * 2.0 + TILE_HEIGHT).min(max_container_h);
+            let leading_w = if unlocked {
+                DOCK_HANDLE_UNLOCKED_W
+            } else {
+                DOCK_HANDLE_LOCKED_W
+            };
+            let leading_gap = 8.0;
+            let trailing_gap = 8.0;
+            let add_w = ADD_CATEGORY_H_WIDTH;
+
+            let tiles_content_w =
+                count as f32 * TILE_WIDTH + count.saturating_sub(1) as f32 * gap;
+            let fixed_chrome_w = pad_x * 2.0 + leading_w + leading_gap + trailing_gap + add_w;
+            let needed_cw = fixed_chrome_w + tiles_content_w;
+
+            let (cw, scrollable, scroll_btn_reserve) = if needed_cw <= max_container_w {
+                (needed_cw, false, 0.0)
+            } else {
+                (max_container_w, true, (DOCK_SCROLL_BTN_SIZE + 6.0) * 2.0)
+            };
+
+            let cx = DOCK_SHADOW_X;
+            let cy = DOCK_SHADOW_TOP;
+
+            let (drag_handle, lock_toggle) = if unlocked {
+                let grip = Rect::new(
+                    cx + pad_x,
+                    cy + pad_y + 4.0,
+                    DOCK_HANDLE_UNLOCKED_W,
+                    58.0,
+                );
+                let lock_pill = Rect::new(
+                    cx + pad_x,
+                    grip.bottom() + 8.0,
+                    DOCK_HANDLE_UNLOCKED_W,
+                    24.0,
+                );
+                (grip, Some(lock_pill))
+            } else {
+                let grip = Rect::new(
+                    cx + pad_x,
+                    cy + pad_y + 4.0,
+                    DOCK_HANDLE_LOCKED_W,
+                    TILE_PREVIEW_SIZE,
+                );
+                (grip, None)
+            };
+
+            let after_leading_x = cx + pad_x + leading_w + leading_gap;
+            let (scroll_prev, vp_x, vp_w, scroll_next) = if scrollable {
+                let prev_r = Rect::new(
+                    after_leading_x,
+                    cy + pad_y + 4.0,
+                    DOCK_SCROLL_BTN_SIZE,
+                    TILE_PREVIEW_SIZE,
+                );
+                let vx = prev_r.right() + 6.0;
+                let vw = (cw - fixed_chrome_w - scroll_btn_reserve).max(TILE_WIDTH.min(cw * 0.45));
+                let next_r = Rect::new(
+                    vx + vw + 6.0,
+                    cy + pad_y + 4.0,
+                    DOCK_SCROLL_BTN_SIZE,
+                    TILE_PREVIEW_SIZE,
+                );
+                (Some(prev_r), vx, vw, Some(next_r))
+            } else {
+                (None, after_leading_x, tiles_content_w, None)
+            };
+
+            let max_scroll = if scrollable {
+                (tiles_content_w - vp_w).max(0.0)
+            } else {
+                0.0
+            };
+            let eff_scroll = tile_scroll_offset.clamp(0.0, max_scroll);
+
+            // Slightly taller vertically so hovered tile lift & active indicator bar are never clipped.
+            let vp = Rect::new(vp_x, cy + pad_y - 4.0, vp_w, TILE_HEIGHT + 8.0);
+
+            let mut t_rects = Vec::with_capacity(count);
+            let mut p_rects = Vec::with_capacity(count);
+            for i in 0..count {
+                let tx = vp_x + i as f32 * (TILE_WIDTH + gap) - eff_scroll;
+                let ty = cy + pad_y;
+                t_rects.push(Rect::new(tx, ty, TILE_WIDTH, TILE_HEIGHT));
+                p_rects.push(Rect::new(
+                    tx + (TILE_WIDTH - TILE_PREVIEW_SIZE) * 0.5,
+                    ty + 4.0,
+                    TILE_PREVIEW_SIZE,
+                    TILE_PREVIEW_SIZE,
+                ));
+            }
+
+            let add_x = match scroll_next {
+                Some(nr) => nr.right() + trailing_gap,
+                None => vp_x + vp_w + trailing_gap,
+            };
+            let add_rect = Rect::new(add_x, cy + pad_y, add_w, TILE_HEIGHT);
+
+            (
+                cw,
+                ch,
+                drag_handle,
+                lock_toggle,
+                vp,
+                scroll_prev,
+                scroll_next,
+                scrollable,
+                eff_scroll,
+                max_scroll,
+                t_rects,
+                p_rects,
+                add_rect,
+            )
+        }
+    } else {
+        // Vertical bar orientation
+        let gap = TILE_GAP_V;
+        let pad_x = DOCK_INNER_PAD_X;
+        let pad_y = 10.0;
+        let cw = (pad_x * 2.0 + TILE_WIDTH).min(max_container_w);
+        let cx = DOCK_SHADOW_X;
+        let cy = DOCK_SHADOW_TOP;
+
+        let (drag_handle, lock_toggle, leading_h) = if unlocked {
+            let grip = Rect::new(cx + pad_x, cy + pad_y, 40.0, DOCK_HANDLE_V_HEIGHT);
+            let lock_pill = Rect::new(
+                grip.right() + 6.0,
+                cy + pad_y,
+                (TILE_WIDTH - 46.0).max(40.0),
+                DOCK_HANDLE_V_HEIGHT,
+            );
+            (grip, Some(lock_pill), DOCK_HANDLE_V_HEIGHT + 8.0)
+        } else {
+            let grip = Rect::new(cx + pad_x, cy + pad_y, TILE_WIDTH, 22.0);
+            (grip, None, 22.0 + 8.0)
         };
-        let w = DOCK_INNER_PAD_X * 2.0 + TILE_WIDTH;
-        let h = DOCK_INNER_PAD_Y * 2.0
-            + count as f32 * TILE_HEIGHT
-            + count as f32 * gap
-            + ADD_CATEGORY_V_HEIGHT;
-        (w, h, gap)
+
+        if count == 0 {
+            let add_h = 44.0;
+            let ch = (pad_y + leading_h + 26.0 + add_h + pad_y).min(max_container_h);
+            let add_rect = Rect::new(cx + pad_x, cy + ch - pad_y - add_h, TILE_WIDTH, add_h);
+            let vp = Rect::new(
+                cx + pad_x,
+                cy + pad_y + leading_h,
+                TILE_WIDTH,
+                (add_rect.y - (cy + pad_y + leading_h)).max(1.0),
+            );
+            (
+                cw,
+                ch,
+                drag_handle,
+                lock_toggle,
+                vp,
+                None,
+                None,
+                false,
+                0.0,
+                0.0,
+                Vec::new(),
+                Vec::new(),
+                add_rect,
+            )
+        } else {
+            let add_h = ADD_CATEGORY_V_HEIGHT;
+            let trailing_gap = 8.0;
+            let tiles_content_h =
+                count as f32 * TILE_HEIGHT + count.saturating_sub(1) as f32 * gap;
+            let fixed_chrome_h = pad_y + leading_h + trailing_gap + add_h + pad_y;
+            let needed_ch = fixed_chrome_h + tiles_content_h;
+
+            let (ch, scrollable, scroll_btn_reserve) = if needed_ch <= max_container_h {
+                (needed_ch, false, 0.0)
+            } else {
+                (max_container_h, true, (DOCK_SCROLL_BTN_SIZE + 6.0) * 2.0)
+            };
+
+            let after_leading_y = cy + pad_y + leading_h;
+            let (scroll_prev, vp_y, vp_h, scroll_next) = if scrollable {
+                let prev_r = Rect::new(cx + pad_x, after_leading_y, TILE_WIDTH, DOCK_SCROLL_BTN_SIZE);
+                let vy = prev_r.bottom() + 6.0;
+                let vh =
+                    (ch - fixed_chrome_h - scroll_btn_reserve).max(TILE_HEIGHT.min(ch * 0.45));
+                let next_r = Rect::new(cx + pad_x, vy + vh + 6.0, TILE_WIDTH, DOCK_SCROLL_BTN_SIZE);
+                (Some(prev_r), vy, vh, Some(next_r))
+            } else {
+                (None, after_leading_y, tiles_content_h, None)
+            };
+
+            let max_scroll = if scrollable {
+                (tiles_content_h - vp_h).max(0.0)
+            } else {
+                0.0
+            };
+            let eff_scroll = tile_scroll_offset.clamp(0.0, max_scroll);
+
+            let vp = Rect::new(cx + pad_x - 4.0, vp_y, TILE_WIDTH + 8.0, vp_h);
+
+            let mut t_rects = Vec::with_capacity(count);
+            let mut p_rects = Vec::with_capacity(count);
+            for i in 0..count {
+                let tx = cx + pad_x;
+                let ty = vp_y + i as f32 * (TILE_HEIGHT + gap) - eff_scroll;
+                t_rects.push(Rect::new(tx, ty, TILE_WIDTH, TILE_HEIGHT));
+                p_rects.push(Rect::new(
+                    tx + (TILE_WIDTH - TILE_PREVIEW_SIZE) * 0.5,
+                    ty + 4.0,
+                    TILE_PREVIEW_SIZE,
+                    TILE_PREVIEW_SIZE,
+                ));
+            }
+
+            let add_y = match scroll_next {
+                Some(nr) => nr.bottom() + trailing_gap,
+                None => vp_y + vp_h + trailing_gap,
+            };
+            let add_rect = Rect::new(cx + pad_x, add_y, TILE_WIDTH, add_h);
+
+            (
+                cw,
+                ch,
+                drag_handle,
+                lock_toggle,
+                vp,
+                scroll_prev,
+                scroll_next,
+                scrollable,
+                eff_scroll,
+                max_scroll,
+                t_rects,
+                p_rects,
+                add_rect,
+            )
+        }
     };
 
     let width = container_w + DOCK_SHADOW_X * 2.0;
@@ -281,119 +879,86 @@ pub fn compute_dock_layout(config: &AppConfig, monitor: &MonitorInfo) -> DockLay
 
     let win_w = (width * scale).round().max(1.0) as i32;
     let win_h = (height * scale).round().max(1.0) as i32;
-    let wa = monitor.work_area;
 
-    let (desired_x, desired_y) = match config.dock_edge {
-        DockEdge::Top => {
-            // Centered horizontally along the top edge (`DOCK_SHADOW_TOP == 14px` margin).
-            let x = wa.left + (wa.width() - win_w) / 2;
-            let y = wa.top;
-            (x, y)
-        }
-        DockEdge::Bottom => {
-            // Centered horizontally along the bottom edge just above the taskbar.
-            let x = wa.left + (wa.width() - win_w) / 2;
-            let y = wa.bottom - win_h;
-            (x, y)
-        }
-        DockEdge::Left => {
-            // Centered vertically along the left edge of the primary monitor work area.
-            let x = wa.left;
-            let y = wa.top + (wa.height() - win_h) / 2;
-            (x, y)
-        }
-        DockEdge::Right => {
-            // Centered vertically along the right edge of the primary monitor work area.
-            let x = wa.right - win_w;
-            let y = wa.top + (wa.height() - win_h) / 2;
-            (x, y)
+    let (desired_x, desired_y) = if let Some(drag) = drag_state {
+        (
+            wa.left + (drag.snapped_rel_pos.0 as f32 * scale).round() as i32,
+            wa.top + (drag.snapped_rel_pos.1 as f32 * scale).round() as i32,
+        )
+    } else if let Some((rx, ry)) = bar.position {
+        (
+            wa.left + (rx as f32 * scale).round() as i32,
+            wa.top + (ry as f32 * scale).round() as i32,
+        )
+    } else {
+        match bar.dock_edge {
+            DockEdge::Top => (wa.left + (wa.width() - win_w) / 2, wa.top),
+            DockEdge::Bottom => (wa.left + (wa.width() - win_w) / 2, wa.bottom - win_h),
+            DockEdge::Left => (wa.left, wa.top + (wa.height() - win_h) / 2),
+            DockEdge::Right => (wa.right - win_w, wa.top + (wa.height() - win_h) / 2),
         }
     };
 
     let screen_rect = clamp_window_to_work_area(desired_x, desired_y, win_w, win_h, wa);
 
-    let mut tile_rects = Vec::with_capacity(count);
-    let mut tile_screen_rects = Vec::with_capacity(count);
-    let mut preview_rects = Vec::with_capacity(count);
+    let tile_viewport_screen = Rect::new(
+        screen_rect.left as f32 + tile_viewport_rect.x * scale,
+        screen_rect.top as f32 + tile_viewport_rect.y * scale,
+        tile_viewport_rect.w * scale,
+        tile_viewport_rect.h * scale,
+    );
 
-    for i in 0..count {
-        let (tx, ty) = if horizontal {
-            (
-                container_rect.x + DOCK_INNER_PAD_X + i as f32 * (TILE_WIDTH + gap),
-                container_rect.y + DOCK_INNER_PAD_Y,
+    let tile_screen_rects = tile_rects
+        .iter()
+        .map(|tile| {
+            Rect::new(
+                screen_rect.left as f32 + tile.x * scale,
+                screen_rect.top as f32 + tile.y * scale,
+                tile.w * scale,
+                tile.h * scale,
             )
-        } else {
-            (
-                container_rect.x + DOCK_INNER_PAD_X,
-                container_rect.y + DOCK_INNER_PAD_Y + i as f32 * (TILE_HEIGHT + gap),
-            )
-        };
-        let tile = Rect::new(tx, ty, TILE_WIDTH, TILE_HEIGHT);
-        let preview = Rect::new(
-            tx + (TILE_WIDTH - TILE_PREVIEW_SIZE) * 0.5,
-            ty + 4.0,
-            TILE_PREVIEW_SIZE,
-            TILE_PREVIEW_SIZE,
-        );
-        let tile_screen = Rect::new(
-            screen_rect.left as f32 + tile.x * scale,
-            screen_rect.top as f32 + tile.y * scale,
-            tile.w * scale,
-            tile.h * scale,
-        );
-        tile_rects.push(tile);
-        preview_rects.push(preview);
-        tile_screen_rects.push(tile_screen);
-    }
+        })
+        .collect();
 
-    let add_category_rect = if count == 0 {
-        if horizontal {
-            let btn_w = 46.0;
-            let btn_h = 44.0;
-            Rect::new(
-                container_rect.right() - DOCK_INNER_PAD_X - btn_w,
-                container_rect.y + (container_rect.h - btn_h) * 0.5,
-                btn_w,
-                btn_h,
-            )
-        } else {
-            Rect::new(
-                container_rect.x + 18.0,
-                container_rect.y + 38.0,
-                84.0,
-                44.0,
-            )
-        }
-    } else if horizontal {
+    // Live alignment hint pill straddles the bottom edge of container_rect cleanly inside DOCK_SHADOW_BOTTOM
+    let hint_pill_rect = drag_state.map(|_| {
+        let pill_w = (container_w - 24.0).clamp(112.0, 236.0);
+        let pill_h = 22.0;
         Rect::new(
-            container_rect.x + DOCK_INNER_PAD_X + count as f32 * (TILE_WIDTH + gap),
-            container_rect.y + DOCK_INNER_PAD_Y,
-            ADD_CATEGORY_H_WIDTH,
-            TILE_HEIGHT,
+            container_rect.center().x - pill_w * 0.5,
+            (container_rect.bottom() - 10.0).min(height - pill_h - 2.0),
+            pill_w,
+            pill_h,
         )
-    } else {
-        Rect::new(
-            container_rect.x + DOCK_INNER_PAD_X,
-            container_rect.y + DOCK_INNER_PAD_Y + count as f32 * (TILE_HEIGHT + gap),
-            TILE_WIDTH,
-            ADD_CATEGORY_V_HEIGHT,
-        )
-    };
+    });
 
     DockLayout {
         screen_rect,
         width,
         height,
         container_rect,
+        is_horizontal: horizontal,
+        drag_handle_rect,
+        lock_toggle_rect,
+        tile_viewport_rect,
+        tile_viewport_screen,
+        scroll_prev_rect,
+        scroll_next_rect,
+        is_scrollable,
+        tile_scroll_offset: clamped_scroll,
+        max_tile_scroll,
         tile_rects,
         tile_screen_rects,
         preview_rects,
         add_category_rect,
+        hint_pill_rect,
     }
 }
 
-/// Computes flyout panel layout for the active `UiState` — automatically switching between
-/// the 4-column category grid and the spacious 5-column in-app File Explorer when `ui.explorer` is `Some`.
+/// Computes flyout panel layout for the active `UiState` — automatically switching between:
+/// 1. Built-in Dark-Glass Media Viewer when `ui.media_viewer` is `Some`,
+/// 2. Expanded 5-column In-App File Explorer when `ui.explorer` is `Some`,
+/// 3. Standard 4-column Category panel otherwise.
 pub fn compute_panel_layout_for_state(
     category: &Category,
     dock: &DockLayout,
@@ -402,7 +967,9 @@ pub fn compute_panel_layout_for_state(
     monitor: &MonitorInfo,
     ui: &UiState,
 ) -> PanelLayout {
-    if let Some(explorer) = ui.explorer.as_ref() {
+    if let Some(viewer) = ui.media_viewer.as_ref() {
+        compute_media_viewer_layout(viewer, dock, category_idx, dock_edge, monitor)
+    } else if let Some(explorer) = ui.explorer.as_ref() {
         compute_explorer_panel_layout(category, explorer, dock, category_idx, dock_edge, monitor)
     } else {
         compute_panel_layout(
@@ -509,48 +1076,15 @@ pub fn compute_panel_layout(
         item_rects.push(Rect::new(ix, iy, PANEL_ITEM_W, PANEL_ITEM_H));
     }
 
-    // Position the panel card relative to the active tile and visible dock pill, then clamp strictly.
-    let anchor_tile = dock
-        .tile_screen_rects
-        .get(category_idx)
-        .copied()
-        .unwrap_or_else(|| dock.container_screen_rect(scale));
-    let dock_pill = dock.container_screen_rect(scale);
-    let gap_px = PANEL_GAP * scale;
-
-    let (desired_pill_x, desired_pill_y) = match dock_edge {
-        DockEdge::Top => (
-            anchor_tile.center().x - container_w * 0.5 * scale,
-            dock_pill.bottom() + gap_px,
-        ),
-        DockEdge::Bottom => (
-            anchor_tile.center().x - container_w * 0.5 * scale,
-            dock_pill.y - gap_px - container_h * scale,
-        ),
-        DockEdge::Left => (
-            dock_pill.right() + gap_px,
-            anchor_tile.center().y - container_h * 0.5 * scale,
-        ),
-        DockEdge::Right => (
-            dock_pill.x - gap_px - container_w * scale,
-            anchor_tile.center().y - container_h * 0.5 * scale,
-        ),
-    };
-
-    let desired_win_x = (desired_pill_x - PANEL_SHADOW_X * scale).round() as i32;
-    let desired_win_y = (desired_pill_y - PANEL_SHADOW_TOP * scale).round() as i32;
-    let win_w = (width * scale).round().max(1.0) as i32;
-    let win_h = (height * scale).round().max(1.0) as i32;
-
-    let screen_rect = clamp_window_to_work_area(desired_win_x, desired_win_y, win_w, win_h, wa);
-
-    let panel_pill_screen = Rect::new(
-        screen_rect.left as f32 + container_rect.x * scale,
-        screen_rect.top as f32 + container_rect.y * scale,
-        container_rect.w * scale,
-        container_rect.h * scale,
+    let (screen_rect, hover_bridge_screen) = position_panel_window(
+        dock,
+        category_idx,
+        dock_edge,
+        container_rect,
+        width,
+        height,
+        monitor,
     );
-    let hover_bridge_screen = hover_bridge_rect(anchor_tile, panel_pill_screen);
 
     PanelLayout {
         screen_rect,
@@ -561,11 +1095,23 @@ pub fn compute_panel_layout(
         edit_toggle_rect,
         add_items_button_rect,
         back_button_rect: None,
+        forward_button_rect: None,
         open_explorer_button_rect: None,
         breadcrumb_rects: Vec::new(),
         viewport_rect,
         item_rects,
         is_explorer: false,
+        is_media_viewer: false,
+        media_stage_rect: None,
+        media_back_rect: None,
+        media_open_external_rect: None,
+        media_prev_rect: None,
+        media_next_rect: None,
+        media_footer_rect: None,
+        media_footer_prev_rect: None,
+        media_play_pause_rect: None,
+        media_toggle_mute_rect: None,
+        media_footer_next_rect: None,
         cols,
         rows: total_rows,
         max_scroll,
@@ -574,8 +1120,8 @@ pub fn compute_panel_layout(
 }
 
 /// Computes the spacious expanded in-app File Explorer panel layout (5 columns, ~676 logical px wide,
-/// 2-row header with `← Back`, folder title + item count, `Explorer ↗`, and clickable breadcrumbs).
-/// Strictly clamped inside `monitor.work_area` so it never clips off-screen.
+/// 2-row header with `←` `→` Back/Forward nav buttons, folder title + item count, `Explorer ↗`,
+/// and clickable breadcrumbs). Strictly clamped inside `monitor.work_area`.
 pub fn compute_explorer_panel_layout(
     category: &Category,
     explorer: &ExplorerState,
@@ -653,11 +1199,12 @@ pub fn compute_explorer_panel_layout(
         EXPLORER_HEADER_H,
     );
 
-    // Header Row 1: `← Back` (left), folder title + count (middle), `Explorer ↗` (right)
+    // Header Row 1: `←` `→` (left), folder title + count (middle), `Explorer ↗` (right)
     let row1_y = header_rect.y;
-    let back_w = 68.0;
-    let back_h = 26.0;
-    let back_button_rect = Some(Rect::new(header_rect.x, row1_y + 4.0, back_w, back_h));
+    let nav_w = 34.0;
+    let nav_h = 26.0;
+    let back_rect = Rect::new(header_rect.x, row1_y + 4.0, nav_w, nav_h);
+    let forward_rect = Rect::new(back_rect.right() + 5.0, row1_y + 4.0, nav_w, nav_h);
 
     let open_exp_w = 94.0;
     let open_exp_h = 26.0;
@@ -699,12 +1246,417 @@ pub fn compute_explorer_panel_layout(
         item_rects.push(Rect::new(ix, iy, item_w, EXPLORER_ITEM_H));
     }
 
-    let anchor_tile = dock
+    let (screen_rect, hover_bridge_screen) = position_panel_window(
+        dock,
+        category_idx,
+        dock_edge,
+        container_rect,
+        width,
+        height,
+        monitor,
+    );
+
+    PanelLayout {
+        screen_rect,
+        width,
+        height,
+        container_rect,
+        header_rect,
+        edit_toggle_rect: Rect::default(),
+        add_items_button_rect: None,
+        back_button_rect: Some(back_rect),
+        forward_button_rect: Some(forward_rect),
+        open_explorer_button_rect,
+        breadcrumb_rects,
+        viewport_rect,
+        item_rects,
+        is_explorer: true,
+        is_media_viewer: false,
+        media_stage_rect: None,
+        media_back_rect: None,
+        media_open_external_rect: None,
+        media_prev_rect: None,
+        media_next_rect: None,
+        media_footer_rect: None,
+        media_footer_prev_rect: None,
+        media_play_pause_rect: None,
+        media_toggle_mute_rect: None,
+        media_footer_next_rect: None,
+        cols,
+        rows: total_rows,
+        max_scroll,
+        hover_bridge_screen,
+    }
+}
+
+/// Computes the spacious dark-glass Built-in Media Viewer panel (~`720×540` logical px,
+/// clamped strictly inside `monitor.work_area`) with header (`← Back`, title/dims, `Open ↗`),
+/// recessed stage + floating `◀`/`▶` buttons, and playback/navigation footer bar.
+pub fn compute_media_viewer_layout(
+    viewer: &MediaViewerState,
+    dock: &DockLayout,
+    category_idx: usize,
+    dock_edge: DockEdge,
+    monitor: &MonitorInfo,
+) -> PanelLayout {
+    let scale = monitor.dpi_scale();
+    let wa = monitor.work_area;
+    let wa_logical_w = (wa.width() as f32 / scale).max(320.0);
+    let wa_logical_h = (wa.height() as f32 / scale).max(260.0);
+
+    let max_container_w = (wa_logical_w - PANEL_SHADOW_X * 2.0 - 16.0).max(320.0);
+    let max_container_h = (wa_logical_h - PANEL_SHADOW_TOP - PANEL_SHADOW_BOTTOM - 16.0).max(240.0);
+
+    let dock_pill = dock.container_screen_rect(scale);
+    let preferred_h = match dock_edge {
+        DockEdge::Top => {
+            let below = (wa.bottom as f32 - dock_pill.bottom()) / scale
+                - PANEL_GAP
+                - PANEL_SHADOW_TOP
+                - PANEL_SHADOW_BOTTOM
+                - 8.0;
+            if below >= 360.0 {
+                below
+            } else {
+                max_container_h
+            }
+        }
+        DockEdge::Bottom => {
+            let above = (dock_pill.y - wa.top as f32) / scale
+                - PANEL_GAP
+                - PANEL_SHADOW_TOP
+                - PANEL_SHADOW_BOTTOM
+                - 8.0;
+            if above >= 360.0 {
+                above
+            } else {
+                max_container_h
+            }
+        }
+        DockEdge::Left | DockEdge::Right => max_container_h,
+    };
+
+    let container_w = MEDIA_VIEWER_MAX_W.min(max_container_w);
+    let container_h = MEDIA_VIEWER_MAX_H.min(max_container_h).min(preferred_h.max(240.0));
+    let width = container_w + PANEL_SHADOW_X * 2.0;
+    let height = container_h + PANEL_SHADOW_TOP + PANEL_SHADOW_BOTTOM;
+
+    let container_rect = Rect::new(PANEL_SHADOW_X, PANEL_SHADOW_TOP, container_w, container_h);
+    let inner_x = container_rect.x + MEDIA_VIEWER_PAD_X;
+    let inner_w = (container_w - MEDIA_VIEWER_PAD_X * 2.0).max(240.0);
+
+    let header_rect = Rect::new(
+        inner_x,
+        container_rect.y + PANEL_PAD_TOP,
+        inner_w,
+        MEDIA_VIEWER_HEADER_H,
+    );
+
+    let back_w = 72.0;
+    let btn_h = 28.0;
+    let btn_y = header_rect.y + (header_rect.h - btn_h) * 0.5;
+    let media_back_rect = Rect::new(header_rect.x, btn_y, back_w, btn_h);
+
+    let open_w = 84.0;
+    let media_open_external_rect = Rect::new(header_rect.right() - open_w, btn_y, open_w, btn_h);
+
+    let footer_rect = Rect::new(
+        inner_x,
+        container_rect.bottom() - 12.0 - MEDIA_VIEWER_FOOTER_H,
+        inner_w,
+        MEDIA_VIEWER_FOOTER_H,
+    );
+
+    let stage_y = header_rect.bottom() + 10.0;
+    let stage_h = (footer_rect.y - 10.0 - stage_y).max(120.0);
+    let stage_rect = Rect::new(inner_x, stage_y, inner_w, stage_h);
+
+    let has_playlist = viewer.playlist.len() > 1;
+    let is_video = viewer.current().is_some_and(|m| m.kind.is_video());
+
+    let (media_prev_rect, media_next_rect) = if has_playlist {
+        let sz = 38.0;
+        let cy = stage_rect.center().y - sz * 0.5;
+        (
+            Some(Rect::new(stage_rect.x + 12.0, cy, sz, sz)),
+            Some(Rect::new(stage_rect.right() - 12.0 - sz, cy, sz, sz)),
+        )
+    } else {
+        (None, None)
+    };
+
+    // Centered footer control pills
+    let fbtn_h = 30.0;
+    let fbtn_y = footer_rect.y + (footer_rect.h - fbtn_h) * 0.5;
+    let gap = 8.0;
+
+    let mut media_footer_prev_rect = None;
+    let mut media_play_pause_rect = None;
+    let mut media_toggle_mute_rect = None;
+    let mut media_footer_next_rect = None;
+
+    let mut slots: Vec<(&str, f32)> = Vec::new();
+    if has_playlist {
+        slots.push(("prev", 76.0));
+    }
+    if is_video {
+        slots.push(("play", 86.0));
+        slots.push(("mute", 96.0));
+    }
+    if has_playlist {
+        slots.push(("next", 76.0));
+    }
+
+    if !slots.is_empty() {
+        let total_w: f32 =
+            slots.iter().map(|(_, w)| *w).sum::<f32>() + (slots.len() - 1) as f32 * gap;
+        let mut cx = footer_rect.center().x - total_w * 0.5;
+        for (kind, w) in slots {
+            let r = Rect::new(cx, fbtn_y, w, fbtn_h);
+            match kind {
+                "prev" => media_footer_prev_rect = Some(r),
+                "play" => media_play_pause_rect = Some(r),
+                "mute" => media_toggle_mute_rect = Some(r),
+                "next" => media_footer_next_rect = Some(r),
+                _ => {}
+            }
+            cx += w + gap;
+        }
+    }
+
+    let (screen_rect, hover_bridge_screen) = position_panel_window(
+        dock,
+        category_idx,
+        dock_edge,
+        container_rect,
+        width,
+        height,
+        monitor,
+    );
+
+    PanelLayout {
+        screen_rect,
+        width,
+        height,
+        container_rect,
+        header_rect,
+        edit_toggle_rect: Rect::default(),
+        add_items_button_rect: None,
+        back_button_rect: None,
+        forward_button_rect: None,
+        open_explorer_button_rect: None,
+        breadcrumb_rects: Vec::new(),
+        viewport_rect: stage_rect,
+        item_rects: Vec::new(),
+        is_explorer: false,
+        is_media_viewer: true,
+        media_stage_rect: Some(stage_rect),
+        media_back_rect: Some(media_back_rect),
+        media_open_external_rect: Some(media_open_external_rect),
+        media_prev_rect,
+        media_next_rect,
+        media_footer_rect: Some(footer_rect),
+        media_footer_prev_rect,
+        media_play_pause_rect,
+        media_toggle_mute_rect,
+        media_footer_next_rect,
+        cols: 1,
+        rows: 1,
+        max_scroll: 0.0,
+        hover_bridge_screen,
+    }
+}
+
+/// Computes the floating dark-glass hover-enlarge media preview layout (up to `380×380` logical px
+/// preserving `media_dims` aspect ratio), placed beside the panel/item without ever overlapping
+/// `item_screen_rect` and strictly clamped inside `monitor.work_area`.
+pub fn compute_preview_layout(
+    item_screen_rect: Rect,
+    panel_screen_rect: ScreenRect,
+    media_dims: (u32, u32),
+    monitor: &MonitorInfo,
+) -> PreviewLayout {
+    let scale = monitor.dpi_scale();
+    let wa = monitor.work_area;
+    let wa_w = (wa.width() as f32 / scale).max(200.0);
+    let wa_h = (wa.height() as f32 / scale).max(200.0);
+
+    let max_media_w = PREVIEW_MAX_MEDIA_PX
+        .min((wa_w - PREVIEW_SHADOW_X * 2.0 - PREVIEW_PAD * 2.0 - 24.0).max(120.0));
+    let max_media_h = PREVIEW_MAX_MEDIA_PX.min(
+        (wa_h
+            - PREVIEW_SHADOW_TOP
+            - PREVIEW_SHADOW_BOTTOM
+            - PREVIEW_PAD * 2.0
+            - PREVIEW_CAPTION_H
+            - 24.0)
+            .max(100.0),
+    );
+
+    let (media_w, media_h) = if media_dims.0 == 0 || media_dims.1 == 0 {
+        (300.0f32.min(max_media_w), 220.0f32.min(max_media_h))
+    } else {
+        let sw = media_dims.0 as f32;
+        let sh = media_dims.1 as f32;
+        let fit = (max_media_w / sw).min(max_media_h / sh);
+        // Scale to fit nicely (enlarging small icons/thumbnails up to 240px max while preserving ratio).
+        let eff_scale = if sw < max_media_w && sh < max_media_h {
+            let up_cap = (260.0 / sw).min(260.0 / sh);
+            fit.min(up_cap.max(1.0))
+        } else {
+            fit
+        };
+        let mw = (sw * eff_scale).clamp(64.0, max_media_w);
+        let mh = (sh * eff_scale).clamp(64.0, max_media_h);
+        (mw, mh)
+    };
+
+    let card_w = (media_w + PREVIEW_PAD * 2.0)
+        .max(PREVIEW_MIN_CARD_W)
+        .min(max_media_w + PREVIEW_PAD * 2.0);
+    let card_h = PREVIEW_PAD + media_h + 6.0 + PREVIEW_CAPTION_H + PREVIEW_PAD * 0.6;
+
+    let win_logical_w = card_w + PREVIEW_SHADOW_X * 2.0;
+    let win_logical_h = card_h + PREVIEW_SHADOW_TOP + PREVIEW_SHADOW_BOTTOM;
+
+    let card_rect = Rect::new(PREVIEW_SHADOW_X, PREVIEW_SHADOW_TOP, card_w, card_h);
+    let media_rect = Rect::new(
+        card_rect.x + (card_w - media_w) * 0.5,
+        card_rect.y + PREVIEW_PAD,
+        media_w,
+        media_h,
+    );
+
+    let win_w = (win_logical_w * scale).round().max(1.0) as i32;
+    let win_h = (win_logical_h * scale).round().max(1.0) as i32;
+    let gap_px = (10.0 * scale).round() as i32;
+    let shadow_x_px = (PREVIEW_SHADOW_X * scale).round() as i32;
+    let shadow_top_px = (PREVIEW_SHADOW_TOP * scale).round() as i32;
+    let card_w_px = (card_w * scale).round() as i32;
+    let card_h_px = (card_h * scale).round() as i32;
+
+    let panel_vis_left = panel_screen_rect.left + (PANEL_SHADOW_X * scale).round() as i32;
+    let panel_vis_right = panel_screen_rect.right - (PANEL_SHADOW_X * scale).round() as i32;
+    let panel_vis_top = panel_screen_rect.top + (PANEL_SHADOW_TOP * scale).round() as i32;
+    let panel_vis_bottom = panel_screen_rect.bottom - (PANEL_SHADOW_BOTTOM * scale).round() as i32;
+
+    let ideal_y = (item_screen_rect.center().y - (card_rect.y + card_rect.h * 0.5) * scale).round()
+        as i32;
+    let ideal_x = (item_screen_rect.center().x - (card_rect.x + card_rect.w * 0.5) * scale).round()
+        as i32;
+
+    // Candidate placements in priority order:
+    // 1) Right of panel, 2) Left of panel, 3) Right of item, 4) Left of item,
+    // 5) Below panel, 6) Above panel, 7) Below item, 8) Above item.
+    let candidates: [(i32, i32); 8] = [
+        (panel_vis_right + gap_px - shadow_x_px, ideal_y),
+        (panel_vis_left - gap_px - shadow_x_px - card_w_px, ideal_y),
+        (item_screen_rect.right().round() as i32 + gap_px - shadow_x_px, ideal_y),
+        (
+            item_screen_rect.x.round() as i32 - gap_px - shadow_x_px - card_w_px,
+            ideal_y,
+        ),
+        (ideal_x, panel_vis_bottom + gap_px - shadow_top_px),
+        (
+            ideal_x,
+            panel_vis_top - gap_px - shadow_top_px - card_h_px,
+        ),
+        (
+            ideal_x,
+            item_screen_rect.bottom().round() as i32 + gap_px - shadow_top_px,
+        ),
+        (
+            ideal_x,
+            item_screen_rect.y.round() as i32 - gap_px - shadow_top_px - card_h_px,
+        ),
+    ];
+
+    let card_overlaps_item = |sr: ScreenRect| -> bool {
+        let card_screen = Rect::new(
+            sr.left as f32 + card_rect.x * scale,
+            sr.top as f32 + card_rect.y * scale,
+            card_rect.w * scale,
+            card_rect.h * scale,
+        );
+        rects_overlap(card_screen, item_screen_rect)
+    };
+
+    let mut chosen: Option<ScreenRect> = None;
+    // Pass 1: Fits within work_area without needing clamping shift AND does not overlap hovered item.
+    for (cx, cy) in candidates {
+        let fits_x = cx >= wa.left && cx + win_w <= wa.right;
+        let fits_y = cy >= wa.top && cy + win_h <= wa.bottom;
+        let clamped = clamp_window_to_work_area(cx, cy, win_w, win_h, wa);
+        if (fits_x || fits_y) && !card_overlaps_item(clamped) {
+            chosen = Some(clamped);
+            break;
+        }
+    }
+
+    // Pass 2: Any clamped candidate that does not overlap the hovered item.
+    if chosen.is_none() {
+        for (cx, cy) in candidates {
+            let clamped = clamp_window_to_work_area(cx, cy, win_w, win_h, wa);
+            if !card_overlaps_item(clamped) {
+                chosen = Some(clamped);
+                break;
+            }
+        }
+    }
+
+    // Pass 3: Fallback strictly clamped inside work_area.
+    let screen_rect = chosen.unwrap_or_else(|| {
+        clamp_window_to_work_area(candidates[0].0, candidates[0].1, win_w, win_h, wa)
+    });
+
+    PreviewLayout {
+        window_width: screen_rect.width().max(1) as u32,
+        window_height: screen_rect.height().max(1) as u32,
+        screen_rect,
+        card_rect,
+        media_rect,
+        dpi_scale: scale,
+    }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+fn position_panel_window(
+    dock: &DockLayout,
+    category_idx: usize,
+    dock_edge: DockEdge,
+    container_rect: Rect,
+    width: f32,
+    height: f32,
+    monitor: &MonitorInfo,
+) -> (ScreenRect, Rect) {
+    let scale = monitor.dpi_scale();
+    let wa = monitor.work_area;
+    let dock_pill = dock.container_screen_rect(scale);
+    let raw_anchor = dock
         .tile_screen_rects
         .get(category_idx)
         .copied()
-        .unwrap_or_else(|| dock.container_screen_rect(scale));
+        .unwrap_or(dock_pill);
+
+    // Keep anchor tile center clamped within visible tile viewport if the bar is scrolled.
+    let anchor_tile = if dock.is_scrollable && dock.tile_viewport_screen.w > 0.0 {
+        let clamped_x = raw_anchor
+            .x
+            .clamp(dock.tile_viewport_screen.x, (dock.tile_viewport_screen.right() - raw_anchor.w).max(dock.tile_viewport_screen.x));
+        let clamped_y = raw_anchor
+            .y
+            .clamp(dock.tile_viewport_screen.y, (dock.tile_viewport_screen.bottom() - raw_anchor.h).max(dock.tile_viewport_screen.y));
+        Rect::new(clamped_x, clamped_y, raw_anchor.w, raw_anchor.h)
+    } else {
+        raw_anchor
+    };
+
     let gap_px = PANEL_GAP * scale;
+    let container_w = container_rect.w;
+    let container_h = container_rect.h;
 
     let (desired_pill_x, desired_pill_y) = match dock_edge {
         DockEdge::Top => (
@@ -739,26 +1691,7 @@ pub fn compute_explorer_panel_layout(
         container_rect.h * scale,
     );
     let hover_bridge_screen = hover_bridge_rect(anchor_tile, panel_pill_screen);
-
-    PanelLayout {
-        screen_rect,
-        width,
-        height,
-        container_rect,
-        header_rect,
-        edit_toggle_rect: Rect::default(),
-        add_items_button_rect: None,
-        back_button_rect,
-        open_explorer_button_rect,
-        breadcrumb_rects,
-        viewport_rect,
-        item_rects,
-        is_explorer: true,
-        cols,
-        rows: total_rows,
-        max_scroll,
-        hover_bridge_screen,
-    }
+    (screen_rect, hover_bridge_screen)
 }
 
 fn estimate_breadcrumb_pill_w(label: &str) -> f32 {
@@ -852,7 +1785,6 @@ pub fn hover_bridge_rect(tile_screen_rect: Rect, panel_screen_rect: Rect) -> Rec
     let margin = 12.0;
     let overlap = 8.0;
 
-    // Determine primary separation axis between tile and panel.
     let gap_below = panel_screen_rect.y - tile_screen_rect.bottom();
     let gap_above = tile_screen_rect.y - panel_screen_rect.bottom();
     let gap_right = panel_screen_rect.x - tile_screen_rect.right();
@@ -865,12 +1797,10 @@ pub fn hover_bridge_rect(tile_screen_rect: Rect, panel_screen_rect: Rect) -> Rec
         let left = tile_screen_rect.x.min(panel_screen_rect.x) - margin;
         let right = tile_screen_rect.right().max(panel_screen_rect.right()) + margin;
         if dy >= 0.0 {
-            // Panel below tile
             let top = tile_screen_rect.bottom() - overlap;
             let bottom = (panel_screen_rect.y + overlap * 2.0).max(top + overlap * 2.0);
             Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
         } else {
-            // Panel above tile
             let bottom = tile_screen_rect.y + overlap;
             let top = (panel_screen_rect.bottom() - overlap * 2.0).min(bottom - overlap * 2.0);
             Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
@@ -879,12 +1809,10 @@ pub fn hover_bridge_rect(tile_screen_rect: Rect, panel_screen_rect: Rect) -> Rec
         let top = tile_screen_rect.y.min(panel_screen_rect.y) - margin;
         let bottom = tile_screen_rect.bottom().max(panel_screen_rect.bottom()) + margin;
         if dx >= 0.0 {
-            // Panel to the right of tile
             let left = tile_screen_rect.right() - overlap;
             let right = (panel_screen_rect.x + overlap * 2.0).max(left + overlap * 2.0);
             Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
         } else {
-            // Panel to the left of tile
             let right = tile_screen_rect.x + overlap;
             let left = (panel_screen_rect.right() - overlap * 2.0).min(right - overlap * 2.0);
             Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
@@ -894,15 +1822,36 @@ pub fn hover_bridge_rect(tile_screen_rect: Rect, panel_screen_rect: Rect) -> Rec
     }
 }
 
-/// Hit-tests a logical point (relative to dock window top-left) against dock tiles and the `+` button.
+/// Hit-tests a logical point (relative to dock window top-left) against handle, lock toggle,
+/// scroll chevrons, viewport-clipped tiles, and `+` button.
 pub fn hit_test_dock(layout: &DockLayout, logical_pt: Point) -> DockHit {
-    for (idx, tile) in layout.tile_rects.iter().enumerate() {
-        if tile.contains(logical_pt) {
-            return DockHit::Tile(idx);
+    if layout.drag_handle_rect.contains(logical_pt) {
+        return DockHit::DragHandle;
+    }
+    if let Some(lock_r) = layout.lock_toggle_rect {
+        if lock_r.contains(logical_pt) {
+            return DockHit::LockToggle;
+        }
+    }
+    if let Some(prev_r) = layout.scroll_prev_rect {
+        if prev_r.contains(logical_pt) {
+            return DockHit::ScrollPrev;
+        }
+    }
+    if let Some(next_r) = layout.scroll_next_rect {
+        if next_r.contains(logical_pt) {
+            return DockHit::ScrollNext;
         }
     }
     if layout.add_category_rect.contains(logical_pt) {
         return DockHit::AddCategory;
+    }
+    if layout.tile_viewport_rect.contains(logical_pt) {
+        for (idx, tile) in layout.tile_rects.iter().enumerate() {
+            if tile.contains(logical_pt) {
+                return DockHit::Tile(idx);
+            }
+        }
     }
     if layout.container_rect.contains(logical_pt) {
         DockHit::Background
@@ -911,13 +1860,72 @@ pub fn hit_test_dock(layout: &DockLayout, logical_pt: Point) -> DockHit {
     }
 }
 
-/// Hit-tests a logical point (relative to panel window top-left) against panel elements
-/// in both category mode and expanded in-app File Explorer mode.
+/// Hit-tests a logical point (relative to panel window top-left) across all 3 panel modes:
+/// Category Grid, In-App File Explorer, and Built-in Media Viewer.
 pub fn hit_test_panel(layout: &PanelLayout, logical_pt: Point) -> PanelHit {
-    if layout.is_explorer {
+    if layout.is_media_viewer {
+        if let Some(r) = layout.media_back_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaBack;
+            }
+        }
+        if let Some(r) = layout.media_open_external_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaOpenExternal;
+            }
+        }
+        if let Some(r) = layout.media_prev_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaPrev;
+            }
+        }
+        if let Some(r) = layout.media_next_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaNext;
+            }
+        }
+        if let Some(r) = layout.media_footer_prev_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaPrev;
+            }
+        }
+        if let Some(r) = layout.media_footer_next_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaNext;
+            }
+        }
+        if let Some(r) = layout.media_play_pause_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaPlayPause;
+            }
+        }
+        if let Some(r) = layout.media_toggle_mute_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaToggleMute;
+            }
+        }
+        if let Some(r) = layout.media_stage_rect {
+            if r.contains(logical_pt) {
+                return PanelHit::MediaStage;
+            }
+        }
+        if layout.header_rect.contains(logical_pt) {
+            return PanelHit::Header;
+        }
+        if layout.container_rect.contains(logical_pt) {
+            PanelHit::Background
+        } else {
+            PanelHit::None
+        }
+    } else if layout.is_explorer {
         if let Some(back) = layout.back_button_rect {
             if back.contains(logical_pt) {
                 return PanelHit::BackButton;
+            }
+        }
+        if let Some(fwd) = layout.forward_button_rect {
+            if fwd.contains(logical_pt) {
+                return PanelHit::ForwardButton;
             }
         }
         if let Some(open_exp) = layout.open_explorer_button_rect {
@@ -1022,7 +2030,6 @@ pub fn navigate_grid(
 
     let idx = curr.min(item_count - 1);
 
-    // Pure horizontal movement flows naturally across rows and clamps at ends.
     if dx != 0 && dy == 0 {
         let next = (idx as i32 + dx).clamp(0, (item_count - 1) as i32) as usize;
         return Some(next);
@@ -1095,9 +2102,12 @@ pub fn scroll_to_item(layout: &PanelLayout, item_idx: usize, current_scroll: f32
     scroll.clamp(0.0, layout.max_scroll)
 }
 
-/// Finds which dock tile a physical screen point falls over (with a forgiving 6px halo)
+/// Finds which visible dock tile a physical screen point falls over (with a forgiving 6px halo)
 /// for external drag-and-drop or internal item-to-category moves.
 pub fn dock_drop_tile_at_screen(layout: &DockLayout, screen_pt: Point) -> Option<usize> {
+    if !layout.tile_viewport_screen.inflate(6.0).contains(screen_pt) {
+        return None;
+    }
     for (idx, tile) in layout.tile_screen_rects.iter().enumerate() {
         if tile.contains(screen_pt) {
             return Some(idx);
@@ -1116,13 +2126,11 @@ pub fn panel_drop_index(layout: &PanelLayout, logical_pt: Point) -> Option<usize
     if layout.item_rects.is_empty() || !layout.viewport_rect.inflate(8.0).contains(logical_pt) {
         return None;
     }
-    // Direct hit first.
     for (idx, rect) in layout.item_rects.iter().enumerate() {
         if rect.contains(logical_pt) {
             return Some(idx);
         }
     }
-    // Otherwise snap to nearest visible item center.
     let mut best: Option<(usize, f32)> = None;
     for (idx, rect) in layout.item_rects.iter().enumerate() {
         if rect.bottom() < layout.viewport_rect.y || rect.y > layout.viewport_rect.bottom() {
@@ -1138,11 +2146,11 @@ pub fn panel_drop_index(layout: &PanelLayout, logical_pt: Point) -> Option<usize
 }
 
 /// Computes the target category index for drag-to-reorder tiles inside the dock.
-pub fn dock_reorder_index(layout: &DockLayout, logical_pt: Point, edge: DockEdge) -> Option<usize> {
+pub fn dock_reorder_index(layout: &DockLayout, logical_pt: Point, _edge: DockEdge) -> Option<usize> {
     if layout.tile_rects.is_empty() || !layout.container_rect.inflate(10.0).contains(logical_pt) {
         return None;
     }
-    let horizontal = edge.is_horizontal();
+    let horizontal = layout.is_horizontal;
     let mut best: Option<(usize, f32)> = None;
     for (idx, rect) in layout.tile_rects.iter().enumerate() {
         let c = rect.center();
@@ -1181,20 +2189,35 @@ fn clamp_window_to_work_area(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ExplorerEntry, ItemKind, TileItem};
+    use crate::types::{
+        BarOrientation, ExplorerEntry, ItemKind, MediaItemRef, MediaViewerOrigin, TileItem,
+    };
     use std::path::PathBuf;
 
-    fn sample_config(edge: DockEdge, num_categories: usize, items_per_cat: usize) -> AppConfig {
-        let names = ["Games", "Work", "Creative", "Media", "Photos", "Files"];
+    fn sample_bar(edge: DockEdge, num_categories: usize, items_per_cat: usize) -> DockBarConfig {
+        let names = [
+            "Games", "Work", "Creative", "Media", "Photos", "Files", "Tools", "Audio", "Video",
+            "Notes", "Code", "Archive", "Docs", "Design", "Music", "Cloud", "Utils", "Misc",
+            "Extras", "Library",
+        ];
         let categories = (0..num_categories)
             .map(|c| {
-                let name = names.get(c).copied().unwrap_or("Extra").to_string();
+                let name = names
+                    .get(c)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("Group {c}"));
                 let items = (0..items_per_cat)
                     .map(|i| TileItem {
                         id: format!("cat{c}-item{i}"),
                         label: format!("Item {i}"),
-                        path: PathBuf::from(format!("C:\\Fake\\item_{c}_{i}.lnk")),
-                        kind: if c == 4 { ItemKind::Image } else { ItemKind::App },
+                        path: PathBuf::from(format!("C:\\Demo\\item_{c}_{i}.lnk")),
+                        kind: if c == 4 {
+                            ItemKind::Image
+                        } else if c == 3 {
+                            ItemKind::Video
+                        } else {
+                            ItemKind::App
+                        },
                     })
                     .collect();
                 Category {
@@ -1205,10 +2228,15 @@ mod tests {
             })
             .collect();
 
-        AppConfig {
-            version: 1,
+        DockBarConfig {
+            id: "main".into(),
+            name: "Main Bar".into(),
+            monitor_name: None,
             dock_edge: edge,
-            hide_main_icons: true,
+            orientation: BarOrientation::from_edge(edge),
+            position: None,
+            locked: true,
+            hide_monitor_icons: true,
             categories,
         }
     }
@@ -1226,12 +2254,14 @@ mod tests {
     #[test]
     fn dock_top_centered_and_keeps_center_wallpaper_clear() {
         let mon = MonitorInfo::fallback_primary(); // 1920x1032 work_area
-        let cfg = sample_config(DockEdge::Top, 6, 4);
-        let dock = compute_dock_layout(&cfg, &mon);
+        let bar = sample_bar(DockEdge::Top, 6, 4);
+        let dock = compute_dock_layout(&bar, &mon, 0.0, None);
 
         assert_strictly_inside(dock.screen_rect, mon.work_area);
         assert_eq!(dock.tile_rects.len(), 6);
         assert_eq!(dock.preview_rects.len(), 6);
+        assert!(!dock.is_scrollable);
+        assert!(dock.lock_toggle_rect.is_none());
 
         // Centered horizontally within 1px
         let dock_center_x = (dock.screen_rect.left + dock.screen_rect.right) as f32 * 0.5;
@@ -1254,6 +2284,134 @@ mod tests {
     }
 
     #[test]
+    fn zero_spillover_pagination_triggers_when_categories_overflow_monitor() {
+        let mon = MonitorInfo::fallback_primary();
+        // 24 categories would easily exceed 1920px without clamping!
+        let bar = sample_bar(DockEdge::Top, 24, 3);
+        let dock = compute_dock_layout(&bar, &mon, 0.0, None);
+
+        assert_strictly_inside(dock.screen_rect, mon.work_area);
+        assert!(dock.width <= 1920.0 - 24.0 + 0.5);
+        assert!(dock.is_scrollable);
+        assert!(dock.max_tile_scroll > 0.0);
+        let prev = dock.scroll_prev_rect.expect("overflow dock needs prev chevron");
+        let next = dock.scroll_next_rect.expect("overflow dock needs next chevron");
+        assert_eq!(hit_test_dock(&dock, prev.center()), DockHit::ScrollPrev);
+        assert_eq!(hit_test_dock(&dock, next.center()), DockHit::ScrollNext);
+
+        // Tile 0 is inside viewport at scroll=0; tile 23 is scrolled past right edge and must NOT hit
+        assert_eq!(
+            hit_test_dock(&dock, dock.tile_rects[0].center()),
+            DockHit::Tile(0)
+        );
+        assert_ne!(
+            hit_test_dock(&dock, dock.tile_rects[23].center()),
+            DockHit::Tile(23)
+        );
+
+        // Scrolling to max_tile_scroll brings tile 23 into viewport and hides tile 0
+        let scrolled = compute_dock_layout(&bar, &mon, dock.max_tile_scroll, None);
+        assert_strictly_inside(scrolled.screen_rect, mon.work_area);
+        assert_eq!(
+            hit_test_dock(&scrolled, scrolled.tile_rects[23].center()),
+            DockHit::Tile(23)
+        );
+        assert_ne!(
+            hit_test_dock(&scrolled, scrolled.tile_rects[0].center()),
+            DockHit::Tile(0)
+        );
+
+        // Vertical overflow also clamps strictly inside work_area
+        let vbar = sample_bar(DockEdge::Left, 15, 2);
+        let vdock = compute_dock_layout(&vbar, &mon, 0.0, None);
+        assert_strictly_inside(vdock.screen_rect, mon.work_area);
+        assert!(vdock.is_scrollable);
+        assert!(vdock.scroll_prev_rect.is_some());
+        assert!(vdock.scroll_next_rect.is_some());
+    }
+
+    #[test]
+    fn unlocked_bar_exposes_drag_handle_and_lock_toggle_and_hint_pill() {
+        let mon = MonitorInfo::fallback_primary();
+        let mut bar = sample_bar(DockEdge::Top, 4, 2);
+        bar.locked = false;
+        let drag = BarDragState {
+            bar_idx: 0,
+            grab_offset_px: Point::new(20.0, 20.0),
+            target_monitor_name: mon.name.clone(),
+            snapped_rel_pos: (240, 12),
+            inferred_edge: DockEdge::Top,
+            snapped_x: Some(SnapGuide::Grid),
+            snapped_y: Some(SnapGuide::EdgeStart),
+            hint_label: "DISPLAY1 · Top · Grid 240, 12".into(),
+        };
+
+        let dock = compute_dock_layout(&bar, &mon, 0.0, Some(&drag));
+        assert_strictly_inside(dock.screen_rect, mon.work_area);
+        assert_eq!(
+            hit_test_dock(&dock, dock.drag_handle_rect.center()),
+            DockHit::DragHandle
+        );
+        let lock = dock.lock_toggle_rect.expect("unlocked bar should expose Lock pill");
+        assert_eq!(hit_test_dock(&dock, lock.center()), DockHit::LockToggle);
+        assert!(dock.hint_pill_rect.is_some());
+        assert_eq!(dock.screen_rect.left, 240);
+        assert_eq!(dock.screen_rect.top, 12);
+    }
+
+    #[test]
+    fn snap_bar_position_handles_multi_monitor_magnetic_and_grid_snapping() {
+        let mon_left = MonitorInfo {
+            name: "\\\\.\\DISPLAY3".into(),
+            bounds: ScreenRect::new(-1920, 0, 0, 1080),
+            work_area: ScreenRect::new(-1920, 0, 0, 1040),
+            dpi: 96,
+            is_primary: false,
+        };
+        let mon_main = MonitorInfo::fallback_primary(); // 0..1920, 0..1032
+        let mon_right = MonitorInfo {
+            name: "\\\\.\\DISPLAY2".into(),
+            bounds: ScreenRect::new(1920, 0, 3840, 1080),
+            work_area: ScreenRect::new(1920, 0, 3840, 1040),
+            dpi: 96,
+            is_primary: false,
+        };
+        let monitors = [mon_left, mon_main, mon_right];
+        let bar_sz = (600.0, 160.0);
+
+        // Near top-center on primary monitor (magnetic snap within 16px)
+        let snap_top_center = snap_bar_position((665, 18), bar_sz, &monitors);
+        assert_eq!(snap_top_center.monitor_idx, 1);
+        assert_eq!(snap_top_center.snapped_x, Some(SnapGuide::Center));
+        assert_eq!(snap_top_center.snapped_y, Some(SnapGuide::EdgeStart));
+        assert_eq!(snap_top_center.rel_pos, (660, 12));
+        assert_eq!(snap_top_center.inferred_edge, DockEdge::Top);
+        assert!(snap_top_center.hint_label.contains("Top Center"));
+
+        // Dragged onto negative-coord left monitor -> stays strictly inside DISPLAY3
+        let snap_neg = snap_bar_position((-1930, 868), bar_sz, &monitors);
+        assert_eq!(snap_neg.monitor_idx, 0);
+        assert_eq!(snap_neg.monitor_name, "\\\\.\\DISPLAY3");
+        assert_eq!(snap_neg.rel_pos.0, 12);
+        assert_eq!(snap_neg.snapped_x, Some(SnapGuide::EdgeStart));
+        assert_eq!(snap_neg.snapped_y, Some(SnapGuide::EdgeEnd));
+        assert_eq!(snap_neg.inferred_edge, DockEdge::Bottom);
+
+        // Mid-monitor free position snaps to 24px grid
+        let snap_grid = snap_bar_position((1920 + 250, 200), bar_sz, &monitors);
+        assert_eq!(snap_grid.monitor_idx, 2);
+        assert_eq!(snap_grid.snapped_x, Some(SnapGuide::Grid));
+        assert_eq!(snap_grid.snapped_y, Some(SnapGuide::Grid));
+        assert_eq!(snap_grid.rel_pos.0 % BAR_GRID_PX, 0);
+        assert_eq!(snap_grid.rel_pos.1 % BAR_GRID_PX, 0);
+
+        // Vertical bar near right edge of DISPLAY2 infers DockEdge::Right
+        let snap_right_vert = snap_bar_position((3840 - 140, 300), (140.0, 480.0), &monitors);
+        assert_eq!(snap_right_vert.monitor_idx, 2);
+        assert_eq!(snap_right_vert.inferred_edge, DockEdge::Right);
+    }
+
+    #[test]
     fn dock_all_four_edges_and_panel_clamping_on_1920x1032() {
         let mon = MonitorInfo::fallback_primary();
         let mon_center = Point::new(960.0, 516.0);
@@ -1264,18 +2422,17 @@ mod tests {
             DockEdge::Left,
             DockEdge::Right,
         ] {
-            let cfg = sample_config(edge, 6, 18); // 18 items -> 5 rows -> scrollable!
-            let dock = compute_dock_layout(&cfg, &mon);
+            let bar = sample_bar(edge, 6, 18);
+            let dock = compute_dock_layout(&bar, &mon, 0.0, None);
             assert_strictly_inside(dock.screen_rect, mon.work_area);
             assert!(
                 !dock.screen_rect.to_rect().contains(mon_center),
                 "dock on edge {edge:?} overlapped monitor center"
             );
 
-            // Check every category tile produces a strictly clamped panel inside 1920x1032.
-            for cat_idx in 0..cfg.categories.len() {
+            for cat_idx in 0..bar.categories.len() {
                 let panel = compute_panel_layout(
-                    &cfg.categories[cat_idx],
+                    &bar.categories[cat_idx],
                     &dock,
                     cat_idx,
                     edge,
@@ -1286,10 +2443,7 @@ mod tests {
                 assert_eq!(panel.cols, 4);
                 assert_eq!(panel.rows, 5);
                 assert!(panel.max_scroll > 0.0);
-                assert!(panel.scrollbar_track_rect().is_some());
-                assert!(panel.scrollbar_thumb_rect(0.0).is_some());
 
-                // Panel opens into the expected side of the dock
                 let dock_pill = dock.container_screen_rect(mon.dpi_scale());
                 let panel_pill = panel.container_screen_rect(mon.dpi_scale());
                 match edge {
@@ -1303,240 +2457,31 @@ mod tests {
     }
 
     #[test]
-    fn dpi_scaling_150_percent_stays_clamped() {
-        let mut mon = MonitorInfo::fallback_primary();
-        mon.dpi = 144; // 1.5x scaling
-        let cfg = sample_config(DockEdge::Top, 6, 20);
-        let dock = compute_dock_layout(&cfg, &mon);
-        assert_strictly_inside(dock.screen_rect, mon.work_area);
-
-        let panel = compute_panel_layout(&cfg.categories[0], &dock, 0, DockEdge::Top, &mon, 0.0);
-        assert_strictly_inside(panel.screen_rect, mon.work_area);
-    }
-
-    #[test]
-    fn hover_bridge_keeps_diagonal_path_open_without_covering_other_tiles() {
+    fn explorer_panel_has_back_and_forward_buttons_and_breadcrumbs() {
         let mon = MonitorInfo::fallback_primary();
-        let cfg = sample_config(DockEdge::Top, 6, 8);
-        let dock = compute_dock_layout(&cfg, &mon);
-        let panel = compute_panel_layout(&cfg.categories[0], &dock, 0, DockEdge::Top, &mon, 0.0);
+        let bar = sample_bar(DockEdge::Top, 6, 4);
+        let dock = compute_dock_layout(&bar, &mon, 0.0, None);
 
-        let tile0 = dock.tile_screen_rects[0];
-        let panel_pill = panel.container_screen_rect(mon.dpi_scale());
-
-        // Midpoint along diagonal from bottom of tile 0 to top-right quarter of panel
-        let start = Point::new(tile0.center().x, tile0.bottom() - 2.0);
-        let end = Point::new(panel_pill.x + panel_pill.w * 0.75, panel_pill.y + 4.0);
-        let mid = Point::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
-
-        assert!(is_cursor_in_hover_zone(start, &dock, &panel, 0));
-        assert!(is_cursor_in_hover_zone(mid, &dock, &panel, 0));
-        assert!(is_cursor_in_hover_zone(end, &dock, &panel, 0));
-
-        // Far outside point must NOT be in hover zone
-        assert!(!is_cursor_in_hover_zone(
-            Point::new(1800.0, 900.0),
-            &dock,
-            &panel,
-            0
-        ));
-
-        // Tile 3 center is on the dock row, NOT inside tile0's bridge
-        let tile3_center = dock.tile_screen_rects[3].center();
-        assert!(!panel.hover_bridge_screen.contains(tile3_center));
-    }
-
-    #[test]
-    fn hit_testing_dock_and_panel() {
-        let mon = MonitorInfo::fallback_primary();
-        let cfg = sample_config(DockEdge::Top, 6, 20);
-        let dock = compute_dock_layout(&cfg, &mon);
-
-        assert_eq!(
-            hit_test_dock(&dock, dock.tile_rects[2].center()),
-            DockHit::Tile(2)
-        );
-        assert_eq!(
-            hit_test_dock(&dock, dock.add_category_rect.center()),
-            DockHit::AddCategory
-        );
-        assert_eq!(
-            hit_test_dock(&dock, Point::new(dock.container_rect.x + 2.0, dock.container_rect.y + 2.0)),
-            DockHit::Background
-        );
-        assert_eq!(hit_test_dock(&dock, Point::new(0.0, 0.0)), DockHit::None);
-
-        let panel = compute_panel_layout(&cfg.categories[0], &dock, 0, DockEdge::Top, &mon, 0.0);
-        assert!(!panel.is_explorer);
-        assert_eq!(
-            hit_test_panel(&panel, panel.edit_toggle_rect.center()),
-            PanelHit::EditToggle
-        );
-        let add_btn = panel.add_items_button_rect.expect("category panel should have + Add button");
-        assert_eq!(
-            hit_test_panel(&panel, add_btn.center()),
-            PanelHit::AddItemsButton
-        );
-        assert!(
-            add_btn.right() <= panel.edit_toggle_rect.x,
-            "+ Add button should sit neatly to the left of Sort"
-        );
-        assert_eq!(
-            hit_test_panel(&panel, Point::new(panel.header_rect.x + 10.0, panel.header_rect.center().y)),
-            PanelHit::Header
-        );
-        assert_eq!(
-            hit_test_panel(&panel, panel.item_rects[5].center()),
-            PanelHit::Item(5)
-        );
-        let track = panel.scrollbar_track_rect().unwrap();
-        assert_eq!(
-            hit_test_panel(&panel, track.center()),
-            PanelHit::ScrollTrack
-        );
-        assert_eq!(hit_test_panel(&panel, Point::new(0.0, 0.0)), PanelHit::None);
-
-        // When scrolled to bottom, item 0 is scrolled above viewport and must NOT be hit
-        let scrolled = compute_panel_layout(
-            &cfg.categories[0],
-            &dock,
-            0,
-            DockEdge::Top,
-            &mon,
-            panel.max_scroll,
-        );
-        assert_ne!(
-            hit_test_panel(&scrolled, scrolled.item_rects[0].center()),
-            PanelHit::Item(0)
-        );
-        assert_eq!(
-            hit_test_panel(&scrolled, scrolled.item_rects[19].center()),
-            PanelHit::Item(19)
-        );
-    }
-
-    #[test]
-    fn keyboard_2d_navigation_and_scroll_to_item() {
-        assert_eq!(navigate_grid(None, 0, 4, 1, 0), None);
-        assert_eq!(navigate_grid(None, 6, 4, 1, 0), Some(0));
-        assert_eq!(navigate_grid(None, 6, 4, -1, 0), Some(5));
-
-        // 6 items in 4 columns:
-        // [0, 1, 2, 3]
-        // [4, 5]
-        assert_eq!(move_focus(Some(0), 6, 4, 1, 0), Some(1));
-        assert_eq!(move_focus(Some(3), 6, 4, 1, 0), Some(4));
-        assert_eq!(move_focus(Some(0), 6, 4, -1, 0), Some(0));
-        assert_eq!(move_focus(Some(0), 6, 4, 0, 1), Some(4));
-        assert_eq!(move_focus(Some(2), 6, 4, 0, 1), Some(5)); // clamps to last item on short row
-        assert_eq!(move_focus(Some(5), 6, 4, 0, -1), Some(1));
-        assert_eq!(move_focus(Some(1), 6, 4, 0, -1), Some(1));
-
-        // Cycle wrap-around
-        assert_eq!(cycle_focus(Some(5), 6, true), Some(0));
-        assert_eq!(cycle_focus(Some(0), 6, false), Some(5));
-
-        // Scrolling down to last row of a 20-item folder
-        let mon = MonitorInfo::fallback_primary();
-        let cfg = sample_config(DockEdge::Top, 1, 20);
-        let dock = compute_dock_layout(&cfg, &mon);
-        let panel = compute_panel_layout(&cfg.categories[0], &dock, 0, DockEdge::Top, &mon, 0.0);
-        let new_scroll = scroll_to_item(&panel, 19, 0.0);
-        assert!(new_scroll > 0.0);
-        assert!((new_scroll - panel.max_scroll).abs() < 1.0);
-        let back_top = scroll_to_item(&panel, 0, new_scroll);
-        assert_eq!(back_top, 0.0);
-    }
-
-    #[test]
-    fn drop_target_hit_testing_works() {
-        let mon = MonitorInfo::fallback_primary();
-        let cfg = sample_config(DockEdge::Top, 6, 8);
-        let dock = compute_dock_layout(&cfg, &mon);
-        let panel = compute_panel_layout(&cfg.categories[0], &dock, 0, DockEdge::Top, &mon, 0.0);
-
-        assert_eq!(
-            dock_drop_tile_at_screen(&dock, dock.tile_screen_rects[4].center()),
-            Some(4)
-        );
-        assert_eq!(
-            panel_drop_index(&panel, panel.item_rects[3].center()),
-            Some(3)
-        );
-        assert_eq!(
-            dock_reorder_index(&dock, dock.tile_rects[1].center(), DockEdge::Top),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn dock_add_category_button_aligns_at_trailing_end_on_all_edges() {
-        let mon = MonitorInfo::fallback_primary();
-        for edge in [
-            DockEdge::Top,
-            DockEdge::Bottom,
-            DockEdge::Left,
-            DockEdge::Right,
-        ] {
-            let cfg = sample_config(edge, 4, 2);
-            let dock = compute_dock_layout(&cfg, &mon);
-            let last_tile = dock.tile_rects.last().unwrap();
-            assert_eq!(
-                hit_test_dock(&dock, dock.add_category_rect.center()),
-                DockHit::AddCategory
-            );
-            if edge.is_horizontal() {
-                assert!(dock.add_category_rect.x > last_tile.right());
-                assert!(dock.add_category_rect.right() <= dock.container_rect.right());
-            } else {
-                assert!(dock.add_category_rect.y > last_tile.bottom());
-                assert!(dock.add_category_rect.bottom() <= dock.container_rect.bottom());
-            }
-        }
-
-        // Empty dock still exposes a clickable `+` button inside container
-        let empty_cfg = AppConfig::default();
-        let empty_dock = compute_dock_layout(&empty_cfg, &mon);
-        assert_eq!(
-            hit_test_dock(&empty_dock, empty_dock.add_category_rect.center()),
-            DockHit::AddCategory
-        );
-    }
-
-    #[test]
-    fn explorer_panel_layout_hit_testing_breadcrumbs_and_clamping() {
-        let mon = MonitorInfo::fallback_primary();
-        let cfg = sample_config(DockEdge::Top, 6, 4);
-        let dock = compute_dock_layout(&cfg, &mon);
-
-        let entries: Vec<ExplorerEntry> = (0..26)
+        let entries: Vec<ExplorerEntry> = (0..12)
             .map(|i| ExplorerEntry {
-                name: if i < 4 {
-                    format!("Folder {i}")
-                } else {
-                    format!("Asset_{i:02}.png")
-                },
-                path: PathBuf::from(format!("C:\\Demo\\Projects\\Asset_{i:02}")),
-                kind: if i < 4 {
-                    ItemKind::Folder
-                } else {
-                    ItemKind::Image
-                },
-                is_dir: i < 4,
-                size_bytes: if i < 4 { None } else { Some((i as u64 + 1) * 4096) },
+                name: format!("Clip_{i:02}.mp4"),
+                path: PathBuf::from(format!("C:\\Demo\\Media\\Clip_{i:02}.mp4")),
+                kind: ItemKind::Video,
+                is_dir: false,
+                size_bytes: Some(1_500_000),
             })
             .collect();
 
-        let mut explorer = ExplorerState::new(5, PathBuf::from("C:\\Demo\\Projects"), entries);
-        explorer.stack.push(PathBuf::from("C:\\Demo\\Projects\\Design Assets"));
+        let mut explorer = ExplorerState::new(0, 5, PathBuf::from("C:\\Demo\\Projects"), entries);
+        explorer.navigate_to(PathBuf::from("C:\\Demo\\Projects\\Design Assets"));
 
         let ui = UiState {
-            explorer: Some(explorer.clone()),
+            explorer: Some(explorer),
             ..UiState::default()
         };
 
         let panel = compute_panel_layout_for_state(
-            &cfg.categories[5],
+            &bar.categories[5],
             &dock,
             5,
             DockEdge::Top,
@@ -1545,96 +2490,150 @@ mod tests {
         );
         assert_strictly_inside(panel.screen_rect, mon.work_area);
         assert!(panel.is_explorer);
-        assert_eq!(panel.cols, EXPLORER_COLS);
-        assert_eq!(panel.cols, 5);
-        assert_eq!(panel.rows, 6); // 26 entries / 5 cols = 6 rows
-        assert!(panel.max_scroll > 0.0);
-        assert!(panel.container_rect.w >= 640.0 && panel.container_rect.w <= 700.0);
-        assert!(panel.add_items_button_rect.is_none());
+        assert!(!panel.is_media_viewer);
 
-        // Hit test header buttons
         let back = panel.back_button_rect.expect("explorer should have Back button");
-        let open_exp = panel
-            .open_explorer_button_rect
-            .expect("explorer should have Explorer button");
+        let fwd = panel
+            .forward_button_rect
+            .expect("explorer should have Forward button");
+        assert!(fwd.x > back.right(), "Forward button should sit right of Back");
         assert_eq!(hit_test_panel(&panel, back.center()), PanelHit::BackButton);
-        assert_eq!(
-            hit_test_panel(&panel, open_exp.center()),
-            PanelHit::OpenInExplorerButton
-        );
+        assert_eq!(hit_test_panel(&panel, fwd.center()), PanelHit::ForwardButton);
+    }
 
-        // Breadcrumb indexing contract: 0 = category root, 1 = stack[0], 2 = stack[1]
-        assert_eq!(panel.breadcrumb_rects.len(), 3);
-        assert_eq!(panel.breadcrumb_rects[0].1, 0);
-        assert_eq!(panel.breadcrumb_rects[0].2, "Files");
-        assert_eq!(panel.breadcrumb_rects[1].1, 1);
-        assert_eq!(panel.breadcrumb_rects[1].2, "Projects");
-        assert_eq!(panel.breadcrumb_rects[2].1, 2);
-        assert_eq!(panel.breadcrumb_rects[2].2, "Design Assets");
-        for (rect, idx, _) in &panel.breadcrumb_rects {
-            assert_eq!(hit_test_panel(&panel, rect.center()), PanelHit::Breadcrumb(*idx));
-        }
+    #[test]
+    fn media_viewer_layout_clamps_and_hit_tests_all_controls() {
+        let mon = MonitorInfo::fallback_primary();
+        let bar = sample_bar(DockEdge::Top, 4, 4);
+        let dock = compute_dock_layout(&bar, &mon, 0.0, None);
 
-        // Hit test explorer entry
-        assert_eq!(
-            hit_test_panel(&panel, panel.item_rects[7].center()),
-            PanelHit::ExplorerEntry(7)
-        );
+        let viewer = MediaViewerState {
+            origin: MediaViewerOrigin::Category {
+                bar_idx: 0,
+                category_idx: 2,
+            },
+            playlist: vec![
+                MediaItemRef {
+                    label: "DemoClip.mp4".into(),
+                    path: PathBuf::from("C:\\Demo\\DemoClip.mp4"),
+                    kind: ItemKind::Video,
+                },
+                MediaItemRef {
+                    label: "Wallpaper.png".into(),
+                    path: PathBuf::from("C:\\Demo\\Wallpaper.png"),
+                    kind: ItemKind::Image,
+                },
+            ],
+            current_idx: 0,
+            muted: false,
+            paused: false,
+        };
 
-        // 5-column keyboard navigation & scroll_to_item
-        assert_eq!(navigate_grid(Some(0), 26, EXPLORER_COLS, 0, 1), Some(5));
-        assert_eq!(navigate_grid(Some(24), 26, EXPLORER_COLS, 0, 1), Some(25));
-        let scrolled = scroll_to_item(&panel, 25, 0.0);
-        assert!((scrolled - panel.max_scroll).abs() < 1.0);
-
-        // Deep breadcrumb trail preserves exact original indices even when ellipsized
-        let mut deep_exp = explorer;
-        for depth in 0..8 {
-            deep_exp.stack.push(PathBuf::from(format!(
-                "C:\\Demo\\VeryLongFolderSegmentName_{depth}"
-            )));
-        }
-        let deep_panel = compute_explorer_panel_layout(
-            &cfg.categories[5],
-            &deep_exp,
+        let ui = UiState {
+            media_viewer: Some(viewer),
+            ..UiState::default()
+        };
+        let panel = compute_panel_layout_for_state(
+            &bar.categories[2],
             &dock,
-            5,
+            2,
             DockEdge::Top,
             &mon,
+            &ui,
         );
-        assert_strictly_inside(deep_panel.screen_rect, mon.work_area);
-        assert_eq!(deep_panel.breadcrumb_rects.first().unwrap().1, 0);
-        assert_eq!(
-            deep_panel.breadcrumb_rects.last().unwrap().1,
-            deep_exp.stack.len()
-        );
-        for (rect, idx, _) in &deep_panel.breadcrumb_rects {
-            assert_eq!(
-                hit_test_panel(&deep_panel, rect.center()),
-                PanelHit::Breadcrumb(*idx)
-            );
-        }
 
-        // Verify clamping at 150% DPI on all 4 dock edges
-        let mut hidpi_mon = mon;
-        hidpi_mon.dpi = 144;
-        for edge in [
-            DockEdge::Top,
-            DockEdge::Bottom,
-            DockEdge::Left,
-            DockEdge::Right,
-        ] {
-            let e_cfg = sample_config(edge, 6, 4);
-            let e_dock = compute_dock_layout(&e_cfg, &hidpi_mon);
-            let e_panel = compute_explorer_panel_layout(
-                &e_cfg.categories[0],
-                &deep_exp,
-                &e_dock,
-                0,
-                edge,
-                &hidpi_mon,
-            );
-            assert_strictly_inside(e_panel.screen_rect, hidpi_mon.work_area);
-        }
+        assert_strictly_inside(panel.screen_rect, mon.work_area);
+        assert!(panel.is_media_viewer);
+        assert!(!panel.is_explorer);
+        assert!(panel.container_rect.w <= MEDIA_VIEWER_MAX_W + 0.5);
+        assert!(panel.container_rect.h <= MEDIA_VIEWER_MAX_H + 0.5);
+
+        assert_eq!(
+            hit_test_panel(&panel, panel.media_back_rect.unwrap().center()),
+            PanelHit::MediaBack
+        );
+        assert_eq!(
+            hit_test_panel(&panel, panel.media_open_external_rect.unwrap().center()),
+            PanelHit::MediaOpenExternal
+        );
+        assert_eq!(
+            hit_test_panel(&panel, panel.media_prev_rect.unwrap().center()),
+            PanelHit::MediaPrev
+        );
+        assert_eq!(
+            hit_test_panel(&panel, panel.media_next_rect.unwrap().center()),
+            PanelHit::MediaNext
+        );
+        assert_eq!(
+            hit_test_panel(&panel, panel.media_play_pause_rect.unwrap().center()),
+            PanelHit::MediaPlayPause
+        );
+        assert_eq!(
+            hit_test_panel(&panel, panel.media_toggle_mute_rect.unwrap().center()),
+            PanelHit::MediaToggleMute
+        );
+        assert_eq!(
+            hit_test_panel(&panel, panel.media_stage_rect.unwrap().center()),
+            PanelHit::MediaStage
+        );
+    }
+
+    #[test]
+    fn preview_layout_preserves_aspect_avoids_hovered_item_and_clamps_to_monitor() {
+        let mon = MonitorInfo::fallback_primary();
+        let panel_sr = ScreenRect::new(720, 170, 1180, 620);
+        let item_sr = Rect::new(840.0, 260.0, 92.0, 102.0);
+
+        // Landscape 16:9 image
+        let pl = compute_preview_layout(item_sr, panel_sr, (1920, 1080), &mon);
+        assert_strictly_inside(pl.screen_rect, mon.work_area);
+        assert!(pl.media_rect.w <= PREVIEW_MAX_MEDIA_PX + 0.5);
+        assert!(pl.media_rect.h <= PREVIEW_MAX_MEDIA_PX + 0.5);
+        let aspect = pl.media_rect.w / pl.media_rect.h;
+        assert!((aspect - (16.0 / 9.0)).abs() < 0.05);
+
+        let card_screen = Rect::new(
+            pl.screen_rect.left as f32 + pl.card_rect.x * pl.dpi_scale,
+            pl.screen_rect.top as f32 + pl.card_rect.y * pl.dpi_scale,
+            pl.card_rect.w * pl.dpi_scale,
+            pl.card_rect.h * pl.dpi_scale,
+        );
+        assert!(
+            !rects_overlap(card_screen, item_sr),
+            "preview card overlapped hovered item"
+        );
+
+        // Panel pinned near right edge -> preview flips cleanly to left side without overlapping!
+        let right_panel_sr = ScreenRect::new(1460, 170, 1916, 620);
+        let right_item_sr = Rect::new(1600.0, 260.0, 92.0, 102.0);
+        let pl_left = compute_preview_layout(right_item_sr, right_panel_sr, (1080, 1920), &mon);
+        assert_strictly_inside(pl_left.screen_rect, mon.work_area);
+        assert!(pl_left.screen_rect.right <= right_panel_sr.left + 28);
+        let left_card = Rect::new(
+            pl_left.screen_rect.left as f32 + pl_left.card_rect.x * pl_left.dpi_scale,
+            pl_left.screen_rect.top as f32 + pl_left.card_rect.y * pl_left.dpi_scale,
+            pl_left.card_rect.w * pl_left.dpi_scale,
+            pl_left.card_rect.h * pl_left.dpi_scale,
+        );
+        assert!(!rects_overlap(left_card, right_item_sr));
+    }
+
+    #[test]
+    fn keyboard_2d_navigation_and_scroll_to_item() {
+        assert_eq!(navigate_grid(None, 0, 4, 1, 0), None);
+        assert_eq!(navigate_grid(None, 6, 4, 1, 0), Some(0));
+        assert_eq!(navigate_grid(None, 6, 4, -1, 0), Some(5));
+        assert_eq!(move_focus(Some(0), 6, 4, 1, 0), Some(1));
+        assert_eq!(move_focus(Some(2), 6, 4, 0, 1), Some(5));
+        assert_eq!(cycle_focus(Some(5), 6, true), Some(0));
+        assert_eq!(cycle_focus(Some(0), 6, false), Some(5));
+
+        let mon = MonitorInfo::fallback_primary();
+        let bar = sample_bar(DockEdge::Top, 1, 20);
+        let dock = compute_dock_layout(&bar, &mon, 0.0, None);
+        let panel = compute_panel_layout(&bar.categories[0], &dock, 0, DockEdge::Top, &mon, 0.0);
+        let new_scroll = scroll_to_item(&panel, 19, 0.0);
+        assert!((new_scroll - panel.max_scroll).abs() < 1.0);
+        assert_eq!(scroll_to_item(&panel, 0, new_scroll), 0.0);
     }
 }

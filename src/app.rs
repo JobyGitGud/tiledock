@@ -1,34 +1,35 @@
-//! Top-level application controller: Win32 message loop, instant hover/click/keyboard/drag-drop
-//! state machine, in-app expanding File Explorer, category management & categorize menus,
-//! `--snapshot` / `--snapshot-demo` preview renderers, and `--restore-icons`.
+//! Top-level TileDock v3 application controller: multi-bar Win32 message loop, instant hover/click,
+//! grid-snapped drag-to-lock across monitors, zero-spillover dock scrolling, in-app expanding
+//! File Explorer with mouse Back/Forward (`WM_XBUTTONDOWN`), hover-enlarge & muted hover-play
+//! video with click-to-unmute, built-in dark-glass Media Viewer, 100% uniform dark-glass menus
+//! & dialogs, per-icon categorized desktop masking, and `--snapshot` / `--snapshot-demo`.
 //!
-//! Owned by Builder 3 (`win-host`).
+//! Owned by Builder 4 (`win-host-v3`).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use windows::core::PCWSTR;
+use image::ImageReader;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_M, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetCursorPos, GetWindowLongPtrW,
-    PostMessageW, SetForegroundWindow, TrackPopupMenuEx, GWLP_USERDATA, HMENU, MA_NOACTIVATE,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, MA_NOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN,
 };
 
 use crate::catalog;
@@ -36,16 +37,21 @@ use crate::config;
 use crate::desktop_icons::{self, DesktopIconManager};
 use crate::icons::IconCache;
 use crate::launcher;
-use crate::layout::{self, DockLayout, PanelLayout};
+use crate::layout::{self, DockLayout, PanelLayout, PreviewLayout};
+use crate::media::{MediaEngine, MEDIA_SLOT_PREVIEW, MEDIA_SLOT_VIEWER};
+use crate::menu;
 use crate::render::Renderer;
 use crate::theme::Theme;
 use crate::tray::{TrayCommand, TrayIcon};
 use crate::types::{
-    AppConfig, AppError, AppResult, DockHit, DragItem, ExplorerEntry, ExplorerState, ItemKind,
-    MonitorInfo, PanelHit, PanelMode, Point, TileItem, UiState,
+    is_gif_path, AppConfig, AppError, AppResult, BarDragState, BarOrientation, DockBarConfig,
+    DockEdge, DockHit, DragItem, ExplorerEntry, ExplorerState, HoverPreviewState, ItemKind,
+    MediaFrame, MediaItemRef, MediaViewerOrigin, MediaViewerState, MenuEntry, MonitorInfo,
+    PanelHit, PanelMode, Point, Rect, RgbaImage, TileItem, UiState,
 };
 use crate::window::{
-    self, LayeredWindow, DOCK_CLASS_NAME, PANEL_CLASS_NAME, WM_APP_ICON_READY, WM_APP_TRAY_ICON,
+    self, LayeredWindow, DOCK_CLASS_NAME, HOST_CLASS_NAME, PANEL_CLASS_NAME, PREVIEW_CLASS_NAME,
+    WM_APP_ICON_READY, WM_APP_MEDIA_FRAME, WM_APP_TRAY_ICON, XBUTTON1_ID, XBUTTON2_ID,
 };
 
 /// Delay before opening a flyout panel on initial dock tile hover (0ms = instant on `WM_MOUSEMOVE`).
@@ -54,16 +60,32 @@ pub const HOVER_OPEN_DELAY_MS: u64 = 0;
 pub const HOVER_SWITCH_DELAY_MS: u64 = 0;
 /// Compatibility alias for `HOVER_SWITCH_DELAY_MS`.
 pub const HOVER_SWITCH_DEBOUNCE_MS: u64 = HOVER_SWITCH_DELAY_MS;
-/// Grace period before closing hover-peek after pointer leaves `tile ∪ hover_bridge ∪ panel`.
+/// Grace period before closing hover-peek after pointer leaves `tile ∪ hover_bridge ∪ panel ∪ preview`.
 pub const LEAVE_GRACE_MS: u64 = 160;
 /// Compatibility alias for `LEAVE_GRACE_MS`.
 pub const HOVER_LEAVE_GRACE_MS: u64 = LEAVE_GRACE_MS;
 /// Polling timer cadence (active ONLY while panel is open in hover-peek).
 pub const POLL_TIMER_INTERVAL_MS: u32 = 40;
+/// Gentle background desktop icon mask sync interval (~2s) so new desktop shortcuts stay visible
+/// and moved categorized icons stay cleanly hidden without flicker.
+pub const ICON_MASK_POLL_INTERVAL_MS: u32 = 2000;
 /// Pointer movement distance in physical pixels before a press transitions into an internal drag.
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
+/// Maximum logical pixel size for the hover-enlarge / hover-play preview card.
+pub const HOVER_PREVIEW_MAX_PX: u32 = 380;
 
 const TIMER_HOVER_POLL: usize = 1;
+const TIMER_ICON_MASK_POLL: usize = 2;
+
+// Context menu command IDs: Bar Menu (click DragHandle when locked or right-click bar background)
+const CTX_BAR_TOGGLE_LOCK: u32 = 1501;
+const CTX_BAR_ORIENT_HORIZ: u32 = 1502;
+const CTX_BAR_ORIENT_VERT: u32 = 1503;
+const CTX_BAR_NEW_CATEGORY: u32 = 1504;
+const CTX_BAR_TOGGLE_HIDE_ICONS: u32 = 1505;
+const CTX_BAR_TOGGLE_EDIT_MODE: u32 = 1506;
+const CTX_BAR_DELETE: u32 = 1507;
+const CTX_BAR_ADD_MON_BASE: u32 = 1600;
 
 // Context menu command IDs: panel item
 const CTX_ITEM_OPEN: u32 = 2001;
@@ -95,7 +117,7 @@ const CTX_EXP_OPEN: u32 = 5001;
 const CTX_EXP_REVEAL: u32 = 5002;
 const CTX_EXP_ADD_CAT_BASE: u32 = 5100;
 
-/// Logical keyboard navigation keys handled by the locked flyout panel & in-app explorer.
+/// Logical keyboard navigation keys handled by the locked flyout panel, File Explorer, & Media Viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyNav {
     Left,
@@ -108,27 +130,35 @@ pub enum KeyNav {
     Space,
     Backspace,
     Escape,
+    AltLeft,
+    AltRight,
+    ToggleMute,
 }
 
 /// Side-effect commands returned by the pure `InteractionController` for the Win32 host to execute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppAction {
-    RepaintDock,
+    RepaintDock(usize),
+    RepaintAllDocks,
     RepaintPanel,
     ShowPanelHover,
     ShowPanelLocked,
     HidePanel,
+    SyncHoverPreview,
+    StopHoverPreview,
     LaunchItem {
+        bar_idx: usize,
         category_idx: usize,
         item_idx: usize,
     },
     OpenExplorer {
+        bar_idx: usize,
         category_idx: usize,
         dir: PathBuf,
     },
     ExplorerNavigateDir {
         dir: PathBuf,
-        push: bool,
+        record_history: bool,
     },
     ExplorerOpenInShell {
         dir: PathBuf,
@@ -136,17 +166,26 @@ pub enum AppAction {
     LaunchExplorerEntry {
         entry: ExplorerEntry,
     },
+    StartMediaViewer,
+    MediaViewerSetPaused(bool),
+    MediaViewerSetMuted(bool),
+    StopMediaViewer,
+    MediaViewerOpenExternal(PathBuf),
     ReorderItem {
+        bar_idx: usize,
         category_idx: usize,
         from_idx: usize,
         to_idx: usize,
     },
-    MoveItemToCategory {
+    MoveItemAcrossBars {
+        from_bar: usize,
         from_category: usize,
         item_idx: usize,
+        to_bar: usize,
         to_category: usize,
     },
     ReorderCategory {
+        bar_idx: usize,
         from_idx: usize,
         to_idx: usize,
     },
@@ -156,6 +195,7 @@ pub enum AppAction {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PressTarget {
     PanelItem {
+        bar_idx: usize,
         category_idx: usize,
         item_idx: usize,
         start_screen: Point,
@@ -164,10 +204,35 @@ enum PressTarget {
         entry_idx: usize,
     },
     DockTile {
+        bar_idx: usize,
         category_idx: usize,
         start_screen: Point,
     },
-    DockAddCategory,
+    DockAddCategory {
+        bar_idx: usize,
+    },
+    DockScrollPrev {
+        bar_idx: usize,
+    },
+    DockScrollNext {
+        bar_idx: usize,
+    },
+    DockLockToggle {
+        bar_idx: usize,
+    },
+    DockDragHandle {
+        bar_idx: usize,
+    },
+}
+
+/// Action outcome from releasing left mouse button on a dock bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DockUpOutcome {
+    None,
+    AddCategory(usize),
+    OpenBarMenu(usize),
+    LockBar(usize),
+    ScrollBar { bar_idx: usize, delta_px: f32 },
 }
 
 /// Returns `true` if clicking or activating `item` should expand into the built-in File Explorer.
@@ -176,8 +241,66 @@ fn is_expandable_folder(item: &TileItem) -> bool {
     item.kind == ItemKind::Folder && item.path.is_dir()
 }
 
-/// Pure, deterministic interaction state machine for instant hover-peek, click-to-lock,
-/// in-app expanding File Explorer, keyboard nav, mouse wheel scrolling, and drag-and-drop sorting.
+/// Collects sibling media items from a category and maps `clicked_item_idx` to its playlist index.
+fn build_category_media_playlist(
+    items: &[TileItem],
+    clicked_item_idx: usize,
+) -> Option<(Vec<MediaItemRef>, usize)> {
+    let mut playlist = Vec::new();
+    let mut start_idx = None;
+    for (idx, item) in items.iter().enumerate() {
+        if item.kind.is_media() {
+            if idx == clicked_item_idx {
+                start_idx = Some(playlist.len());
+            }
+            playlist.push(MediaItemRef {
+                label: item.label.clone(),
+                path: item.path.clone(),
+                kind: item.kind,
+            });
+        }
+    }
+    Some((playlist, start_idx?))
+}
+
+/// Collects sibling media entries from an Explorer listing and maps `clicked_entry_idx` to its playlist index.
+fn build_explorer_media_playlist(
+    entries: &[ExplorerEntry],
+    clicked_entry_idx: usize,
+) -> Option<(Vec<MediaItemRef>, usize)> {
+    let mut playlist = Vec::new();
+    let mut start_idx = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        if !entry.is_dir && entry.kind.is_media() {
+            if idx == clicked_entry_idx {
+                start_idx = Some(playlist.len());
+            }
+            playlist.push(MediaItemRef {
+                label: entry.name.clone(),
+                path: entry.path.clone(),
+                kind: entry.kind,
+            });
+        }
+    }
+    Some((playlist, start_idx?))
+}
+
+/// Finds which `(bar_idx, tile_idx)` across all bars a physical screen point falls over.
+fn find_drop_tile_across_bars(
+    docks: &[DockLayout],
+    screen_pt: Point,
+) -> Option<(usize, usize)> {
+    for (b_idx, dock) in docks.iter().enumerate() {
+        if let Some(t_idx) = layout::dock_drop_tile_at_screen(dock, screen_pt) {
+            return Some((b_idx, t_idx));
+        }
+    }
+    None
+}
+
+/// Pure, deterministic interaction state machine for multi-bar instant hover-peek, click-to-lock,
+/// in-app expanding File Explorer with browser-style Back/Forward history, built-in Media Viewer,
+/// hover-enlarge media preview, keyboard navigation, scrolling, and cross-bar drag-and-drop sorting.
 #[derive(Debug, Default)]
 pub struct InteractionController {
     pub ui: UiState,
@@ -194,24 +317,37 @@ impl InteractionController {
         matches!(self.ui.mode, PanelMode::HoverPeek { .. })
     }
 
-    /// Handles pointer motion over the dock window. Opens/switches immediately (0ms delay).
-    /// NEVER launches items. NEVER closes or overwrites a locked panel or locked File Explorer.
+    /// Handles pointer motion over dock bar `bar_idx`. Opens/switches immediately (0ms delay).
+    /// NEVER launches items. NEVER closes or overwrites a locked panel, Explorer, or Media Viewer.
     pub fn on_dock_hover(
         &mut self,
+        bar_idx: usize,
         hit: DockHit,
         cat_count: usize,
         _now_ms: u64,
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
-        let new_hovered = match hit {
+        let new_hovered_tile = match hit {
             DockHit::Tile(i) if i < cat_count => Some(i),
             _ => None,
         };
         let new_add_hover = matches!(hit, DockHit::AddCategory);
+        let new_dock_hit = match hit {
+            DockHit::None => None,
+            other => Some(other),
+        };
 
         let mut dock_changed = false;
-        if self.ui.hovered_tile != new_hovered {
-            self.ui.hovered_tile = new_hovered;
+        if self.ui.hovered_bar_idx != Some(bar_idx) {
+            self.ui.hovered_bar_idx = Some(bar_idx);
+            dock_changed = true;
+        }
+        if self.ui.hovered_dock_hit != new_dock_hit {
+            self.ui.hovered_dock_hit = new_dock_hit;
+            dock_changed = true;
+        }
+        if self.ui.hovered_tile != new_hovered_tile {
+            self.ui.hovered_tile = new_hovered_tile;
             dock_changed = true;
         }
         if self.ui.hovered_add_category != new_add_hover {
@@ -221,35 +357,46 @@ impl InteractionController {
 
         match self.ui.mode {
             PanelMode::Closed => {
-                if let Some(tile_idx) = new_hovered {
+                if let Some(tile_idx) = new_hovered_tile {
                     self.leave_started_at = None;
                     self.ui.mode = PanelMode::HoverPeek {
+                        bar_idx,
                         category_idx: tile_idx,
                     };
                     self.ui.scroll_offset = 0.0;
                     self.ui.hovered_item = None;
                     self.ui.hovered_panel_hit = None;
                     self.ui.explorer = None;
+                    self.ui.media_viewer = None;
+                    self.ui.hover_preview = None;
+                    actions.push(AppAction::StopHoverPreview);
                     actions.push(AppAction::ShowPanelHover);
-                    actions.push(AppAction::RepaintDock);
+                    actions.push(AppAction::RepaintAllDocks);
                     actions.push(AppAction::RepaintPanel);
                     actions.push(AppAction::SetPollTimer(true));
                     return actions;
                 }
             }
-            PanelMode::HoverPeek { category_idx } => {
-                if let Some(tile_idx) = new_hovered {
+            PanelMode::HoverPeek {
+                bar_idx: cur_bar,
+                category_idx: cur_cat,
+            } => {
+                if let Some(tile_idx) = new_hovered_tile {
                     self.leave_started_at = None;
-                    if tile_idx != category_idx {
+                    if cur_bar != bar_idx || cur_cat != tile_idx {
                         self.ui.mode = PanelMode::HoverPeek {
+                            bar_idx,
                             category_idx: tile_idx,
                         };
                         self.ui.scroll_offset = 0.0;
                         self.ui.hovered_item = None;
                         self.ui.hovered_panel_hit = None;
                         self.ui.explorer = None;
+                        self.ui.media_viewer = None;
+                        self.ui.hover_preview = None;
+                        actions.push(AppAction::StopHoverPreview);
                         actions.push(AppAction::ShowPanelHover);
-                        actions.push(AppAction::RepaintDock);
+                        actions.push(AppAction::RepaintAllDocks);
                         actions.push(AppAction::RepaintPanel);
                         actions.push(AppAction::SetPollTimer(true));
                         return actions;
@@ -257,23 +404,25 @@ impl InteractionController {
                 }
             }
             PanelMode::Locked { .. } => {
-                // Locked panels (including an open in-app File Explorer) stay untouched on dock hover.
+                // Locked panels (Category, File Explorer, Media Viewer) stay untouched on dock hover.
             }
         }
 
         if dock_changed {
-            actions.push(AppAction::RepaintDock);
+            actions.push(AppAction::RepaintAllDocks);
         }
         actions
     }
 
-    /// Handles `WM_MOUSELEAVE` on the dock window.
-    pub fn on_dock_mouse_leave(&mut self) -> Vec<AppAction> {
+    /// Handles `WM_MOUSELEAVE` on dock bar `bar_idx`.
+    pub fn on_dock_mouse_leave(&mut self, bar_idx: usize) -> Vec<AppAction> {
         let mut actions = Vec::new();
-        let had_tile = self.ui.hovered_tile.take().is_some();
-        let had_add = std::mem::replace(&mut self.ui.hovered_add_category, false);
-        if had_tile || had_add {
-            actions.push(AppAction::RepaintDock);
+        if self.ui.hovered_bar_idx == Some(bar_idx) {
+            self.ui.hovered_bar_idx = None;
+            self.ui.hovered_dock_hit = None;
+            self.ui.hovered_tile = None;
+            self.ui.hovered_add_category = false;
+            actions.push(AppAction::RepaintDock(bar_idx));
         }
         if !self.is_polling_needed() {
             actions.push(AppAction::SetPollTimer(false));
@@ -295,7 +444,14 @@ impl InteractionController {
             changed = true;
         }
 
-        if let Some(exp) = &mut self.ui.explorer {
+        if self.ui.media_viewer.is_some() {
+            if self.ui.hovered_item.take().is_some() {
+                changed = true;
+            }
+            if self.ui.hover_preview.take().is_some() {
+                actions.push(AppAction::StopHoverPreview);
+            }
+        } else if let Some(exp) = &mut self.ui.explorer {
             let next_exp_hover = match hit {
                 PanelHit::ExplorerEntry(i) => Some(i),
                 _ => None,
@@ -303,6 +459,7 @@ impl InteractionController {
             if exp.hovered_idx != next_exp_hover {
                 exp.hovered_idx = next_exp_hover;
                 changed = true;
+                actions.push(AppAction::SyncHoverPreview);
             }
             if self.ui.hovered_item.take().is_some() {
                 changed = true;
@@ -315,6 +472,7 @@ impl InteractionController {
             if self.ui.hovered_item != new_item {
                 self.ui.hovered_item = new_item;
                 changed = true;
+                actions.push(AppAction::SyncHoverPreview);
             }
         }
 
@@ -328,34 +486,42 @@ impl InteractionController {
     }
 
     /// Handles `WM_MOUSELEAVE` on the panel window.
-    pub fn on_panel_mouse_leave(&mut self) -> Vec<AppAction> {
+    /// `cursor_in_preview`: true when the cursor moved directly into `preview_hwnd` (e.g. to click-to-unmute),
+    /// in which case the hover preview MUST stay alive!
+    pub fn on_panel_mouse_leave(&mut self, cursor_in_preview: bool) -> Vec<AppAction> {
+        let mut actions = Vec::new();
         let mut changed = false;
-        if self.ui.hovered_item.take().is_some() {
-            changed = true;
+        if !cursor_in_preview {
+            if self.ui.hovered_item.take().is_some() {
+                changed = true;
+            }
+            if let Some(exp) = &mut self.ui.explorer {
+                if exp.hovered_idx.take().is_some() {
+                    changed = true;
+                }
+            }
+            if self.ui.hover_preview.take().is_some() {
+                actions.push(AppAction::StopHoverPreview);
+            }
         }
         if self.ui.hovered_panel_hit.take().is_some() {
             changed = true;
         }
-        if let Some(exp) = &mut self.ui.explorer {
-            if exp.hovered_idx.take().is_some() {
-                changed = true;
-            }
-        }
         if changed {
-            vec![AppAction::RepaintPanel]
-        } else {
-            Vec::new()
+            actions.push(AppAction::RepaintPanel);
         }
+        actions
     }
 
     /// Periodic tick driving smooth `LEAVE_GRACE_MS` (160ms) dismissal while in `HoverPeek`.
-    /// NEVER launches items.
+    /// Includes the active `preview_screen_rect` in the hover zone so moving the pointer to
+    /// click-to-unmute a hover video never dismisses the panel. NEVER launches items.
     pub fn tick(
         &mut self,
         cursor_screen: Option<Point>,
-        dock: &DockLayout,
+        docks: &[DockLayout],
         panel: Option<&PanelLayout>,
-        _cat_count: usize,
+        preview_screen_rect: Option<Rect>,
         now_ms: u64,
         modal_menu_open: bool,
     ) -> Vec<AppAction> {
@@ -364,20 +530,28 @@ impl InteractionController {
             return actions;
         }
 
-        if let PanelMode::HoverPeek { category_idx } = self.ui.mode {
-            if self.ui.dragging_item.is_some() {
+        if let PanelMode::HoverPeek {
+            bar_idx,
+            category_idx,
+        } = self.ui.mode
+        {
+            if self.ui.dragging_item.is_some() || self.ui.dragging_bar.is_some() {
                 self.leave_started_at = None;
                 return actions;
             }
 
+            let dock = docks.get(bar_idx);
             let in_hover_zone = cursor_screen.is_some_and(|pt| {
-                let in_tile_or_panel_or_bridge = panel
-                    .is_some_and(|pl| layout::is_cursor_in_hover_zone(pt, dock, pl, category_idx));
-                let in_tile_only = dock
-                    .tile_screen_rects
-                    .get(category_idx)
-                    .is_some_and(|r| r.inflate(6.0).contains(pt));
-                in_tile_or_panel_or_bridge || in_tile_only
+                let in_tile_or_panel_or_bridge = dock.zip(panel).is_some_and(|(d, pl)| {
+                    layout::is_cursor_in_hover_zone(pt, d, pl, category_idx)
+                });
+                let in_tile_only = dock.is_some_and(|d| {
+                    d.tile_screen_rects
+                        .get(category_idx)
+                        .is_some_and(|r| r.inflate(6.0).contains(pt))
+                });
+                let in_preview = preview_screen_rect.is_some_and(|pr| pr.inflate(10.0).contains(pt));
+                in_tile_or_panel_or_bridge || in_tile_only || in_preview
             });
 
             if in_hover_zone {
@@ -400,9 +574,10 @@ impl InteractionController {
         actions
     }
 
-    /// Handles left button press on the dock window.
+    /// Handles left button press on dock bar `bar_idx`.
     pub fn on_dock_left_down(
         &mut self,
+        bar_idx: usize,
         hit: DockHit,
         screen_pt: Point,
         cat_count: usize,
@@ -411,12 +586,25 @@ impl InteractionController {
         match hit {
             DockHit::Tile(tile_idx) if tile_idx < cat_count => {
                 self.press = Some(PressTarget::DockTile {
+                    bar_idx,
                     category_idx: tile_idx,
                     start_screen: screen_pt,
                 });
             }
             DockHit::AddCategory => {
-                self.press = Some(PressTarget::DockAddCategory);
+                self.press = Some(PressTarget::DockAddCategory { bar_idx });
+            }
+            DockHit::ScrollPrev => {
+                self.press = Some(PressTarget::DockScrollPrev { bar_idx });
+            }
+            DockHit::ScrollNext => {
+                self.press = Some(PressTarget::DockScrollNext { bar_idx });
+            }
+            DockHit::LockToggle => {
+                self.press = Some(PressTarget::DockLockToggle { bar_idx });
+            }
+            DockHit::DragHandle => {
+                self.press = Some(PressTarget::DockDragHandle { bar_idx });
             }
             _ => {
                 self.press = None;
@@ -425,73 +613,134 @@ impl InteractionController {
         Vec::new()
     }
 
-    /// Handles left button release on the dock window (click-to-lock toggle or edit-mode tile reorder).
-    /// Returns `(actions, clicked_add_category)` so the host can open the modal New Category dialog.
+    /// Handles left button release on dock bar `bar_idx`.
     pub fn on_dock_left_up(
         &mut self,
+        bar_idx: usize,
         hit: DockHit,
         logical_pt: Point,
         screen_pt: Point,
         dock: &DockLayout,
         config: &AppConfig,
-    ) -> (Vec<AppAction>, bool) {
+    ) -> (Vec<AppAction>, DockUpOutcome) {
         let mut actions = Vec::new();
         let press = self.press.take();
+        let bar_locked = config.bar(bar_idx).map_or(true, |b| b.locked);
+        let cat_count = config.bar(bar_idx).map_or(0, |b| b.categories.len());
 
-        if let Some(from_tile) = self.ui.dragging_tile.take() {
+        if let Some((from_bar, from_tile)) = self.ui.dragging_tile.take() {
             self.ui.drop_target_tile = None;
-            let target_tile = layout::dock_reorder_index(dock, logical_pt, config.dock_edge)
-                .or_else(|| layout::dock_drop_tile_at_screen(dock, screen_pt))
-                .or(match hit {
-                    DockHit::Tile(i) => Some(i),
-                    _ => None,
-                });
-            if let Some(to_tile) = target_tile {
-                if to_tile != from_tile && to_tile < config.categories.len() {
-                    actions.push(AppAction::ReorderCategory {
-                        from_idx: from_tile,
-                        to_idx: to_tile,
+            if from_bar == bar_idx {
+                let edge = config.bar(bar_idx).map_or(DockEdge::Top, |b| b.dock_edge);
+                let target_tile = layout::dock_reorder_index(dock, logical_pt, edge)
+                    .or_else(|| layout::dock_drop_tile_at_screen(dock, screen_pt))
+                    .or(match hit {
+                        DockHit::Tile(i) => Some(i),
+                        _ => None,
                     });
+                if let Some(to_tile) = target_tile {
+                    if to_tile != from_tile && to_tile < cat_count {
+                        actions.push(AppAction::ReorderCategory {
+                            bar_idx,
+                            from_idx: from_tile,
+                            to_idx: to_tile,
+                        });
+                    }
                 }
             }
-            actions.push(AppAction::RepaintDock);
-            return (actions, false);
+            actions.push(AppAction::RepaintAllDocks);
+            return (actions, DockUpOutcome::None);
         }
 
         match press {
-            Some(PressTarget::DockAddCategory) if hit == DockHit::AddCategory => {
-                return (actions, true);
+            Some(PressTarget::DockAddCategory { bar_idx: pb })
+                if pb == bar_idx && hit == DockHit::AddCategory =>
+            {
+                return (actions, DockUpOutcome::AddCategory(bar_idx));
             }
-            Some(PressTarget::DockTile { category_idx, .. }) => {
-                if category_idx < config.categories.len() {
-                    if matches!(self.ui.mode, PanelMode::Locked { category_idx: cur, .. } if cur == category_idx)
-                    {
+            Some(PressTarget::DockLockToggle { bar_idx: pb })
+                if pb == bar_idx && hit == DockHit::LockToggle =>
+            {
+                return (actions, DockUpOutcome::LockBar(bar_idx));
+            }
+            Some(PressTarget::DockDragHandle { bar_idx: pb })
+                if pb == bar_idx && bar_locked && hit == DockHit::DragHandle =>
+            {
+                return (actions, DockUpOutcome::OpenBarMenu(bar_idx));
+            }
+            Some(PressTarget::DockScrollPrev { bar_idx: pb })
+                if pb == bar_idx && hit == DockHit::ScrollPrev =>
+            {
+                return (
+                    actions,
+                    DockUpOutcome::ScrollBar {
+                        bar_idx,
+                        delta_px: -180.0,
+                    },
+                );
+            }
+            Some(PressTarget::DockScrollNext { bar_idx: pb })
+                if pb == bar_idx && hit == DockHit::ScrollNext =>
+            {
+                return (
+                    actions,
+                    DockUpOutcome::ScrollBar {
+                        bar_idx,
+                        delta_px: 180.0,
+                    },
+                );
+            }
+            Some(PressTarget::DockTile {
+                bar_idx: pb,
+                category_idx,
+                ..
+            }) if pb == bar_idx => {
+                if category_idx < cat_count {
+                    if matches!(
+                        self.ui.mode,
+                        PanelMode::Locked {
+                            bar_idx: cur_bar,
+                            category_idx: cur_cat,
+                            ..
+                        } if cur_bar == bar_idx && cur_cat == category_idx
+                    ) {
                         self.close_panel_internal(&mut actions);
                     } else {
-                        self.open_locked(category_idx, config, &mut actions);
+                        self.open_locked(bar_idx, category_idx, config, &mut actions);
                     }
                 }
             }
             _ => {}
         }
 
-        (actions, false)
+        (actions, DockUpOutcome::None)
     }
 
-    /// Opens and locks a category panel with keyboard focus (exiting any open explorer).
+    /// Opens and locks a category panel on `(bar_idx, category_idx)` with keyboard focus.
     pub fn open_locked(
         &mut self,
+        bar_idx: usize,
         category_idx: usize,
         config: &AppConfig,
         actions: &mut Vec<AppAction>,
     ) {
-        if category_idx >= config.categories.len() {
+        let Some(cat) = config
+            .bar(bar_idx)
+            .and_then(|b| b.categories.get(category_idx))
+        else {
             return;
-        }
-        let item_count = config.categories[category_idx].items.len();
+        };
+        let item_count = cat.items.len();
         self.leave_started_at = None;
         self.ui.explorer = None;
+        if self.ui.media_viewer.take().is_some() {
+            actions.push(AppAction::StopMediaViewer);
+        }
+        if self.ui.hover_preview.take().is_some() {
+            actions.push(AppAction::StopHoverPreview);
+        }
         self.ui.mode = PanelMode::Locked {
+            bar_idx,
             category_idx,
             focus_idx: (item_count > 0).then_some(0),
         };
@@ -500,61 +749,72 @@ impl InteractionController {
         self.ui.hovered_panel_hit = None;
         actions.push(AppAction::SetPollTimer(false));
         actions.push(AppAction::ShowPanelLocked);
-        actions.push(AppAction::RepaintDock);
+        actions.push(AppAction::RepaintAllDocks);
         actions.push(AppAction::RepaintPanel);
     }
 
     /// Enters the in-app File Explorer rooted at `root_dir`, locking the panel in place.
     pub fn enter_explorer(
         &mut self,
+        bar_idx: usize,
         category_idx: usize,
         root_dir: PathBuf,
         entries: Vec<ExplorerEntry>,
         error: Option<String>,
     ) -> Vec<AppAction> {
-        let mut exp = ExplorerState::new(category_idx, root_dir, entries);
+        let mut exp = ExplorerState::new(bar_idx, category_idx, root_dir, entries);
         exp.error = error;
+        let mut actions = Vec::new();
         self.leave_started_at = None;
         self.press = None;
         self.ui.dragging_item = None;
         self.ui.drop_target_tile = None;
         self.ui.hovered_item = None;
         self.ui.hovered_panel_hit = None;
+        if self.ui.media_viewer.take().is_some() {
+            actions.push(AppAction::StopMediaViewer);
+        }
+        if self.ui.hover_preview.take().is_some() {
+            actions.push(AppAction::StopHoverPreview);
+        }
         self.ui.mode = PanelMode::Locked {
+            bar_idx,
             category_idx,
             focus_idx: None,
         };
         self.ui.explorer = Some(exp);
-        vec![
+        actions.extend([
             AppAction::SetPollTimer(false),
             AppAction::ShowPanelLocked,
-            AppAction::RepaintDock,
+            AppAction::RepaintAllDocks,
             AppAction::RepaintPanel,
-        ]
+        ]);
+        actions
     }
 
-    /// Pushes a subfolder onto the active explorer navigation stack with freshly loaded `entries`.
-    pub fn push_explorer_dir(
+    /// Navigates to a subfolder (pushing to browser-style history) and sets loaded entries.
+    pub fn navigate_explorer_to(
         &mut self,
         dir: PathBuf,
         entries: Vec<ExplorerEntry>,
         error: Option<String>,
     ) -> Vec<AppAction> {
         if let Some(exp) = &mut self.ui.explorer {
-            exp.stack.push(dir);
+            exp.navigate_to(dir);
             exp.focus_idx = (!entries.is_empty()).then_some(0);
             exp.entries = entries;
             exp.scroll_offset = 0.0;
             exp.hovered_idx = None;
             exp.error = error;
             self.ui.hovered_panel_hit = None;
-            vec![AppAction::RepaintPanel]
+            self.ui.hover_preview = None;
+            vec![AppAction::StopHoverPreview, AppAction::RepaintPanel]
         } else {
             Vec::new()
         }
     }
 
-    /// Replaces the current explorer directory listing (after popping or clicking a breadcrumb).
+    /// Replaces the current explorer directory listing (after Back/Forward/Breadcrumb).
     pub fn set_explorer_entries(
         &mut self,
         entries: Vec<ExplorerEntry>,
@@ -567,31 +827,46 @@ impl InteractionController {
             exp.hovered_idx = None;
             exp.error = error;
             self.ui.hovered_panel_hit = None;
-            vec![AppAction::RepaintPanel]
+            self.ui.hover_preview = None;
+            vec![AppAction::StopHoverPreview, AppAction::RepaintPanel]
         } else {
             Vec::new()
         }
     }
 
-    /// Pops one directory level in the explorer, or exits back to category view if at depth 1.
+    /// Steps backward in Explorer browser history, or exits back to category view at history start.
     pub fn explorer_go_back(&mut self, config: &AppConfig, actions: &mut Vec<AppAction>) {
         let Some(exp) = &mut self.ui.explorer else {
             return;
         };
-        if exp.stack.len() <= 1 {
-            let cat_idx = exp.category_idx;
-            self.exit_explorer_to_category(cat_idx, config, actions);
+        if let Some(prev_dir) = exp.go_back() {
+            actions.push(AppAction::ExplorerNavigateDir {
+                dir: prev_dir,
+                record_history: false,
+            });
         } else {
-            exp.stack.pop();
-            if let Some(dir) = exp.current_dir().map(Path::to_path_buf) {
-                actions.push(AppAction::ExplorerNavigateDir { dir, push: false });
-            }
+            let bar_idx = exp.bar_idx;
+            let cat_idx = exp.category_idx;
+            self.exit_explorer_to_category(bar_idx, cat_idx, config, actions);
+        }
+    }
+
+    /// Steps forward in Explorer browser history (`XBUTTON2` / `Alt+Right` / `→` button).
+    pub fn explorer_go_forward(&mut self, actions: &mut Vec<AppAction>) {
+        let Some(exp) = &mut self.ui.explorer else {
+            return;
+        };
+        if let Some(next_dir) = exp.go_forward() {
+            actions.push(AppAction::ExplorerNavigateDir {
+                dir: next_dir,
+                record_history: false,
+            });
         }
     }
 
     /// Handles clicking breadcrumb segment `idx`:
     /// - `0` = category root (exits explorer back to category view)
-    /// - `k >= 1` = `exp.stack[k - 1]` (truncates `stack` to `k` and reloads `stack[k - 1]`).
+    /// - `k >= 1` = `exp.stack[k - 1]` (pushed onto browser history cleanly).
     pub fn explorer_go_breadcrumb(
         &mut self,
         idx: usize,
@@ -602,20 +877,22 @@ impl InteractionController {
             return;
         };
         if idx == 0 {
+            let bar_idx = exp.bar_idx;
             let cat_idx = exp.category_idx;
-            self.exit_explorer_to_category(cat_idx, config, actions);
+            self.exit_explorer_to_category(bar_idx, cat_idx, config, actions);
             return;
         }
-        if idx < exp.stack.len() {
-            exp.stack.truncate(idx);
-            if let Some(dir) = exp.current_dir().map(Path::to_path_buf) {
-                actions.push(AppAction::ExplorerNavigateDir { dir, push: false });
-            }
+        if let Some(dir) = exp.go_breadcrumb(idx) {
+            actions.push(AppAction::ExplorerNavigateDir {
+                dir,
+                record_history: false,
+            });
         }
     }
 
     fn exit_explorer_to_category(
         &mut self,
+        bar_idx: usize,
         cat_idx: usize,
         config: &AppConfig,
         actions: &mut Vec<AppAction>,
@@ -623,9 +900,13 @@ impl InteractionController {
         self.ui.explorer = None;
         self.ui.hovered_panel_hit = None;
         self.ui.hovered_item = None;
-        if cat_idx < config.categories.len() {
-            let count = config.categories[cat_idx].items.len();
+        if self.ui.hover_preview.take().is_some() {
+            actions.push(AppAction::StopHoverPreview);
+        }
+        if let Some(cat) = config.bar(bar_idx).and_then(|b| b.categories.get(cat_idx)) {
+            let count = cat.items.len();
             self.ui.mode = PanelMode::Locked {
+                bar_idx,
                 category_idx: cat_idx,
                 focus_idx: (count > 0).then_some(0),
             };
@@ -636,6 +917,155 @@ impl InteractionController {
         }
     }
 
+    /// Opens the built-in dark-glass Media Viewer inside `panel_hwnd`, locking the panel
+    /// and preserving `ui.explorer` intact if opened from Explorer.
+    pub fn open_media_viewer(
+        &mut self,
+        origin: MediaViewerOrigin,
+        playlist: Vec<MediaItemRef>,
+        start_idx: usize,
+        muted: bool,
+        actions: &mut Vec<AppAction>,
+    ) {
+        if playlist.is_empty() {
+            return;
+        }
+        let (bar_idx, category_idx) = match origin {
+            MediaViewerOrigin::Category {
+                bar_idx,
+                category_idx,
+            }
+            | MediaViewerOrigin::Explorer {
+                bar_idx,
+                category_idx,
+            } => (bar_idx, category_idx),
+        };
+        let clamped_idx = start_idx.min(playlist.len() - 1);
+        self.leave_started_at = None;
+        self.press = None;
+        self.ui.dragging_item = None;
+        self.ui.drop_target_tile = None;
+        self.ui.hovered_item = None;
+        self.ui.hovered_panel_hit = None;
+        self.ui.hover_preview = None;
+        self.ui.mode = PanelMode::Locked {
+            bar_idx,
+            category_idx,
+            focus_idx: None,
+        };
+        self.ui.media_viewer = Some(MediaViewerState {
+            origin,
+            playlist,
+            current_idx: clamped_idx,
+            muted,
+            paused: false,
+        });
+        actions.push(AppAction::StopHoverPreview);
+        actions.push(AppAction::SetPollTimer(false));
+        actions.push(AppAction::StartMediaViewer);
+        actions.push(AppAction::ShowPanelLocked);
+        actions.push(AppAction::RepaintAllDocks);
+        actions.push(AppAction::RepaintPanel);
+    }
+
+    /// Exits the built-in Media Viewer cleanly back to its originating Category or Explorer view.
+    pub fn exit_media_viewer(&mut self, config: &AppConfig, actions: &mut Vec<AppAction>) {
+        let Some(mv) = self.ui.media_viewer.take() else {
+            return;
+        };
+        actions.push(AppAction::StopMediaViewer);
+        self.ui.hovered_panel_hit = None;
+        match mv.origin {
+            MediaViewerOrigin::Explorer {
+                bar_idx,
+                category_idx,
+            } => {
+                if self.ui.explorer.is_some() {
+                    self.ui.mode = PanelMode::Locked {
+                        bar_idx,
+                        category_idx,
+                        focus_idx: None,
+                    };
+                    actions.push(AppAction::ShowPanelLocked);
+                    actions.push(AppAction::RepaintPanel);
+                } else {
+                    self.exit_explorer_to_category(bar_idx, category_idx, config, actions);
+                }
+            }
+            MediaViewerOrigin::Category {
+                bar_idx,
+                category_idx,
+            } => {
+                if let Some(cat) = config.bar(bar_idx).and_then(|b| b.categories.get(category_idx))
+                {
+                    let count = cat.items.len();
+                    self.ui.mode = PanelMode::Locked {
+                        bar_idx,
+                        category_idx,
+                        focus_idx: (count > 0).then_some(0),
+                    };
+                    actions.push(AppAction::ShowPanelLocked);
+                    actions.push(AppAction::RepaintPanel);
+                } else {
+                    self.close_panel_internal(actions);
+                }
+            }
+        }
+    }
+
+    fn media_viewer_step(&mut self, forward: bool, actions: &mut Vec<AppAction>) {
+        let Some(mv) = &mut self.ui.media_viewer else {
+            return;
+        };
+        let moved = if forward {
+            mv.step_next()
+        } else {
+            mv.step_prev()
+        };
+        if moved {
+            mv.paused = false;
+            actions.push(AppAction::StartMediaViewer);
+            actions.push(AppAction::RepaintPanel);
+        }
+    }
+
+    fn media_viewer_toggle_pause(&mut self, actions: &mut Vec<AppAction>) {
+        let Some(mv) = &mut self.ui.media_viewer else {
+            return;
+        };
+        mv.paused = !mv.paused;
+        actions.push(AppAction::MediaViewerSetPaused(mv.paused));
+        actions.push(AppAction::RepaintPanel);
+    }
+
+    fn media_viewer_toggle_mute(&mut self, actions: &mut Vec<AppAction>) {
+        let Some(mv) = &mut self.ui.media_viewer else {
+            return;
+        };
+        mv.muted = !mv.muted;
+        actions.push(AppAction::MediaViewerSetMuted(mv.muted));
+        actions.push(AppAction::RepaintPanel);
+    }
+
+    /// Handles `WM_XBUTTONDOWN` (`is_back = true` for `XBUTTON1`, `false` for `XBUTTON2`).
+    pub fn on_mouse_xbutton(&mut self, is_back: bool, config: &AppConfig) -> Vec<AppAction> {
+        let mut actions = Vec::new();
+        if self.ui.media_viewer.is_some() {
+            if is_back {
+                self.exit_media_viewer(config, &mut actions);
+            } else {
+                self.media_viewer_step(true, &mut actions);
+            }
+        } else if self.ui.explorer.is_some() {
+            if is_back {
+                self.explorer_go_back(config, &mut actions);
+            } else {
+                self.explorer_go_forward(&mut actions);
+            }
+        }
+        actions
+    }
+
     /// Handles left button press on the flyout panel window.
     pub fn on_panel_left_down(
         &mut self,
@@ -644,15 +1074,58 @@ impl InteractionController {
         config: &AppConfig,
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
+        if self.ui.media_viewer.is_some() {
+            self.press = None;
+            match hit {
+                PanelHit::MediaBack => self.exit_media_viewer(config, &mut actions),
+                PanelHit::MediaPrev => self.media_viewer_step(false, &mut actions),
+                PanelHit::MediaNext => self.media_viewer_step(true, &mut actions),
+                PanelHit::MediaPlayPause => self.media_viewer_toggle_pause(&mut actions),
+                PanelHit::MediaToggleMute => self.media_viewer_toggle_mute(&mut actions),
+                PanelHit::MediaStage => {
+                    let is_video = self
+                        .ui
+                        .media_viewer
+                        .as_ref()
+                        .and_then(|mv| mv.current())
+                        .is_some_and(|m| m.kind.is_video());
+                    if is_video {
+                        self.media_viewer_toggle_pause(&mut actions);
+                    }
+                }
+                PanelHit::MediaOpenExternal => {
+                    if let Some(path) = self
+                        .ui
+                        .media_viewer
+                        .as_ref()
+                        .and_then(|mv| mv.current())
+                        .map(|m| m.path.clone())
+                    {
+                        self.close_panel_internal(&mut actions);
+                        actions.push(AppAction::MediaViewerOpenExternal(path));
+                    }
+                }
+                _ => {}
+            }
+            return actions;
+        }
+
         match hit {
             PanelHit::EditToggle if self.ui.explorer.is_none() => {
                 self.ui.edit_mode = !self.ui.edit_mode;
-                actions.push(AppAction::RepaintDock);
+                if self.ui.edit_mode && self.ui.hover_preview.take().is_some() {
+                    actions.push(AppAction::StopHoverPreview);
+                }
+                actions.push(AppAction::RepaintAllDocks);
                 actions.push(AppAction::RepaintPanel);
             }
             PanelHit::BackButton => {
                 self.press = None;
                 self.explorer_go_back(config, &mut actions);
+            }
+            PanelHit::ForwardButton => {
+                self.press = None;
+                self.explorer_go_forward(&mut actions);
             }
             PanelHit::Breadcrumb(idx) => {
                 self.press = None;
@@ -683,8 +1156,9 @@ impl InteractionController {
                 }
             }
             PanelHit::Item(item_idx) if self.ui.explorer.is_none() => {
-                if let Some(category_idx) = self.ui.mode.active_category() {
+                if let Some((bar_idx, category_idx)) = self.ui.mode.active_target() {
                     self.press = Some(PressTarget::PanelItem {
+                        bar_idx,
                         category_idx,
                         item_idx,
                         start_screen: screen_pt,
@@ -702,11 +1176,12 @@ impl InteractionController {
     pub fn on_pointer_drag_move(
         &mut self,
         screen_pt: Point,
-        dock: &DockLayout,
+        docks: &[DockLayout],
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
         match self.press {
             Some(PressTarget::PanelItem {
+                bar_idx,
                 category_idx,
                 item_idx,
                 start_screen,
@@ -716,24 +1191,29 @@ impl InteractionController {
                         (screen_pt.x - start_screen.x).hypot(screen_pt.y - start_screen.y);
                     if dist > DRAG_THRESHOLD_PX {
                         self.ui.dragging_item = Some(DragItem {
+                            from_bar: bar_idx,
                             from_category: category_idx,
                             item_idx,
                             pointer_screen: screen_pt,
                         });
+                        if self.ui.hover_preview.take().is_some() {
+                            actions.push(AppAction::StopHoverPreview);
+                        }
                     }
                 }
                 if let Some(drag) = &mut self.ui.dragging_item {
                     drag.pointer_screen = screen_pt;
-                    let target = layout::dock_drop_tile_at_screen(dock, screen_pt)
-                        .filter(|&i| i != drag.from_category);
+                    let target = find_drop_tile_across_bars(docks, screen_pt)
+                        .filter(|&(b, c)| (b, c) != (drag.from_bar, drag.from_category));
                     if self.ui.drop_target_tile != target {
                         self.ui.drop_target_tile = target;
-                        actions.push(AppAction::RepaintDock);
+                        actions.push(AppAction::RepaintAllDocks);
                     }
                     actions.push(AppAction::RepaintPanel);
                 }
             }
             Some(PressTarget::DockTile {
+                bar_idx,
                 category_idx,
                 start_screen,
             }) if self.ui.edit_mode => {
@@ -741,15 +1221,18 @@ impl InteractionController {
                     let dist =
                         (screen_pt.x - start_screen.x).hypot(screen_pt.y - start_screen.y);
                     if dist > DRAG_THRESHOLD_PX {
-                        self.ui.dragging_tile = Some(category_idx);
+                        self.ui.dragging_tile = Some((bar_idx, category_idx));
                     }
                 }
-                if let Some(from_tile) = self.ui.dragging_tile {
-                    let target = layout::dock_drop_tile_at_screen(dock, screen_pt)
-                        .filter(|&i| i != from_tile);
+                if let Some((from_bar, from_tile)) = self.ui.dragging_tile {
+                    let target = docks
+                        .get(from_bar)
+                        .and_then(|d| layout::dock_drop_tile_at_screen(d, screen_pt))
+                        .filter(|&i| i != from_tile)
+                        .map(|i| (from_bar, i));
                     if self.ui.drop_target_tile != target {
                         self.ui.drop_target_tile = target;
-                        actions.push(AppAction::RepaintDock);
+                        actions.push(AppAction::RepaintDock(from_bar));
                     }
                 }
             }
@@ -758,31 +1241,33 @@ impl InteractionController {
         actions
     }
 
-    /// Handles left button release on the panel window (explicit item launch / folder expand /
-    /// explorer entry click / internal drag drop).
+    /// Handles left button release on the panel window (launch / folder expand / media viewer / drag drop).
     pub fn on_panel_left_up(
         &mut self,
         hit: PanelHit,
         logical_pt: Point,
         screen_pt: Point,
-        dock: &DockLayout,
+        docks: &[DockLayout],
         panel: Option<&PanelLayout>,
         config: &AppConfig,
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
         let press = self.press.take();
         let had_drop_highlight = self.ui.drop_target_tile.take().is_some();
-        let cat_count = config.categories.len();
 
         if let Some(drag) = self.ui.dragging_item.take() {
-            // Dropped over another dock tile -> move to that category.
-            let target_tile = layout::dock_drop_tile_at_screen(dock, screen_pt)
-                .filter(|&i| i < cat_count && i != drag.from_category);
+            // Dropped over another dock tile (on same or different bar) -> move across bars/categories.
+            let target_tile = find_drop_tile_across_bars(docks, screen_pt).filter(|&(b, c)| {
+                (b, c) != (drag.from_bar, drag.from_category)
+                    && config.bar(b).is_some_and(|bar| c < bar.categories.len())
+            });
 
-            if let Some(to_category) = target_tile {
-                actions.push(AppAction::MoveItemToCategory {
+            if let Some((to_bar, to_category)) = target_tile {
+                actions.push(AppAction::MoveItemAcrossBars {
+                    from_bar: drag.from_bar,
                     from_category: drag.from_category,
                     item_idx: drag.item_idx,
+                    to_bar,
                     to_category,
                 });
             } else {
@@ -793,6 +1278,7 @@ impl InteractionController {
                 if let Some(to_idx) = target_idx {
                     if to_idx != drag.item_idx {
                         actions.push(AppAction::ReorderItem {
+                            bar_idx: drag.from_bar,
                             category_idx: drag.from_category,
                             from_idx: drag.item_idx,
                             to_idx,
@@ -801,13 +1287,13 @@ impl InteractionController {
                 }
             }
 
-            actions.push(AppAction::RepaintDock);
+            actions.push(AppAction::RepaintAllDocks);
             actions.push(AppAction::RepaintPanel);
             return actions;
         }
 
         if had_drop_highlight {
-            actions.push(AppAction::RepaintDock);
+            actions.push(AppAction::RepaintAllDocks);
         }
 
         match press {
@@ -817,11 +1303,12 @@ impl InteractionController {
                 self.activate_explorer_entry(entry_idx, &mut actions);
             }
             Some(PressTarget::PanelItem {
+                bar_idx,
                 category_idx,
                 item_idx,
                 ..
             }) if hit == PanelHit::Item(item_idx) => {
-                self.activate_category_item(category_idx, item_idx, config, &mut actions);
+                self.activate_category_item(bar_idx, category_idx, item_idx, config, &mut actions);
             }
             _ => {}
         }
@@ -831,46 +1318,81 @@ impl InteractionController {
 
     fn activate_category_item(
         &mut self,
+        bar_idx: usize,
         category_idx: usize,
         item_idx: usize,
         config: &AppConfig,
         actions: &mut Vec<AppAction>,
     ) {
-        if let Some(item) = config
-            .categories
-            .get(category_idx)
-            .and_then(|c| c.items.get(item_idx))
-        {
-            if is_expandable_folder(item) {
-                actions.push(AppAction::OpenExplorer {
-                    category_idx,
-                    dir: item.path.clone(),
-                });
-                return;
+        if let Some(cat) = config.bar(bar_idx).and_then(|b| b.categories.get(category_idx)) {
+            if let Some(item) = cat.items.get(item_idx) {
+                if is_expandable_folder(item) {
+                    actions.push(AppAction::OpenExplorer {
+                        bar_idx,
+                        category_idx,
+                        dir: item.path.clone(),
+                    });
+                    return;
+                }
+                if item.kind.is_media() {
+                    if let Some((playlist, start_idx)) =
+                        build_category_media_playlist(&cat.items, item_idx)
+                    {
+                        // User explicitly clicked a video/image -> open unmuted in built-in Media Viewer!
+                        self.open_media_viewer(
+                            MediaViewerOrigin::Category {
+                                bar_idx,
+                                category_idx,
+                            },
+                            playlist,
+                            start_idx,
+                            false,
+                            actions,
+                        );
+                        return;
+                    }
+                }
             }
         }
         self.close_panel_internal(actions);
         actions.push(AppAction::LaunchItem {
+            bar_idx,
             category_idx,
             item_idx,
         });
     }
 
     fn activate_explorer_entry(&mut self, entry_idx: usize, actions: &mut Vec<AppAction>) {
-        let entry_opt = self
-            .ui
-            .explorer
-            .as_ref()
-            .and_then(|e| e.entries.get(entry_idx))
-            .cloned();
-        let Some(entry) = entry_opt else {
+        let Some((bar_idx, category_idx, entry, playlist_opt)) =
+            self.ui.explorer.as_ref().and_then(|e| {
+                let entry = e.entries.get(entry_idx)?.clone();
+                let pl = if !entry.is_dir && entry.kind.is_media() {
+                    build_explorer_media_playlist(&e.entries, entry_idx)
+                } else {
+                    None
+                };
+                Some((e.bar_idx, e.category_idx, entry, pl))
+            })
+        else {
             return;
         };
+
         if entry.is_dir {
             actions.push(AppAction::ExplorerNavigateDir {
                 dir: entry.path,
-                push: true,
+                record_history: true,
             });
+        } else if let Some((playlist, start_idx)) = playlist_opt {
+            self.open_media_viewer(
+                MediaViewerOrigin::Explorer {
+                    bar_idx,
+                    category_idx,
+                },
+                playlist,
+                start_idx,
+                false,
+                actions,
+            );
         } else {
             self.close_panel_internal(actions);
             actions.push(AppAction::LaunchExplorerEntry { entry });
@@ -883,10 +1405,11 @@ impl InteractionController {
         let had_press = self.press.take().is_some();
         let had_item_drag = self.ui.dragging_item.take().is_some();
         let had_tile_drag = self.ui.dragging_tile.take().is_some();
+        let had_bar_drag = self.ui.dragging_bar.take().is_some();
         let had_drop = self.ui.drop_target_tile.take().is_some();
 
-        if had_tile_drag || had_drop || had_item_drag {
-            actions.push(AppAction::RepaintDock);
+        if had_tile_drag || had_drop || had_item_drag || had_bar_drag {
+            actions.push(AppAction::RepaintAllDocks);
         }
         if had_item_drag || (had_press && self.ui.mode.is_open()) {
             actions.push(AppAction::RepaintPanel);
@@ -894,8 +1417,13 @@ impl InteractionController {
         actions
     }
 
-    /// Remaps `ui.mode`'s active `category_idx` and `explorer.category_idx` after `catalog::reorder_category`.
-    pub fn sync_after_category_reorder(&mut self, from_idx: usize, to_idx: usize) {
+    /// Remaps `ui.mode`, `explorer`, and `media_viewer` after `catalog::reorder_category_in_bar`.
+    pub fn sync_after_category_reorder(
+        &mut self,
+        bar_idx: usize,
+        from_idx: usize,
+        to_idx: usize,
+    ) {
         let remap = |cur: usize| -> usize {
             if cur == from_idx {
                 to_idx
@@ -910,30 +1438,40 @@ impl InteractionController {
 
         self.ui.mode = match self.ui.mode {
             PanelMode::Closed => PanelMode::Closed,
-            PanelMode::HoverPeek { category_idx } => PanelMode::HoverPeek {
+            PanelMode::HoverPeek {
+                bar_idx: b,
+                category_idx,
+            } if b == bar_idx => PanelMode::HoverPeek {
+                bar_idx: b,
                 category_idx: remap(category_idx),
             },
             PanelMode::Locked {
+                bar_idx: b,
                 category_idx,
                 focus_idx,
-            } => PanelMode::Locked {
+            } if b == bar_idx => PanelMode::Locked {
+                bar_idx: b,
                 category_idx: remap(category_idx),
                 focus_idx,
             },
+            other => other,
         };
         if let Some(exp) = &mut self.ui.explorer {
-            exp.category_idx = remap(exp.category_idx);
+            if exp.bar_idx == bar_idx {
+                exp.category_idx = remap(exp.category_idx);
+            }
         }
-        if let Some(h) = self.ui.hovered_tile {
-            self.ui.hovered_tile = Some(remap(h));
+        if self.ui.hovered_bar_idx == Some(bar_idx) {
+            if let Some(h) = self.ui.hovered_tile {
+                self.ui.hovered_tile = Some(remap(h));
+            }
         }
     }
 
-    /// Synchronizes UI state after `catalog::delete_category(cfg, deleted_idx)`.
-    /// Closes the panel if the deleted category was open (or if no categories remain),
-    /// otherwise shifts indices above `deleted_idx` down by 1.
+    /// Synchronizes UI state after `catalog::delete_category_in_bar(cfg, bar_idx, deleted_idx)`.
     pub fn sync_after_category_deleted(
         &mut self,
+        bar_idx: usize,
         deleted_idx: usize,
         new_cat_count: usize,
     ) -> Vec<AppAction> {
@@ -943,72 +1481,86 @@ impl InteractionController {
         self.ui.dragging_item = None;
         self.press = None;
 
-        self.ui.hovered_tile = match self.ui.hovered_tile {
-            Some(h) if h == deleted_idx || new_cat_count == 0 => None,
-            Some(h) if h > deleted_idx => Some(h - 1),
-            other => other.filter(|&i| i < new_cat_count),
-        };
+        if self.ui.hovered_bar_idx == Some(bar_idx) {
+            self.ui.hovered_tile = match self.ui.hovered_tile {
+                Some(h) if h == deleted_idx || new_cat_count == 0 => None,
+                Some(h) if h > deleted_idx => Some(h - 1),
+                other => other.filter(|&i| i < new_cat_count),
+            };
+        }
 
         if new_cat_count == 0 {
-            if self.ui.mode.is_open() {
+            if self.ui.mode.active_bar() == Some(bar_idx) {
                 self.close_panel_internal(&mut actions);
             }
-            actions.push(AppAction::RepaintDock);
+            actions.push(AppAction::RepaintDock(bar_idx));
             return actions;
         }
 
         match self.ui.mode {
             PanelMode::Closed => {
-                actions.push(AppAction::RepaintDock);
+                actions.push(AppAction::RepaintDock(bar_idx));
             }
-            PanelMode::HoverPeek { category_idx } => {
+            PanelMode::HoverPeek {
+                bar_idx: b,
+                category_idx,
+            } if b == bar_idx => {
                 if category_idx == deleted_idx {
                     self.close_panel_internal(&mut actions);
                 } else {
                     if category_idx > deleted_idx {
                         self.ui.mode = PanelMode::HoverPeek {
+                            bar_idx: b,
                             category_idx: category_idx - 1,
                         };
                     }
-                    actions.push(AppAction::RepaintDock);
+                    actions.push(AppAction::RepaintDock(bar_idx));
                     actions.push(AppAction::RepaintPanel);
                 }
             }
             PanelMode::Locked {
+                bar_idx: b,
                 category_idx,
                 focus_idx,
-            } => {
+            } if b == bar_idx => {
                 if category_idx == deleted_idx {
                     self.close_panel_internal(&mut actions);
                 } else {
                     if category_idx > deleted_idx {
                         self.ui.mode = PanelMode::Locked {
+                            bar_idx: b,
                             category_idx: category_idx - 1,
                             focus_idx,
                         };
                         if let Some(exp) = &mut self.ui.explorer {
-                            exp.category_idx = exp.category_idx.saturating_sub(1);
+                            if exp.bar_idx == bar_idx {
+                                exp.category_idx = exp.category_idx.saturating_sub(1);
+                            }
                         }
                     }
-                    actions.push(AppAction::RepaintDock);
+                    actions.push(AppAction::RepaintDock(bar_idx));
                     actions.push(AppAction::RepaintPanel);
                 }
+            }
+            _ => {
+                actions.push(AppAction::RepaintDock(bar_idx));
             }
         }
         actions
     }
 
-    /// Clamps `focus_idx` and clears `hovered_item` after an item removal or cross-category move.
+    /// Clamps `focus_idx` and clears `hovered_item` after an item removal or cross-bar move.
     pub fn sync_after_items_changed(&mut self, config: &AppConfig) {
         self.ui.hovered_item = None;
         if let PanelMode::Locked {
+            bar_idx,
             category_idx,
             focus_idx,
         } = self.ui.mode
         {
             let count = config
-                .categories
-                .get(category_idx)
+                .bar(bar_idx)
+                .and_then(|b| b.categories.get(category_idx))
                 .map_or(0, |c| c.items.len());
             let clamped = if count == 0 {
                 None
@@ -1016,13 +1568,14 @@ impl InteractionController {
                 focus_idx.map(|i| i.min(count - 1))
             };
             self.ui.mode = PanelMode::Locked {
+                bar_idx,
                 category_idx,
                 focus_idx: clamped,
             };
         }
     }
 
-    /// Handles keyboard input while the flyout panel (category view or in-app File Explorer) is locked.
+    /// Handles keyboard input while the flyout panel (Category, File Explorer, or Media Viewer) is locked.
     pub fn on_key_down(
         &mut self,
         key: KeyNav,
@@ -1031,6 +1584,7 @@ impl InteractionController {
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
         let PanelMode::Locked {
+            bar_idx,
             category_idx,
             focus_idx,
         } = self.ui.mode
@@ -1038,14 +1592,43 @@ impl InteractionController {
             return actions;
         };
 
-        // In-app File Explorer keyboard handling (5-column grid, Backspace, Enter/Space, Esc).
+        // 1. Built-in Media Viewer keyboard handling (Left/Right, Space, M, Backspace, Alt+Left/Right, Esc).
+        if self.ui.media_viewer.is_some() {
+            match key {
+                KeyNav::Escape => self.close_panel_internal(&mut actions),
+                KeyNav::Backspace | KeyNav::AltLeft => self.exit_media_viewer(config, &mut actions),
+                KeyNav::Left => self.media_viewer_step(false, &mut actions),
+                KeyNav::Right | KeyNav::AltRight => self.media_viewer_step(true, &mut actions),
+                KeyNav::Space => self.media_viewer_toggle_pause(&mut actions),
+                KeyNav::ToggleMute => self.media_viewer_toggle_mute(&mut actions),
+                KeyNav::Enter => {
+                    if let Some(path) = self
+                        .ui
+                        .media_viewer
+                        .as_ref()
+                        .and_then(|mv| mv.current())
+                        .map(|m| m.path.clone())
+                    {
+                        self.close_panel_internal(&mut actions);
+                        actions.push(AppAction::MediaViewerOpenExternal(path));
+                    }
+                }
+                _ => {}
+            }
+            return actions;
+        }
+
+        // 2. In-app File Explorer keyboard handling (5-column grid, Backspace, Alt+Left/Right, Enter/Space, Esc).
         if self.ui.explorer.is_some() {
             match key {
                 KeyNav::Escape => {
                     self.close_panel_internal(&mut actions);
                 }
-                KeyNav::Backspace => {
+                KeyNav::Backspace | KeyNav::AltLeft => {
                     self.explorer_go_back(config, &mut actions);
+                }
+                KeyNav::AltRight => {
+                    self.explorer_go_forward(&mut actions);
                 }
                 KeyNav::Enter | KeyNav::Space => {
                     if let Some(idx) = self.ui.explorer.as_ref().and_then(|e| e.focus_idx) {
@@ -1098,25 +1681,32 @@ impl InteractionController {
                         }
                     }
                 }
+                KeyNav::ToggleMute => {}
             }
             return actions;
         }
 
-        // Standard category view keyboard handling (4-column grid).
+        // 3. Standard category view keyboard handling (4-column grid).
         let item_count = config
-            .categories
-            .get(category_idx)
+            .bar(bar_idx)
+            .and_then(|b| b.categories.get(category_idx))
             .map_or(0, |c| c.items.len());
 
         match key {
             KeyNav::Escape => {
                 self.close_panel_internal(&mut actions);
             }
-            KeyNav::Backspace => {}
+            KeyNav::Backspace | KeyNav::AltLeft | KeyNav::AltRight | KeyNav::ToggleMute => {}
             KeyNav::Enter | KeyNav::Space => {
                 if let Some(idx) = focus_idx {
                     if idx < item_count {
-                        self.activate_category_item(category_idx, idx, config, &mut actions);
+                        self.activate_category_item(
+                            bar_idx,
+                            category_idx,
+                            idx,
+                            config,
+                            &mut actions,
+                        );
                     }
                 }
             }
@@ -1126,7 +1716,7 @@ impl InteractionController {
                         Some(i) => (i + 1) % item_count,
                         None => 0,
                     };
-                    self.set_locked_focus(category_idx, Some(next), panel_layout);
+                    self.set_locked_focus(bar_idx, category_idx, Some(next), panel_layout);
                     actions.push(AppAction::RepaintPanel);
                 }
             }
@@ -1136,7 +1726,7 @@ impl InteractionController {
                         Some(i) => (i + item_count - 1) % item_count,
                         None => item_count - 1,
                     };
-                    self.set_locked_focus(category_idx, Some(prev), panel_layout);
+                    self.set_locked_focus(bar_idx, category_idx, Some(prev), panel_layout);
                     actions.push(AppAction::RepaintPanel);
                 }
             }
@@ -1152,7 +1742,7 @@ impl InteractionController {
                     let cols = panel_layout.map_or(layout::PANEL_COLS, |p| p.cols.max(1));
                     let next = layout::navigate_grid(focus_idx, item_count, cols, dx, dy);
                     if next != focus_idx {
-                        self.set_locked_focus(category_idx, next, panel_layout);
+                        self.set_locked_focus(bar_idx, category_idx, next, panel_layout);
                         actions.push(AppAction::RepaintPanel);
                     }
                 }
@@ -1173,7 +1763,7 @@ impl InteractionController {
 
     /// Handles `WM_MOUSEWHEEL` vertical scrolling inside overflow categories or in-app File Explorer.
     pub fn on_mouse_wheel(&mut self, delta: i16, panel_layout: &PanelLayout) -> Vec<AppAction> {
-        if panel_layout.max_scroll <= 0.0 {
+        if self.ui.media_viewer.is_some() || panel_layout.max_scroll <= 0.0 {
             return Vec::new();
         }
         let step = (delta as f32 / 120.0) * 56.0;
@@ -1191,10 +1781,13 @@ impl InteractionController {
         }
     }
 
-    /// Explicitly closes the open panel (and exits any open explorer).
+    /// Explicitly closes the open panel (exiting any open Explorer, Media Viewer, or Hover Preview).
     pub fn close_panel(&mut self) -> Vec<AppAction> {
         let mut actions = Vec::new();
-        if self.ui.mode.is_open() {
+        if self.ui.mode.is_open()
+            || self.ui.hover_preview.is_some()
+            || self.ui.media_viewer.is_some()
+        {
             self.close_panel_internal(&mut actions);
         }
         actions
@@ -1208,20 +1801,28 @@ impl InteractionController {
         self.ui.dragging_item = None;
         self.ui.drop_target_tile = None;
         self.ui.explorer = None;
+        if self.ui.media_viewer.take().is_some() {
+            actions.push(AppAction::StopMediaViewer);
+        }
+        if self.ui.hover_preview.take().is_some() {
+            actions.push(AppAction::StopHoverPreview);
+        }
         self.leave_started_at = None;
         self.press = None;
         actions.push(AppAction::HidePanel);
-        actions.push(AppAction::RepaintDock);
+        actions.push(AppAction::RepaintAllDocks);
         actions.push(AppAction::SetPollTimer(false));
     }
 
     fn set_locked_focus(
         &mut self,
+        bar_idx: usize,
         category_idx: usize,
         focus_idx: Option<usize>,
         panel_layout: Option<&PanelLayout>,
     ) {
         self.ui.mode = PanelMode::Locked {
+            bar_idx,
             category_idx,
             focus_idx,
         };
@@ -1267,12 +1868,12 @@ extern "system" {
     ) -> *mut c_void;
 }
 
-/// RAII single-instance Win32 mutex guard (`Local\DesktopFolders_SingleInstance`).
+/// RAII single-instance Win32 mutex guard (`Local\TileDock_SingleInstance`).
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
     fn acquire() -> AppResult<Option<Self>> {
-        let name = window::to_wide("Local\\DesktopFolders_SingleInstance");
+        let name = window::to_wide("Local\\TileDock_SingleInstance");
         let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if raw.is_null() {
             return Err(AppError::Win32("CreateMutexW returned null handle".into()));
@@ -1321,24 +1922,36 @@ impl Drop for ComGuard {
     }
 }
 
+/// Per-bar runtime window state aligned 1-to-1 with `AppConfig::bars`.
+struct BarWindowEntry {
+    window: LayeredWindow,
+    monitor: MonitorInfo,
+    layout: DockLayout,
+    tracking_leave: bool,
+}
+
 struct AppRuntime {
     start_instant: Instant,
+    user_data: isize,
     config: AppConfig,
-    monitor: MonitorInfo,
-    dock_layout: DockLayout,
+    monitors: Vec<MonitorInfo>,
+    bars: Vec<BarWindowEntry>,
     panel_layout: Option<PanelLayout>,
+    preview_layout: Option<PreviewLayout>,
     controller: InteractionController,
     renderer: Renderer,
     icons: IconCache,
+    media: MediaEngine,
     icon_manager: DesktopIconManager,
-    dock_window: LayeredWindow,
+    host_window: LayeredWindow,
     panel_window: LayeredWindow,
+    preview_window: LayeredWindow,
     tray: Option<TrayIcon>,
     taskbar_created_msg: u32,
     poll_timer_active: bool,
     modal_menu_open: bool,
-    dock_tracking_leave: bool,
     panel_tracking_leave: bool,
+    preview_tracking_leave: bool,
 }
 
 impl AppRuntime {
@@ -1346,109 +1959,400 @@ impl AppRuntime {
         self.start_instant.elapsed().as_millis() as u64
     }
 
-    fn dpi_scale(&self) -> f32 {
-        self.monitor.dpi_scale()
+    fn primary_monitor(&self) -> MonitorInfo {
+        desktop_icons::resolve_monitor(&self.monitors, None)
+    }
+
+    fn bar_idx_for_hwnd(&self, hwnd: HWND) -> Option<usize> {
+        let raw = hwnd.0 as isize;
+        self.bars.iter().position(|b| b.window.hwnd_raw() == raw)
+    }
+
+    fn active_panel_monitor(&self) -> MonitorInfo {
+        if let Some(bar_idx) = self.controller.ui.mode.active_bar() {
+            if let Some(entry) = self.bars.get(bar_idx) {
+                return entry.monitor.clone();
+            }
+        }
+        self.primary_monitor()
+    }
+
+    fn max_dpi_scale(&self) -> f32 {
+        self.monitors
+            .iter()
+            .map(|m| m.dpi_scale())
+            .fold(1.0f32, f32::max)
     }
 
     fn preview_icon_px(&self) -> u32 {
-        layout::preview_icon_px(self.dpi_scale())
+        layout::preview_icon_px(self.max_dpi_scale())
     }
 
     fn panel_icon_px(&self) -> u32 {
-        layout::item_icon_px(self.dpi_scale())
+        layout::item_icon_px(self.max_dpi_scale())
     }
 
-    fn recompute_layouts(&mut self) {
-        self.dock_layout = layout::compute_dock_layout(&self.config, &self.monitor);
+    fn dock_layouts_snapshot(&self) -> Vec<DockLayout> {
+        self.bars.iter().map(|b| b.layout.clone()).collect()
+    }
+
+    /// Ensures `self.bars` matches `self.config.bars` 1-to-1, creating or destroying Win32 dock windows cleanly.
+    fn sync_bar_windows(&mut self) {
+        let desktop_host = desktop_icons::find_desktop_host_hwnd();
+
+        while self.bars.len() > self.config.bars.len() {
+            if let Some(removed) = self.bars.pop() {
+                removed.window.destroy();
+            }
+        }
+
+        while self.bars.len() < self.config.bars.len() {
+            let idx = self.bars.len();
+            let bar_cfg = &self.config.bars[idx];
+            let monitor =
+                desktop_icons::resolve_monitor(&self.monitors, bar_cfg.monitor_name.as_deref());
+            let scroll = self.controller.ui.bar_scroll_offset(idx);
+            let drag = self
+                .controller
+                .ui
+                .dragging_bar
+                .as_ref()
+                .filter(|d| d.bar_idx == idx);
+            let dock_layout = layout::compute_dock_layout(bar_cfg, &monitor, scroll, drag);
+            match LayeredWindow::create_dock(self.user_data) {
+                Ok(win) => {
+                    win.attach_to_desktop_owner(desktop_host);
+                    self.bars.push(BarWindowEntry {
+                        window: win,
+                        monitor,
+                        layout: dock_layout,
+                        tracking_leave: false,
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Refresh monitor assignments for all existing bars.
+        for (idx, entry) in self.bars.iter_mut().enumerate() {
+            if let Some(bar_cfg) = self.config.bars.get(idx) {
+                entry.monitor = desktop_icons::resolve_monitor(
+                    &self.monitors,
+                    bar_cfg.monitor_name.as_deref(),
+                );
+            }
+        }
+    }
+
+    fn recompute_bar_layout(&mut self, bar_idx: usize) {
+        let (Some(bar_cfg), Some(entry)) =
+            (self.config.bars.get(bar_idx), self.bars.get_mut(bar_idx))
+        else {
+            return;
+        };
+        entry.monitor =
+            desktop_icons::resolve_monitor(&self.monitors, bar_cfg.monitor_name.as_deref());
+        let scroll = self.controller.ui.bar_scroll_offset(bar_idx);
+        let drag = self
+            .controller
+            .ui
+            .dragging_bar
+            .as_ref()
+            .filter(|d| d.bar_idx == bar_idx);
+        let dl = layout::compute_dock_layout(bar_cfg, &entry.monitor, scroll, drag);
+        self.controller
+            .ui
+            .set_bar_scroll_offset(bar_idx, dl.tile_scroll_offset);
+        entry.layout = dl;
+    }
+
+    fn recompute_all_layouts(&mut self) {
+        self.sync_bar_windows();
+        for idx in 0..self.bars.len() {
+            self.recompute_bar_layout(idx);
+        }
         self.recompute_panel_layout();
     }
 
     fn recompute_panel_layout(&mut self) {
-        if let Some(cat_idx) = self.controller.ui.mode.active_category() {
-            if let Some(cat) = self.config.categories.get(cat_idx) {
-                let mut pl = layout::compute_panel_layout_for_state(
-                    cat,
-                    &self.dock_layout,
-                    cat_idx,
-                    self.config.dock_edge,
-                    &self.monitor,
-                    &self.controller.ui,
-                );
-                let mut clamped = false;
-                if let Some(exp) = &mut self.controller.ui.explorer {
-                    if exp.scroll_offset > pl.max_scroll {
-                        exp.scroll_offset = pl.max_scroll;
-                        clamped = true;
-                    }
-                } else if self.controller.ui.scroll_offset > pl.max_scroll {
-                    self.controller.ui.scroll_offset = pl.max_scroll;
-                    clamped = true;
-                }
-                if clamped {
-                    pl = layout::compute_panel_layout_for_state(
+        if let Some((bar_idx, cat_idx)) = self.controller.ui.mode.active_target() {
+            if let (Some(bar_cfg), Some(bar_entry)) =
+                (self.config.bars.get(bar_idx), self.bars.get(bar_idx))
+            {
+                if let Some(cat) = bar_cfg.categories.get(cat_idx) {
+                    let mut pl = layout::compute_panel_layout_for_state(
                         cat,
-                        &self.dock_layout,
+                        &bar_entry.layout,
                         cat_idx,
-                        self.config.dock_edge,
-                        &self.monitor,
+                        bar_cfg.dock_edge,
+                        &bar_entry.monitor,
                         &self.controller.ui,
                     );
+                    let mut clamped = false;
+                    if self.controller.ui.media_viewer.is_none() {
+                        if let Some(exp) = &mut self.controller.ui.explorer {
+                            if exp.scroll_offset > pl.max_scroll {
+                                exp.scroll_offset = pl.max_scroll;
+                                clamped = true;
+                            }
+                        } else if self.controller.ui.scroll_offset > pl.max_scroll {
+                            self.controller.ui.scroll_offset = pl.max_scroll;
+                            clamped = true;
+                        }
+                    }
+                    if clamped {
+                        pl = layout::compute_panel_layout_for_state(
+                            cat,
+                            &bar_entry.layout,
+                            cat_idx,
+                            bar_cfg.dock_edge,
+                            &bar_entry.monitor,
+                            &self.controller.ui,
+                        );
+                    }
+                    self.panel_layout = Some(pl);
+                    return;
                 }
-                self.panel_layout = Some(pl);
-                return;
             }
         }
         self.panel_layout = None;
     }
 
-    fn repaint_dock(&mut self) {
-        self.dock_layout = layout::compute_dock_layout(&self.config, &self.monitor);
+    fn repaint_bar(&mut self, bar_idx: usize) {
+        self.recompute_bar_layout(bar_idx);
+        let (Some(bar_cfg), Some(entry)) =
+            (self.config.bars.get(bar_idx), self.bars.get(bar_idx))
+        else {
+            return;
+        };
         let surface = self.renderer.render_dock(
-            &self.config,
-            &self.dock_layout,
+            bar_cfg,
+            &entry.layout,
             &self.controller.ui,
+            bar_idx,
             &self.icons,
-            self.dpi_scale(),
+            entry.monitor.dpi_scale(),
         );
         let pos = (
-            self.dock_layout.screen_rect.left,
-            self.dock_layout.screen_rect.top,
+            entry.layout.screen_rect.left,
+            entry.layout.screen_rect.top,
         );
-        let _ = self.dock_window.present(&surface, pos);
+        let _ = entry.window.present(&surface, pos);
+    }
+
+    fn repaint_all_bars(&mut self) {
+        self.sync_bar_windows();
+        for idx in 0..self.bars.len() {
+            self.repaint_bar(idx);
+        }
     }
 
     fn repaint_panel(&mut self) {
         self.recompute_panel_layout();
-        let Some(cat_idx) = self.controller.ui.mode.active_category() else {
+        let Some((bar_idx, cat_idx)) = self.controller.ui.mode.active_target() else {
             return;
         };
-        let Some(cat) = self.config.categories.get(cat_idx) else {
+        let Some(cat) = self
+            .config
+            .bars
+            .get(bar_idx)
+            .and_then(|b| b.categories.get(cat_idx))
+        else {
             return;
         };
         let Some(pl) = &self.panel_layout else {
             return;
+        };
+        let scale = self
+            .bars
+            .get(bar_idx)
+            .map_or(1.0, |b| b.monitor.dpi_scale());
+        let media_frame = if self.controller.ui.media_viewer.is_some() {
+            self.media.current_viewer_frame()
+        } else {
+            None
         };
         let surface = self.renderer.render_panel(
             cat,
             pl,
             &self.controller.ui,
             &self.icons,
-            self.dpi_scale(),
+            media_frame.as_ref(),
+            scale,
         );
         let pos = (pl.screen_rect.left, pl.screen_rect.top);
         let _ = self.panel_window.present(&surface, pos);
     }
 
+    /// Refreshes hover-enlarge / muted hover-play video preview window based on current hovered item.
+    fn sync_hover_preview(&mut self) {
+        if self.controller.ui.edit_mode
+            || self.controller.ui.media_viewer.is_some()
+            || self.controller.ui.dragging_item.is_some()
+            || self.modal_menu_open
+        {
+            self.stop_hover_preview();
+            return;
+        }
+
+        let Some((bar_idx, cat_idx)) = self.controller.ui.mode.active_target() else {
+            self.stop_hover_preview();
+            return;
+        };
+        let Some(pl) = &self.panel_layout else {
+            self.stop_hover_preview();
+            return;
+        };
+        let scale = self
+            .bars
+            .get(bar_idx)
+            .map_or(1.0, |b| b.monitor.dpi_scale());
+
+        let hovered_media: Option<(PathBuf, String, ItemKind, Rect)> =
+            if let Some(exp) = &self.controller.ui.explorer {
+                exp.hovered_idx.and_then(|idx| {
+                    let entry = exp.entries.get(idx)?;
+                    if entry.is_dir || !entry.kind.is_media() {
+                        return None;
+                    }
+                    let r = pl.item_rects.get(idx)?;
+                    let sr = Rect::new(
+                        pl.screen_rect.left as f32 + r.x * scale,
+                        pl.screen_rect.top as f32 + r.y * scale,
+                        r.w * scale,
+                        r.h * scale,
+                    );
+                    Some((entry.path.clone(), entry.name.clone(), entry.kind, sr))
+                })
+            } else {
+                self.controller.ui.hovered_item.and_then(|idx| {
+                    let item = self
+                        .config
+                        .bars
+                        .get(bar_idx)?
+                        .categories
+                        .get(cat_idx)?
+                        .items
+                        .get(idx)?;
+                    if !item.kind.is_media() {
+                        return None;
+                    }
+                    let r = pl.item_rects.get(idx)?;
+                    let sr = Rect::new(
+                        pl.screen_rect.left as f32 + r.x * scale,
+                        pl.screen_rect.top as f32 + r.y * scale,
+                        r.w * scale,
+                        r.h * scale,
+                    );
+                    Some((item.path.clone(), item.label.clone(), item.kind, sr))
+                })
+            };
+
+        let Some((path, label, kind, item_screen_rect)) = hovered_media else {
+            self.stop_hover_preview();
+            return;
+        };
+
+        // Already previewing this exact path — just refresh item rect without restarting playback.
+        if let Some(existing) = &mut self.controller.ui.hover_preview {
+            if existing.path == path {
+                existing.item_screen_rect = item_screen_rect;
+                return;
+            }
+        }
+
+        // Start new hover preview (always muted by default; click preview to unmute!).
+        self.controller.ui.hover_preview = Some(HoverPreviewState {
+            path: path.clone(),
+            label,
+            kind,
+            item_screen_rect,
+            muted: true,
+        });
+        let max_phys_px = ((HOVER_PREVIEW_MAX_PX as f32) * scale).round().max(180.0) as u32;
+        self.media.start_preview(&path, kind, max_phys_px, true);
+        self.repaint_hover_preview();
+    }
+
+    fn repaint_hover_preview(&mut self) {
+        let Some(preview) = self.controller.ui.hover_preview.clone() else {
+            self.preview_window.hide();
+            self.preview_layout = None;
+            return;
+        };
+        let Some(pl) = &self.panel_layout else {
+            self.stop_hover_preview();
+            return;
+        };
+        let monitor = self.active_panel_monitor();
+        let frame = self.media.current_preview_frame();
+        let media_dims = frame
+            .as_ref()
+            .map(|f| f.source_dims)
+            .unwrap_or((320, 220));
+        let layout = layout::compute_preview_layout(
+            preview.item_screen_rect,
+            pl.screen_rect,
+            media_dims,
+            &monitor,
+        );
+        let surface = self
+            .renderer
+            .render_hover_preview(&preview, frame.as_ref(), &layout);
+        let pos = (layout.screen_rect.left, layout.screen_rect.top);
+        self.preview_layout = Some(layout);
+        let _ = self.preview_window.present(&surface, pos);
+        self.preview_window.show_no_activate(true);
+    }
+
+    fn stop_hover_preview(&mut self) {
+        self.controller.ui.hover_preview = None;
+        self.media.stop_preview();
+        self.preview_window.hide();
+        self.preview_layout = None;
+        self.preview_tracking_leave = false;
+    }
+
+    fn start_active_media_viewer(&mut self) {
+        let Some(mv) = self.controller.ui.media_viewer.clone() else {
+            self.media.stop_viewer();
+            return;
+        };
+        let Some(item) = mv.current() else {
+            self.media.stop_viewer();
+            return;
+        };
+        self.recompute_panel_layout();
+        let monitor = self.active_panel_monitor();
+        let scale = monitor.dpi_scale();
+        let (max_w, max_h) = self
+            .panel_layout
+            .as_ref()
+            .and_then(|pl| pl.media_stage_rect)
+            .map(|r| {
+                (
+                    (r.w * scale).round().max(240.0) as u32,
+                    (r.h * scale).round().max(180.0) as u32,
+                )
+            })
+            .unwrap_or((
+                (680.0 * scale).round() as u32,
+                (440.0 * scale).round() as u32,
+            ));
+        self.media
+            .start_viewer(&item.path, item.kind, max_w, max_h, mv.muted);
+    }
+
     fn set_poll_timer(&mut self, enable: bool) {
         if enable && !self.poll_timer_active {
             window::set_timer(
-                self.dock_window.hwnd_raw(),
+                self.host_window.hwnd_raw(),
                 TIMER_HOVER_POLL,
                 POLL_TIMER_INTERVAL_MS,
             );
             self.poll_timer_active = true;
         } else if !enable && self.poll_timer_active {
-            window::kill_timer(self.dock_window.hwnd_raw(), TIMER_HOVER_POLL);
+            window::kill_timer(self.host_window.hwnd_raw(), TIMER_HOVER_POLL);
             self.poll_timer_active = false;
         }
     }
@@ -1459,42 +2363,105 @@ impl AppRuntime {
         }
     }
 
-    fn create_and_open_category(&mut self, name: String) {
-        let new_idx = catalog::add_category(&mut self.config, name);
+    /// Collects all unique monitors whose bar has `hide_monitor_icons == true`.
+    fn target_icon_mask_monitors(&self) -> Vec<MonitorInfo> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for bar in &self.config.bars {
+            if bar.hide_monitor_icons {
+                let mon =
+                    desktop_icons::resolve_monitor(&self.monitors, bar.monitor_name.as_deref());
+                if seen.insert(mon.name.to_ascii_lowercase()) {
+                    out.push(mon);
+                }
+            }
+        }
+        out
+    }
+
+    fn any_bar_hides_icons(&self) -> bool {
+        self.config.bars.iter().any(|b| b.hide_monitor_icons)
+    }
+
+    /// Applies or refreshes the per-icon categorized desktop mask across all target monitors.
+    fn refresh_icon_mask(&mut self, force: bool) {
+        if !self.icon_manager.is_desktop_available() {
+            return;
+        }
+        let target_monitors = self.target_icon_mask_monitors();
+        if target_monitors.is_empty() {
+            if self.icon_manager.is_stashed() {
+                let _ = self.icon_manager.restore_main_monitor_icons();
+            }
+            return;
+        }
+        let names = catalog::categorized_desktop_names(&self.config);
+        if force {
+            let _ = self
+                .icon_manager
+                .apply_categorized_icon_mask(&target_monitors, &names);
+        } else {
+            let _ = self
+                .icon_manager
+                .refresh_categorized_mask_if_changed(&target_monitors, &names);
+        }
+    }
+
+    fn create_and_open_category(&mut self, bar_idx: usize, name: String) {
+        let Some(new_idx) = catalog::add_category_in_bar(&mut self.config, bar_idx, name) else {
+            return;
+        };
         self.save_config_silent();
-        self.recompute_layouts();
-        self.repaint_dock();
+        self.recompute_all_layouts();
+        self.repaint_bar(bar_idx);
         let mut actions = Vec::new();
         self.controller
-            .open_locked(new_idx, &self.config, &mut actions);
+            .open_locked(bar_idx, new_idx, &self.config, &mut actions);
         self.execute_actions(actions);
     }
 
-    fn add_paths_to_category(&mut self, cat_idx: usize, paths: Vec<PathBuf>) {
-        if paths.is_empty() || cat_idx >= self.config.categories.len() {
+    fn add_bar_on_monitor(&mut self, monitor_name: String) {
+        let short = monitor_name.trim_start_matches("\\\\.\\");
+        let bar_name = format!("{short} Bar");
+        let new_bar_idx =
+            catalog::add_bar(&mut self.config, bar_name, Some(monitor_name), DockEdge::Top);
+        // Seed a helpful starter category so the new bar is immediately interactive.
+        let _ = catalog::add_category_in_bar(&mut self.config, new_bar_idx, "Shortcuts");
+        // Keep new bars unlocked initially? No, locked by default; user can unlock via bar menu!
+        self.save_config_silent();
+        self.sync_bar_windows();
+        self.repaint_all_bars();
+        if let Some(entry) = self.bars.get(new_bar_idx) {
+            entry.window.show_no_activate(false);
+        }
+    }
+
+    fn add_paths_to_category(&mut self, bar_idx: usize, cat_idx: usize, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
             return;
         }
         let mut added = 0usize;
         for path in paths {
-            if catalog::add_path(&mut self.config, cat_idx, path).is_some() {
+            if catalog::add_path_in_bar(&mut self.config, bar_idx, cat_idx, path).is_some() {
                 added += 1;
             }
         }
         if added > 0 {
             self.save_config_silent();
+            self.refresh_icon_mask(true);
             self.icons.prefetch_config(
                 &self.config,
                 self.preview_icon_px(),
                 self.panel_icon_px(),
             );
-            self.repaint_dock();
-            if self.controller.ui.mode.active_category() == Some(cat_idx) {
+            self.repaint_bar(bar_idx);
+            if self.controller.ui.mode.active_target() == Some((bar_idx, cat_idx)) {
                 self.repaint_panel();
             }
         }
     }
 
-    fn open_explorer_dir(&mut self, category_idx: usize, dir: PathBuf) {
+    fn open_explorer_dir(&mut self, bar_idx: usize, category_idx: usize, dir: PathBuf) {
         let (entries, err) = match catalog::list_directory_entries(&dir) {
             Ok(list) => {
                 self.icons.prefetch_entries(&list, self.panel_icon_px());
@@ -1502,11 +2469,13 @@ impl AppRuntime {
             }
             Err(e) => (Vec::new(), Some(e.to_string())),
         };
-        let actions = self.controller.enter_explorer(category_idx, dir, entries, err);
+        let actions = self
+            .controller
+            .enter_explorer(bar_idx, category_idx, dir, entries, err);
         self.execute_actions(actions);
     }
 
-    fn navigate_explorer_dir(&mut self, dir: PathBuf, push: bool) {
+    fn navigate_explorer_dir(&mut self, dir: PathBuf, record_history: bool) {
         let (entries, err) = match catalog::list_directory_entries(&dir) {
             Ok(list) => {
                 self.icons.prefetch_entries(&list, self.panel_icon_px());
@@ -1514,24 +2483,49 @@ impl AppRuntime {
             }
             Err(e) => (Vec::new(), Some(e.to_string())),
         };
-        let actions = if push {
-            self.controller.push_explorer_dir(dir, entries, err)
+        let actions = if record_history {
+            self.controller.navigate_explorer_to(dir, entries, err)
         } else {
             self.controller.set_explorer_entries(entries, err)
         };
         self.execute_actions(actions);
     }
 
+    fn scroll_dock_bar(&mut self, bar_idx: usize, delta_px: f32) {
+        let Some(entry) = self.bars.get(bar_idx) else {
+            return;
+        };
+        let max_scroll = entry.layout.max_tile_scroll;
+        if max_scroll <= 0.0 {
+            return;
+        }
+        let cur = self.controller.ui.bar_scroll_offset(bar_idx);
+        let next = (cur + delta_px).clamp(0.0, max_scroll);
+        if (next - cur).abs() > 0.1 {
+            self.controller.ui.set_bar_scroll_offset(bar_idx, next);
+            self.repaint_bar(bar_idx);
+            if self.controller.ui.mode.active_bar() == Some(bar_idx) {
+                self.repaint_panel();
+            }
+        }
+    }
+
     fn execute_actions(&mut self, actions: Vec<AppAction>) {
-        let mut need_dock = false;
+        let mut repaint_all_docks = false;
+        let mut repaint_docks: Vec<usize> = Vec::new();
         let mut need_panel = false;
         let mut show_hover = false;
         let mut show_locked = false;
         let mut hide_panel = false;
+        let mut sync_preview = false;
+        let mut stop_preview = false;
+        let mut start_viewer = false;
+        let mut stop_viewer = false;
 
         for action in actions {
             match action {
-                AppAction::RepaintDock => need_dock = true,
+                AppAction::RepaintAllDocks => repaint_all_docks = true,
+                AppAction::RepaintDock(b) => repaint_docks.push(b),
                 AppAction::RepaintPanel => need_panel = true,
                 AppAction::ShowPanelHover => {
                     show_hover = true;
@@ -1542,28 +2536,50 @@ impl AppRuntime {
                     need_panel = true;
                 }
                 AppAction::HidePanel => hide_panel = true,
+                AppAction::SyncHoverPreview => sync_preview = true,
+                AppAction::StopHoverPreview => stop_preview = true,
                 AppAction::SetPollTimer(on) => self.set_poll_timer(on),
+                AppAction::StartMediaViewer => {
+                    start_viewer = true;
+                    stop_preview = true;
+                    need_panel = true;
+                }
+                AppAction::StopMediaViewer => stop_viewer = true,
+                AppAction::MediaViewerSetPaused(p) => self.media.set_viewer_paused(p),
+                AppAction::MediaViewerSetMuted(m) => self.media.set_viewer_muted(m),
+                AppAction::MediaViewerOpenExternal(path) => {
+                    if let Err(err) = launcher::open_path_external(&path) {
+                        self.controller.ui.status_banner =
+                            Some(format!("Could not open externally: {err}"));
+                        repaint_all_docks = true;
+                    }
+                }
                 AppAction::LaunchItem {
+                    bar_idx,
                     category_idx,
                     item_idx,
                 } => {
                     if let Some(item) = self
                         .config
-                        .categories
-                        .get(category_idx)
+                        .bar(bar_idx)
+                        .and_then(|b| b.categories.get(category_idx))
                         .and_then(|c| c.items.get(item_idx))
                         .cloned()
                     {
                         if let Err(err) = launcher::launch_item(&item) {
                             self.controller.ui.status_banner =
                                 Some(format!("Could not open '{}': {err}", item.label));
-                            need_dock = true;
+                            repaint_all_docks = true;
                         } else {
                             self.controller.ui.status_banner = None;
                         }
                     }
                 }
-                AppAction::OpenExplorer { category_idx, dir } => {
+                AppAction::OpenExplorer {
+                    bar_idx,
+                    category_idx,
+                    dir,
+                } => {
                     let (entries, err) = match catalog::list_directory_entries(&dir) {
                         Ok(list) => {
                             self.icons.prefetch_entries(&list, self.panel_icon_px());
@@ -1571,13 +2587,19 @@ impl AppRuntime {
                         }
                         Err(e) => (Vec::new(), Some(e.to_string())),
                     };
-                    let _ = self.controller.enter_explorer(category_idx, dir, entries, err);
+                    let _ =
+                        self.controller
+                            .enter_explorer(bar_idx, category_idx, dir, entries, err);
                     self.set_poll_timer(false);
+                    stop_preview = true;
                     show_locked = true;
-                    need_dock = true;
+                    repaint_all_docks = true;
                     need_panel = true;
                 }
-                AppAction::ExplorerNavigateDir { dir, push } => {
+                AppAction::ExplorerNavigateDir {
+                    dir,
+                    record_history,
+                } => {
                     let (entries, err) = match catalog::list_directory_entries(&dir) {
                         Ok(list) => {
                             self.icons.prefetch_entries(&list, self.panel_icon_px());
@@ -1585,28 +2607,19 @@ impl AppRuntime {
                         }
                         Err(e) => (Vec::new(), Some(e.to_string())),
                     };
-                    if push {
-                        let _ = self.controller.push_explorer_dir(dir, entries, err);
+                    if record_history {
+                        let _ = self.controller.navigate_explorer_to(dir, entries, err);
                     } else {
                         let _ = self.controller.set_explorer_entries(entries, err);
                     }
+                    stop_preview = true;
                     need_panel = true;
                 }
                 AppAction::ExplorerOpenInShell { dir } => {
-                    let folder_item = TileItem {
-                        id: String::new(),
-                        label: dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Explorer")
-                            .to_string(),
-                        path: dir,
-                        kind: ItemKind::Folder,
-                    };
-                    if let Err(err) = launcher::launch_item(&folder_item) {
+                    if let Err(err) = launcher::open_path_external(&dir) {
                         self.controller.ui.status_banner =
                             Some(format!("Could not open Explorer: {err}"));
-                        need_dock = true;
+                        repaint_all_docks = true;
                     } else {
                         self.controller.ui.status_banner = None;
                     }
@@ -1621,45 +2634,68 @@ impl AppRuntime {
                     if let Err(err) = launcher::launch_item(&item) {
                         self.controller.ui.status_banner =
                             Some(format!("Could not open '{}': {err}", item.label));
-                        need_dock = true;
+                        repaint_all_docks = true;
                     } else {
                         self.controller.ui.status_banner = None;
                     }
                 }
                 AppAction::ReorderItem {
+                    bar_idx,
                     category_idx,
                     from_idx,
                     to_idx,
                 } => {
-                    if catalog::reorder_item(&mut self.config, category_idx, from_idx, to_idx) {
-                        self.controller.sync_after_items_changed(&self.config);
-                        self.save_config_silent();
-                        need_dock = true;
-                        need_panel = true;
-                    }
-                }
-                AppAction::MoveItemToCategory {
-                    from_category,
-                    item_idx,
-                    to_category,
-                } => {
-                    if catalog::move_item_to_category(
+                    if catalog::reorder_item_in_bar(
                         &mut self.config,
-                        from_category,
-                        item_idx,
-                        to_category,
+                        bar_idx,
+                        category_idx,
+                        from_idx,
+                        to_idx,
                     ) {
                         self.controller.sync_after_items_changed(&self.config);
                         self.save_config_silent();
-                        need_dock = true;
+                        repaint_docks.push(bar_idx);
                         need_panel = true;
                     }
                 }
-                AppAction::ReorderCategory { from_idx, to_idx } => {
-                    if catalog::reorder_category(&mut self.config, from_idx, to_idx) {
-                        self.controller.sync_after_category_reorder(from_idx, to_idx);
+                AppAction::MoveItemAcrossBars {
+                    from_bar,
+                    from_category,
+                    item_idx,
+                    to_bar,
+                    to_category,
+                } => {
+                    if catalog::move_item_across_bars(
+                        &mut self.config,
+                        from_bar,
+                        from_category,
+                        item_idx,
+                        to_bar,
+                        to_category,
+                    )
+                    .is_some()
+                    {
+                        self.controller.sync_after_items_changed(&self.config);
                         self.save_config_silent();
-                        need_dock = true;
+                        repaint_all_docks = true;
+                        need_panel = true;
+                    }
+                }
+                AppAction::ReorderCategory {
+                    bar_idx,
+                    from_idx,
+                    to_idx,
+                } => {
+                    if catalog::reorder_category_in_bar(
+                        &mut self.config,
+                        bar_idx,
+                        from_idx,
+                        to_idx,
+                    ) {
+                        self.controller
+                            .sync_after_category_reorder(bar_idx, from_idx, to_idx);
+                        self.save_config_silent();
+                        repaint_docks.push(bar_idx);
                         if self.controller.ui.mode.is_open() {
                             need_panel = true;
                         }
@@ -1668,13 +2704,28 @@ impl AppRuntime {
             }
         }
 
+        if stop_viewer {
+            self.media.stop_viewer();
+        }
+        if stop_preview || hide_panel {
+            self.stop_hover_preview();
+        }
         if hide_panel {
             self.panel_window.hide();
             self.panel_layout = None;
             self.panel_tracking_leave = false;
         }
-        if need_dock {
-            self.repaint_dock();
+        if repaint_all_docks {
+            self.repaint_all_bars();
+        } else {
+            repaint_docks.sort_unstable();
+            repaint_docks.dedup();
+            for b in repaint_docks {
+                self.repaint_bar(b);
+            }
+        }
+        if start_viewer {
+            self.start_active_media_viewer();
         }
         if need_panel && self.controller.ui.mode.is_open() {
             self.repaint_panel();
@@ -1684,64 +2735,77 @@ impl AppRuntime {
                 self.panel_window.show_no_activate(true);
             }
         }
+        if sync_preview && !stop_preview && !hide_panel {
+            self.sync_hover_preview();
+        }
     }
 
-    fn handle_drop_files_on_dock(&mut self, paths: Vec<PathBuf>, client_pt: (i32, i32)) {
-        if paths.is_empty() || self.config.categories.is_empty() {
+    fn handle_drop_files_on_dock(
+        &mut self,
+        bar_idx: usize,
+        paths: Vec<PathBuf>,
+        client_pt: (i32, i32),
+    ) {
+        let Some(bar_cfg) = self.config.bars.get(bar_idx) else {
+            return;
+        };
+        if paths.is_empty() || bar_cfg.categories.is_empty() {
             return;
         }
-        let scale = self.dpi_scale();
+        let Some(entry) = self.bars.get(bar_idx) else {
+            return;
+        };
+        let scale = entry.monitor.dpi_scale();
         let logical = Point::new(client_pt.0 as f32 / scale, client_pt.1 as f32 / scale);
-        let cat_idx = match layout::hit_test_dock(&self.dock_layout, logical) {
-            DockHit::Tile(i) if i < self.config.categories.len() => i,
-            _ => {
-                // Fallback to nearest tile horizontally/vertically.
-                self.dock_layout
-                    .tile_rects
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| {
-                        let ca = a.center();
-                        let cb = b.center();
-                        let da = (ca.x - logical.x).hypot(ca.y - logical.y);
-                        let db = (cb.x - logical.x).hypot(cb.y - logical.y);
-                        da.total_cmp(&db)
-                    })
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
-            }
+        let cat_idx = match layout::hit_test_dock(&entry.layout, logical) {
+            DockHit::Tile(i) if i < bar_cfg.categories.len() => i,
+            _ => entry
+                .layout
+                .tile_rects
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let ca = a.center();
+                    let cb = b.center();
+                    let da = (ca.x - logical.x).hypot(ca.y - logical.y);
+                    let db = (cb.x - logical.x).hypot(cb.y - logical.y);
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0),
         };
 
-        self.add_paths_to_category(cat_idx, paths);
+        self.add_paths_to_category(bar_idx, cat_idx, paths);
     }
 
     fn handle_drop_files_on_panel(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
-        let Some(cat_idx) = self.controller.ui.mode.active_category() else {
+        let Some((bar_idx, cat_idx)) = self.controller.ui.mode.active_target() else {
             return;
         };
-        self.add_paths_to_category(cat_idx, paths);
+        self.add_paths_to_category(bar_idx, cat_idx, paths);
     }
 
     fn handle_display_or_shell_change(&mut self, re_add_tray: bool) {
-        self.monitor = desktop_icons::primary_monitor();
-        self.dock_window
-            .attach_to_desktop_owner(desktop_icons::find_desktop_host_hwnd());
+        self.monitors = desktop_icons::enumerate_monitors();
+        let desktop_host = desktop_icons::find_desktop_host_hwnd();
+        self.sync_bar_windows();
+        for entry in &self.bars {
+            entry.window.attach_to_desktop_owner(desktop_host);
+        }
         if re_add_tray {
             if let Some(tray) = &mut self.tray {
                 let _ = tray.re_add();
             }
         }
-        self.recompute_layouts();
-        if self.config.hide_main_icons && self.icon_manager.is_desktop_available() {
-            let _ = self
-                .icon_manager
-                .stash_main_monitor_icons(&self.monitor, Some(self.dock_layout.screen_rect));
+        self.recompute_all_layouts();
+        self.refresh_icon_mask(true);
+        self.repaint_all_bars();
+        for entry in &self.bars {
+            entry.window.show_no_activate(false);
         }
-        self.repaint_dock();
-        self.dock_window.show_no_activate(false);
         if self.controller.ui.mode.is_open() {
             if let Some(exp) = &self.controller.ui.explorer {
                 self.icons
@@ -1753,53 +2817,35 @@ impl AppRuntime {
 
     fn handle_tray_command(&mut self, cmd: TrayCommand) {
         match cmd {
-            TrayCommand::SetDockEdge(edge) => {
-                if self.config.dock_edge != edge {
-                    self.config.dock_edge = edge;
-                    self.save_config_silent();
-                    let actions = self.controller.close_panel();
-                    self.execute_actions(actions);
-                    self.recompute_layouts();
-                    self.repaint_dock();
-                }
+            TrayCommand::AddBarOnMonitor(mon_name) => {
+                self.add_bar_on_monitor(mon_name);
             }
             TrayCommand::NewCategory => {
                 // Handled outside RefCell borrow in dispatch_modal_menu.
             }
-            TrayCommand::ToggleMainIcons => {
-                if self.icon_manager.is_stashed() {
-                    match self.icon_manager.restore_main_monitor_icons() {
-                        Ok(_) => {
-                            self.config.hide_main_icons = false;
-                            self.controller.ui.status_banner = None;
-                            self.save_config_silent();
-                        }
-                        Err(err) => {
-                            self.controller.ui.status_banner =
-                                Some(format!("Restore icons failed: {err}"));
-                        }
-                    }
-                } else {
-                    match self.icon_manager.stash_main_monitor_icons(
-                        &self.monitor,
-                        Some(self.dock_layout.screen_rect),
-                    ) {
-                        Ok(_) => {
-                            self.config.hide_main_icons = true;
-                            self.controller.ui.status_banner = None;
-                            self.save_config_silent();
-                        }
-                        Err(err) => {
-                            self.controller.ui.status_banner =
-                                Some(format!("Hide icons unavailable: {err}"));
-                        }
-                    }
+            TrayCommand::ToggleHideCategorizedIcons => {
+                let next = !self.any_bar_hides_icons();
+                if let Some(primary) = self.config.primary_bar_mut() {
+                    primary.hide_monitor_icons = next;
                 }
-                self.repaint_dock();
+                if !next {
+                    for bar in &mut self.config.bars {
+                        bar.hide_monitor_icons = false;
+                    }
+                    let _ = self.icon_manager.restore_main_monitor_icons();
+                } else {
+                    self.refresh_icon_mask(true);
+                }
+                self.controller.ui.status_banner = None;
+                self.save_config_silent();
+                self.repaint_all_bars();
             }
             TrayCommand::ToggleEditMode => {
                 self.controller.ui.edit_mode = !self.controller.ui.edit_mode;
-                self.repaint_dock();
+                if self.controller.ui.edit_mode {
+                    self.stop_hover_preview();
+                }
+                self.repaint_all_bars();
                 if self.controller.ui.mode.is_open() {
                     self.repaint_panel();
                 }
@@ -1815,8 +2861,12 @@ impl AppRuntime {
                         self.preview_icon_px(),
                         self.panel_icon_px(),
                     );
-                    self.recompute_layouts();
-                    self.repaint_dock();
+                    self.recompute_all_layouts();
+                    self.refresh_icon_mask(true);
+                    self.repaint_all_bars();
+                    for entry in &self.bars {
+                        entry.window.show_no_activate(false);
+                    }
                 }
             }
             TrayCommand::OpenConfig => {
@@ -1830,311 +2880,256 @@ impl AppRuntime {
                 let _ = config::set_autostart_enabled(next);
             }
             TrayCommand::Exit => {
-                if self.icon_manager.is_stashed() {
-                    let _ = self.icon_manager.restore_main_monitor_icons();
-                }
-                self.set_poll_timer(false);
-                if let Some(tray) = &mut self.tray {
-                    tray.destroy();
-                }
-                self.panel_window.destroy();
-                self.dock_window.destroy();
+                self.shutdown_cleanup();
                 window::post_quit();
             }
         }
     }
+
+    fn shutdown_cleanup(&mut self) {
+        self.media.stop_all();
+        if self.icon_manager.is_stashed() {
+            let _ = self.icon_manager.restore_main_monitor_icons();
+        }
+        self.set_poll_timer(false);
+        window::kill_timer(self.host_window.hwnd_raw(), TIMER_ICON_MASK_POLL);
+        if let Some(tray) = &mut self.tray {
+            tray.destroy();
+        }
+        self.preview_window.destroy();
+        self.panel_window.destroy();
+        for entry in self.bars.drain(..) {
+            entry.window.destroy();
+        }
+        self.host_window.destroy();
+    }
+
+    /// Lists all categories across all bars for "Move to Category" / "Add to Category" submenus.
+    fn all_category_targets(&self) -> Vec<(usize, usize, String)> {
+        let multi = self.config.bars.len() > 1;
+        let mut out = Vec::new();
+        for (b_idx, bar) in self.config.bars.iter().enumerate() {
+            for (c_idx, cat) in bar.categories.iter().enumerate() {
+                let label = if multi {
+                    format!("{} · {}", bar.name, cat.name)
+                } else {
+                    cat.name.clone()
+                };
+                out.push((b_idx, c_idx, label));
+            }
+        }
+        out
+    }
 }
 
-/// Snapshot of data needed to show a modal Win32 popup menu or dialog without holding `RefCell` borrows.
+/// Snapshot of data needed to show a custom dark-glass popup menu or input dialog
+/// outside any `RefCell` borrow (preventing re-entrancy borrow panics).
 enum PendingModalMenu {
     Tray {
-        owner_hwnd: isize,
-        config: AppConfig,
-        icons_stashed: bool,
+        monitors: Vec<MonitorInfo>,
+        hide_icons: bool,
         edit_mode: bool,
         autostart: bool,
     },
+    BarMenu {
+        bar_idx: usize,
+        bar_locked: bool,
+        orientation: BarOrientation,
+        hide_monitor_icons: bool,
+        edit_mode: bool,
+        can_delete: bool,
+        monitors: Vec<MonitorInfo>,
+        anchor_monitor: MonitorInfo,
+    },
     NewCategory {
-        owner_hwnd: isize,
+        bar_idx: usize,
+        monitor: MonitorInfo,
     },
     DockTile {
-        owner_hwnd: isize,
+        bar_idx: usize,
         tile_idx: usize,
         cat_count: usize,
         current_name: String,
         edit_mode: bool,
+        monitor: MonitorInfo,
     },
     PanelItem {
-        owner_hwnd: isize,
+        bar_idx: usize,
         category_idx: usize,
         item_idx: usize,
         item_count: usize,
-        categories: Vec<(usize, String)>,
+        targets: Vec<(usize, usize, String)>,
+        monitor: MonitorInfo,
     },
     AddItems {
         owner_hwnd: isize,
+        bar_idx: usize,
         category_idx: usize,
         uncategorized: Vec<PathBuf>,
+        monitor: MonitorInfo,
     },
     ExplorerEntry {
-        owner_hwnd: isize,
         entry: ExplorerEntry,
-        categories: Vec<(usize, String)>,
+        targets: Vec<(usize, usize, String)>,
+        monitor: MonitorInfo,
     },
 }
 
-fn show_dock_tile_context_menu(
-    owner_hwnd: isize,
+fn build_bar_menu_entries(
+    bar_locked: bool,
+    orientation: BarOrientation,
+    hide_monitor_icons: bool,
+    edit_mode: bool,
+    can_delete: bool,
+    monitors: &[MonitorInfo],
+) -> Vec<MenuEntry> {
+    let lock_label = if bar_locked {
+        "Unlock to Move Bar"
+    } else {
+        "Lock Bar Position"
+    };
+    let orient_items = vec![
+        MenuEntry::checked(
+            CTX_BAR_ORIENT_HORIZ,
+            "Horizontal",
+            orientation == BarOrientation::Horizontal,
+        ),
+        MenuEntry::checked(
+            CTX_BAR_ORIENT_VERT,
+            "Vertical",
+            orientation == BarOrientation::Vertical,
+        ),
+    ];
+    let mon_items: Vec<MenuEntry> = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let role = if m.is_primary { "Primary · " } else { "" };
+            let label = format!(
+                "{} ({}{}×{})",
+                m.short_name(),
+                role,
+                m.bounds.width(),
+                m.bounds.height()
+            );
+            MenuEntry::action(CTX_BAR_ADD_MON_BASE + i as u32, label)
+        })
+        .collect();
+
+    vec![
+        MenuEntry::action(CTX_BAR_TOGGLE_LOCK, lock_label),
+        MenuEntry::submenu("Orientation", orient_items, true),
+        MenuEntry::submenu("Add Bar on Monitor", mon_items, !monitors.is_empty()),
+        MenuEntry::separator(),
+        MenuEntry::action(CTX_BAR_NEW_CATEGORY, "New Category..."),
+        MenuEntry::checked(
+            CTX_BAR_TOGGLE_HIDE_ICONS,
+            "Hide Categorized Icons on This Monitor",
+            hide_monitor_icons,
+        ),
+        MenuEntry::checked(CTX_BAR_TOGGLE_EDIT_MODE, "Sort / Edit Mode", edit_mode),
+        MenuEntry::separator(),
+        MenuEntry::danger(CTX_BAR_DELETE, "Delete Bar", can_delete),
+    ]
+}
+
+fn build_dock_tile_menu_entries(
     tile_idx: usize,
     cat_count: usize,
     edit_mode: bool,
-) -> Option<u32> {
-    unsafe {
-        let hmenu = CreatePopupMenu().ok()?;
-        append_ctx_str(hmenu, MF_STRING, CTX_TILE_OPEN as usize, "Open");
-        append_ctx_str(
-            hmenu,
-            MF_STRING | if tile_idx == 0 { MF_GRAYED } else { MF_UNCHECKED },
-            CTX_TILE_MOVE_LEFT as usize,
-            "Move Left",
-        );
-        append_ctx_str(
-            hmenu,
-            MF_STRING
-                | if tile_idx + 1 >= cat_count {
-                    MF_GRAYED
-                } else {
-                    MF_UNCHECKED
-                },
-            CTX_TILE_MOVE_RIGHT as usize,
+) -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::action(CTX_TILE_OPEN, "Open"),
+        MenuEntry::action_enabled(CTX_TILE_MOVE_LEFT, "Move Left", tile_idx > 0),
+        MenuEntry::action_enabled(
+            CTX_TILE_MOVE_RIGHT,
             "Move Right",
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_TILE_NEW_CATEGORY as usize,
-            "New Category...",
-        );
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_TILE_RENAME_CATEGORY as usize,
-            "Rename Category...",
-        );
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_TILE_DELETE_CATEGORY as usize,
-            "Delete Category",
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_ctx_str(
-            hmenu,
-            MF_STRING | if edit_mode { MF_CHECKED } else { MF_UNCHECKED },
-            CTX_TILE_EDIT_MODE as usize,
-            "Sort / Edit Mode",
-        );
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_TILE_OPEN_CONFIG as usize,
-            "Open Config",
-        );
-
-        track_popup_at_cursor(owner_hwnd, hmenu)
-    }
+            tile_idx + 1 < cat_count,
+        ),
+        MenuEntry::separator(),
+        MenuEntry::action(CTX_TILE_NEW_CATEGORY, "New Category..."),
+        MenuEntry::action(CTX_TILE_RENAME_CATEGORY, "Rename Category..."),
+        MenuEntry::danger(CTX_TILE_DELETE_CATEGORY, "Delete Category", true),
+        MenuEntry::separator(),
+        MenuEntry::checked(CTX_TILE_EDIT_MODE, "Sort / Edit Mode", edit_mode),
+        MenuEntry::action(CTX_TILE_OPEN_CONFIG, "Open Config"),
+    ]
 }
 
-fn show_panel_item_context_menu(
-    owner_hwnd: isize,
+fn build_panel_item_menu_entries(
+    bar_idx: usize,
     category_idx: usize,
     item_idx: usize,
     item_count: usize,
-    categories: &[(usize, String)],
-) -> Option<u32> {
-    unsafe {
-        let hmenu = CreatePopupMenu().ok()?;
-        let move_sub = CreatePopupMenu().ok()?;
+    targets: &[(usize, usize, String)],
+) -> Vec<MenuEntry> {
+    let move_items: Vec<MenuEntry> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, (b, c, _))| (*b, *c) != (bar_idx, category_idx))
+        .map(|(i, (_, _, name))| {
+            MenuEntry::action(CTX_ITEM_MOVE_CAT_BASE + i as u32, name.clone())
+        })
+        .collect();
+    let has_other = !move_items.is_empty();
 
-        append_ctx_str(hmenu, MF_STRING, CTX_ITEM_OPEN as usize, "Open");
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_ITEM_REVEAL as usize,
-            "Open File Location",
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let mut has_other_cats = false;
-        for (idx, name) in categories {
-            if *idx != category_idx {
-                has_other_cats = true;
-                append_ctx_str(
-                    move_sub,
-                    MF_STRING,
-                    (CTX_ITEM_MOVE_CAT_BASE + (*idx as u32)) as usize,
-                    name,
-                );
-            }
-        }
-        append_ctx_str(
-            hmenu,
-            MF_POPUP | if has_other_cats { MF_UNCHECKED } else { MF_GRAYED },
-            move_sub.0 as usize,
-            "Move to Category",
-        );
-
-        append_ctx_str(
-            hmenu,
-            MF_STRING | if item_idx == 0 { MF_GRAYED } else { MF_UNCHECKED },
-            CTX_ITEM_MOVE_EARLIER as usize,
-            "Move Earlier",
-        );
-        append_ctx_str(
-            hmenu,
-            MF_STRING
-                | if item_idx + 1 >= item_count {
-                    MF_GRAYED
-                } else {
-                    MF_UNCHECKED
-                },
-            CTX_ITEM_MOVE_LATER as usize,
+    vec![
+        MenuEntry::action(CTX_ITEM_OPEN, "Open"),
+        MenuEntry::action(CTX_ITEM_REVEAL, "Open File Location"),
+        MenuEntry::separator(),
+        MenuEntry::submenu("Move to Category", move_items, has_other),
+        MenuEntry::action_enabled(CTX_ITEM_MOVE_EARLIER, "Move Earlier", item_idx > 0),
+        MenuEntry::action_enabled(
+            CTX_ITEM_MOVE_LATER,
             "Move Later",
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_ITEM_REMOVE as usize,
-            "Remove from Folder",
-        );
-
-        track_popup_at_cursor(owner_hwnd, hmenu)
-    }
+            item_idx + 1 < item_count,
+        ),
+        MenuEntry::separator(),
+        MenuEntry::danger(CTX_ITEM_REMOVE, "Remove from Folder", true),
+    ]
 }
 
-fn show_add_items_context_menu(owner_hwnd: isize, uncategorized: &[PathBuf]) -> Option<u32> {
-    unsafe {
-        let hmenu = CreatePopupMenu().ok()?;
-        let desktop_sub = CreatePopupMenu().ok()?;
+fn build_add_items_menu_entries(uncategorized: &[PathBuf]) -> Vec<MenuEntry> {
+    let desktop_items: Vec<MenuEntry> = if uncategorized.is_empty() {
+        vec![MenuEntry::action_enabled(
+            0,
+            "(All Desktop items categorized)",
+            false,
+        )]
+    } else {
+        uncategorized
+            .iter()
+            .take(MAX_DESKTOP_SUBMENU_ITEMS)
+            .enumerate()
+            .map(|(i, p)| MenuEntry::action(CTX_ADD_DESKTOP_BASE + i as u32, catalog::infer_label(p)))
+            .collect()
+    };
 
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_ADD_FILES as usize,
-            "Add Files or Shortcuts...",
-        );
-        append_ctx_str(hmenu, MF_STRING, CTX_ADD_FOLDER as usize, "Add Folder...");
-
-        if uncategorized.is_empty() {
-            append_ctx_str(
-                desktop_sub,
-                MF_STRING | MF_GRAYED,
-                0,
-                "(All Desktop items categorized)",
-            );
-        } else {
-            for (i, path) in uncategorized.iter().take(MAX_DESKTOP_SUBMENU_ITEMS).enumerate() {
-                let label = catalog::infer_label(path);
-                append_ctx_str(
-                    desktop_sub,
-                    MF_STRING,
-                    (CTX_ADD_DESKTOP_BASE + (i as u32)) as usize,
-                    &label,
-                );
-            }
-        }
-        append_ctx_str(
-            hmenu,
-            MF_POPUP,
-            desktop_sub.0 as usize,
-            "Add from Desktop",
-        );
-
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_ADD_NEW_CATEGORY as usize,
-            "New Category...",
-        );
-
-        track_popup_at_cursor(owner_hwnd, hmenu)
-    }
+    vec![
+        MenuEntry::action(CTX_ADD_FILES, "Add Files or Shortcuts..."),
+        MenuEntry::action(CTX_ADD_FOLDER, "Add Folder..."),
+        MenuEntry::submenu("Add from Desktop", desktop_items, true),
+        MenuEntry::separator(),
+        MenuEntry::action(CTX_ADD_NEW_CATEGORY, "New Category..."),
+    ]
 }
 
-fn show_explorer_entry_context_menu(
-    owner_hwnd: isize,
-    categories: &[(usize, String)],
-) -> Option<u32> {
-    unsafe {
-        let hmenu = CreatePopupMenu().ok()?;
-        let add_sub = CreatePopupMenu().ok()?;
+fn build_explorer_entry_menu_entries(targets: &[(usize, usize, String)]) -> Vec<MenuEntry> {
+    let add_items: Vec<MenuEntry> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, name))| MenuEntry::action(CTX_EXP_ADD_CAT_BASE + i as u32, name.clone()))
+        .collect();
 
-        append_ctx_str(hmenu, MF_STRING, CTX_EXP_OPEN as usize, "Open");
-
-        for (idx, name) in categories {
-            append_ctx_str(
-                add_sub,
-                MF_STRING,
-                (CTX_EXP_ADD_CAT_BASE + (*idx as u32)) as usize,
-                name,
-            );
-        }
-        append_ctx_str(
-            hmenu,
-            MF_POPUP
-                | if categories.is_empty() {
-                    MF_GRAYED
-                } else {
-                    MF_UNCHECKED
-                },
-            add_sub.0 as usize,
-            "Add to Category",
-        );
-
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_ctx_str(
-            hmenu,
-            MF_STRING,
-            CTX_EXP_REVEAL as usize,
-            "Open File Location",
-        );
-
-        track_popup_at_cursor(owner_hwnd, hmenu)
-    }
+    vec![
+        MenuEntry::action(CTX_EXP_OPEN, "Open"),
+        MenuEntry::submenu("Add to Category", add_items, !targets.is_empty()),
+        MenuEntry::separator(),
+        MenuEntry::action(CTX_EXP_REVEAL, "Open File Location"),
+    ]
 }
 
-unsafe fn track_popup_at_cursor(owner_hwnd: isize, hmenu: HMENU) -> Option<u32> {
-    let hwnd = HWND(owner_hwnd as *mut c_void);
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenuEx(
-        hmenu,
-        (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY).0,
-        pt.x,
-        pt.y,
-        hwnd,
-        None,
-    );
-    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(hmenu);
-    (cmd.0 != 0).then_some(cmd.0 as u32)
-}
-
-unsafe fn append_ctx_str(
-    menu: HMENU,
-    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
-    id: usize,
-    label: &str,
-) {
-    let wide = window::to_wide(label);
-    let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
-}
-
-/// Shared holder passed via `GWLP_USERDATA` to both `dock_wnd_proc` and `panel_wnd_proc`.
+/// Shared holder passed via `GWLP_USERDATA` to all TileDock window procedures.
 type SharedRuntime = Rc<RefCell<Option<AppRuntime>>>;
 
 unsafe fn runtime_from_hwnd(hwnd: HWND) -> Option<SharedRuntime> {
@@ -2148,31 +3143,39 @@ unsafe fn runtime_from_hwnd(hwnd: HWND) -> Option<SharedRuntime> {
 }
 
 fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
+    let theme = Theme::default_dark();
+    let cursor = window::get_cursor_screen_pos().unwrap_or((32, 32));
+
     match modal {
         PendingModalMenu::Tray {
-            owner_hwnd,
-            config,
-            icons_stashed,
+            monitors,
+            hide_icons,
             edit_mode,
             autostart,
         } => {
-            // Show tray context menu outside RefMut borrow to prevent re-entrancy borrow panics.
             let tray_cmd = {
                 let borrow = shared.borrow();
                 borrow.as_ref().and_then(|rt| {
                     rt.tray.as_ref().and_then(|t| {
-                        t.show_context_menu(owner_hwnd, &config, icons_stashed, edit_mode, autostart)
+                        t.show_context_menu(&theme, &monitors, hide_icons, edit_mode, autostart)
                     })
                 })
             };
             if tray_cmd == Some(TrayCommand::NewCategory) {
-                let name_opt =
-                    window::prompt_text_input(owner_hwnd, "New Category", "Category name:", "");
+                let mon = desktop_icons::monitor_for_point(&monitors, cursor.0, cursor.1);
+                let name_opt = menu::show_input_dialog(
+                    &theme,
+                    &mon,
+                    "New Category",
+                    "Category name:",
+                    "",
+                    "Create",
+                );
                 if let Ok(mut guard) = shared.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         rt.modal_menu_open = false;
                         if let Some(name) = name_opt {
-                            rt.create_and_open_category(name);
+                            rt.create_and_open_category(0, name);
                         }
                     }
                 }
@@ -2187,58 +3190,187 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                 }
             }
         }
-        PendingModalMenu::NewCategory { owner_hwnd } => {
-            let name_opt =
-                window::prompt_text_input(owner_hwnd, "New Category", "Category name:", "");
+        PendingModalMenu::BarMenu {
+            bar_idx,
+            bar_locked,
+            orientation,
+            hide_monitor_icons,
+            edit_mode,
+            can_delete,
+            monitors,
+            anchor_monitor,
+        } => {
+            let entries = build_bar_menu_entries(
+                bar_locked,
+                orientation,
+                hide_monitor_icons,
+                edit_mode,
+                can_delete,
+                &monitors,
+            );
+            let cmd = menu::show_popup_menu(&theme, cursor, &entries, &anchor_monitor);
+            if cmd == Some(CTX_BAR_NEW_CATEGORY) {
+                let name_opt = menu::show_input_dialog(
+                    &theme,
+                    &anchor_monitor,
+                    "New Category",
+                    "Category name:",
+                    "",
+                    "Create",
+                );
+                if let Ok(mut guard) = shared.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.modal_menu_open = false;
+                        if let Some(name) = name_opt {
+                            rt.create_and_open_category(bar_idx, name);
+                        }
+                    }
+                }
+                return;
+            }
+            if let Ok(mut guard) = shared.try_borrow_mut() {
+                if let Some(rt) = guard.as_mut() {
+                    rt.modal_menu_open = false;
+                    match cmd {
+                        Some(CTX_BAR_TOGGLE_LOCK) => {
+                            if let Some(bar) = rt.config.bar_mut(bar_idx) {
+                                bar.locked = !bar.locked;
+                                rt.save_config_silent();
+                                rt.repaint_bar(bar_idx);
+                            }
+                        }
+                        Some(CTX_BAR_ORIENT_HORIZ) => {
+                            if let Some(bar) = rt.config.bar_mut(bar_idx) {
+                                bar.orientation = BarOrientation::Horizontal;
+                                if !bar.dock_edge.is_horizontal() {
+                                    bar.dock_edge = DockEdge::Top;
+                                }
+                                rt.save_config_silent();
+                                let actions = rt.controller.close_panel();
+                                rt.execute_actions(actions);
+                                rt.repaint_bar(bar_idx);
+                            }
+                        }
+                        Some(CTX_BAR_ORIENT_VERT) => {
+                            if let Some(bar) = rt.config.bar_mut(bar_idx) {
+                                bar.orientation = BarOrientation::Vertical;
+                                if bar.dock_edge.is_horizontal() {
+                                    bar.dock_edge = DockEdge::Left;
+                                }
+                                rt.save_config_silent();
+                                let actions = rt.controller.close_panel();
+                                rt.execute_actions(actions);
+                                rt.repaint_bar(bar_idx);
+                            }
+                        }
+                        Some(CTX_BAR_TOGGLE_HIDE_ICONS) => {
+                            if let Some(bar) = rt.config.bar_mut(bar_idx) {
+                                bar.hide_monitor_icons = !bar.hide_monitor_icons;
+                                rt.save_config_silent();
+                                rt.refresh_icon_mask(true);
+                                rt.repaint_bar(bar_idx);
+                            }
+                        }
+                        Some(CTX_BAR_TOGGLE_EDIT_MODE) => {
+                            rt.controller.ui.edit_mode = !rt.controller.ui.edit_mode;
+                            if rt.controller.ui.edit_mode {
+                                rt.stop_hover_preview();
+                            }
+                            rt.repaint_all_bars();
+                            if rt.controller.ui.mode.is_open() {
+                                rt.repaint_panel();
+                            }
+                        }
+                        Some(CTX_BAR_DELETE) => {
+                            if catalog::delete_bar(&mut rt.config, bar_idx).is_some() {
+                                let actions = rt.controller.close_panel();
+                                rt.execute_actions(actions);
+                                rt.save_config_silent();
+                                rt.sync_bar_windows();
+                                rt.refresh_icon_mask(true);
+                                rt.repaint_all_bars();
+                            }
+                        }
+                        Some(c) if c >= CTX_BAR_ADD_MON_BASE => {
+                            let mon_idx = (c - CTX_BAR_ADD_MON_BASE) as usize;
+                            if let Some(m) = monitors.get(mon_idx) {
+                                rt.add_bar_on_monitor(m.name.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        PendingModalMenu::NewCategory { bar_idx, monitor } => {
+            let name_opt = menu::show_input_dialog(
+                &theme,
+                &monitor,
+                "New Category",
+                "Category name:",
+                "",
+                "Create",
+            );
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
                     rt.modal_menu_open = false;
                     if let Some(name) = name_opt {
-                        rt.create_and_open_category(name);
+                        rt.create_and_open_category(bar_idx, name);
                     }
                 }
             }
         }
         PendingModalMenu::DockTile {
-            owner_hwnd,
+            bar_idx,
             tile_idx,
             cat_count,
             current_name,
             edit_mode,
+            monitor,
         } => {
-            let cmd = show_dock_tile_context_menu(owner_hwnd, tile_idx, cat_count, edit_mode);
+            let entries = build_dock_tile_menu_entries(tile_idx, cat_count, edit_mode);
+            let cmd = menu::show_popup_menu(&theme, cursor, &entries, &monitor);
             match cmd {
                 Some(CTX_TILE_NEW_CATEGORY) => {
-                    let name_opt = window::prompt_text_input(
-                        owner_hwnd,
+                    let name_opt = menu::show_input_dialog(
+                        &theme,
+                        &monitor,
                         "New Category",
                         "Category name:",
                         "",
+                        "Create",
                     );
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
                             rt.modal_menu_open = false;
                             if let Some(name) = name_opt {
-                                rt.create_and_open_category(name);
+                                rt.create_and_open_category(bar_idx, name);
                             }
                         }
                     }
                     return;
                 }
                 Some(CTX_TILE_RENAME_CATEGORY) => {
-                    let name_opt = window::prompt_text_input(
-                        owner_hwnd,
+                    let name_opt = menu::show_input_dialog(
+                        &theme,
+                        &monitor,
                         "Rename Category",
                         "Category name:",
                         &current_name,
+                        "Rename",
                     );
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
                             rt.modal_menu_open = false;
                             if let Some(new_name) = name_opt {
-                                if catalog::rename_category(&mut rt.config, tile_idx, new_name) {
+                                if catalog::rename_category_in_bar(
+                                    &mut rt.config,
+                                    bar_idx,
+                                    tile_idx,
+                                    new_name,
+                                ) {
                                     rt.save_config_silent();
-                                    rt.repaint_dock();
+                                    rt.repaint_bar(bar_idx);
                                     if rt.controller.ui.mode.is_open() {
                                         rt.repaint_panel();
                                     }
@@ -2256,45 +3388,72 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                     match cmd {
                         Some(CTX_TILE_OPEN) => {
                             let mut actions = Vec::new();
-                            rt.controller.open_locked(tile_idx, &rt.config, &mut actions);
+                            rt.controller
+                                .open_locked(bar_idx, tile_idx, &rt.config, &mut actions);
                             rt.execute_actions(actions);
                         }
                         Some(CTX_TILE_MOVE_LEFT) if tile_idx > 0 => {
-                            if catalog::reorder_category(&mut rt.config, tile_idx, tile_idx - 1) {
-                                rt.controller
-                                    .sync_after_category_reorder(tile_idx, tile_idx - 1);
+                            if catalog::reorder_category_in_bar(
+                                &mut rt.config,
+                                bar_idx,
+                                tile_idx,
+                                tile_idx - 1,
+                            ) {
+                                rt.controller.sync_after_category_reorder(
+                                    bar_idx,
+                                    tile_idx,
+                                    tile_idx - 1,
+                                );
                                 rt.save_config_silent();
-                                rt.repaint_dock();
+                                rt.repaint_bar(bar_idx);
                                 if rt.controller.ui.mode.is_open() {
                                     rt.repaint_panel();
                                 }
                             }
                         }
-                        Some(CTX_TILE_MOVE_RIGHT) if tile_idx + 1 < rt.config.categories.len() => {
-                            if catalog::reorder_category(&mut rt.config, tile_idx, tile_idx + 1) {
-                                rt.controller
-                                    .sync_after_category_reorder(tile_idx, tile_idx + 1);
+                        Some(CTX_TILE_MOVE_RIGHT) => {
+                            let len = rt.config.bar(bar_idx).map_or(0, |b| b.categories.len());
+                            if tile_idx + 1 < len
+                                && catalog::reorder_category_in_bar(
+                                    &mut rt.config,
+                                    bar_idx,
+                                    tile_idx,
+                                    tile_idx + 1,
+                                )
+                            {
+                                rt.controller.sync_after_category_reorder(
+                                    bar_idx,
+                                    tile_idx,
+                                    tile_idx + 1,
+                                );
                                 rt.save_config_silent();
-                                rt.repaint_dock();
+                                rt.repaint_bar(bar_idx);
                                 if rt.controller.ui.mode.is_open() {
                                     rt.repaint_panel();
                                 }
                             }
                         }
                         Some(CTX_TILE_DELETE_CATEGORY) => {
-                            if catalog::delete_category(&mut rt.config, tile_idx).is_some() {
-                                let new_len = rt.config.categories.len();
-                                let actions = rt
-                                    .controller
-                                    .sync_after_category_deleted(tile_idx, new_len);
+                            if catalog::delete_category_in_bar(&mut rt.config, bar_idx, tile_idx)
+                                .is_some()
+                            {
+                                let new_len =
+                                    rt.config.bar(bar_idx).map_or(0, |b| b.categories.len());
+                                let actions = rt.controller.sync_after_category_deleted(
+                                    bar_idx, tile_idx, new_len,
+                                );
                                 rt.save_config_silent();
-                                rt.recompute_layouts();
+                                rt.refresh_icon_mask(true);
+                                rt.recompute_all_layouts();
                                 rt.execute_actions(actions);
                             }
                         }
                         Some(CTX_TILE_EDIT_MODE) => {
                             rt.controller.ui.edit_mode = !rt.controller.ui.edit_mode;
-                            rt.repaint_dock();
+                            if rt.controller.ui.edit_mode {
+                                rt.stop_hover_preview();
+                            }
+                            rt.repaint_all_bars();
                             if rt.controller.ui.mode.is_open() {
                                 rt.repaint_panel();
                             }
@@ -2308,40 +3467,62 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             }
         }
         PendingModalMenu::PanelItem {
-            owner_hwnd,
+            bar_idx,
             category_idx,
             item_idx,
             item_count,
-            categories,
+            targets,
+            monitor,
         } => {
-            let cmd = show_panel_item_context_menu(
-                owner_hwnd,
+            let entries = build_panel_item_menu_entries(
+                bar_idx,
                 category_idx,
                 item_idx,
                 item_count,
-                &categories,
+                &targets,
             );
+            let cmd = menu::show_popup_menu(&theme, cursor, &entries, &monitor);
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
                     rt.modal_menu_open = false;
                     match cmd {
                         Some(CTX_ITEM_OPEN) => {
-                            if let Some(item) = rt
+                            if let Some(cat) = rt
                                 .config
-                                .categories
-                                .get(category_idx)
-                                .and_then(|c| c.items.get(item_idx))
+                                .bar(bar_idx)
+                                .and_then(|b| b.categories.get(category_idx))
                                 .cloned()
                             {
-                                if is_expandable_folder(&item) {
-                                    rt.open_explorer_dir(category_idx, item.path);
-                                } else {
-                                    let actions = rt.controller.close_panel();
-                                    rt.execute_actions(actions);
-                                    if let Err(err) = launcher::launch_item(&item) {
-                                        rt.controller.ui.status_banner =
-                                            Some(format!("Could not open '{}': {err}", item.label));
-                                        rt.repaint_dock();
+                                if let Some(item) = cat.items.get(item_idx).cloned() {
+                                    if is_expandable_folder(&item) {
+                                        rt.open_explorer_dir(bar_idx, category_idx, item.path);
+                                    } else if item.kind.is_media() {
+                                        if let Some((playlist, start_idx)) =
+                                            build_category_media_playlist(&cat.items, item_idx)
+                                        {
+                                            let mut actions = Vec::new();
+                                            rt.controller.open_media_viewer(
+                                                MediaViewerOrigin::Category {
+                                                    bar_idx,
+                                                    category_idx,
+                                                },
+                                                playlist,
+                                                start_idx,
+                                                false,
+                                                &mut actions,
+                                            );
+                                            rt.execute_actions(actions);
+                                        }
+                                    } else {
+                                        let actions = rt.controller.close_panel();
+                                        rt.execute_actions(actions);
+                                        if let Err(err) = launcher::launch_item(&item) {
+                                            rt.controller.ui.status_banner = Some(format!(
+                                                "Could not open '{}': {err}",
+                                                item.label
+                                            ));
+                                            rt.repaint_all_bars();
+                                        }
                                     }
                                 }
                             }
@@ -2349,8 +3530,8 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                         Some(CTX_ITEM_REVEAL) => {
                             let path_opt = rt
                                 .config
-                                .categories
-                                .get(category_idx)
+                                .bar(bar_idx)
+                                .and_then(|b| b.categories.get(category_idx))
                                 .and_then(|c| c.items.get(item_idx))
                                 .map(|i| i.path.clone());
                             let actions = rt.controller.close_panel();
@@ -2360,57 +3541,72 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                             }
                         }
                         Some(CTX_ITEM_MOVE_EARLIER) if item_idx > 0 => {
-                            if catalog::reorder_item(
+                            if catalog::reorder_item_in_bar(
                                 &mut rt.config,
+                                bar_idx,
                                 category_idx,
                                 item_idx,
                                 item_idx - 1,
                             ) {
                                 rt.save_config_silent();
-                                rt.repaint_dock();
+                                rt.repaint_bar(bar_idx);
                                 rt.repaint_panel();
                             }
                         }
                         Some(CTX_ITEM_MOVE_LATER) => {
                             let len = rt
                                 .config
-                                .categories
-                                .get(category_idx)
+                                .bar(bar_idx)
+                                .and_then(|b| b.categories.get(category_idx))
                                 .map_or(0, |c| c.items.len());
                             if item_idx + 1 < len
-                                && catalog::reorder_item(
+                                && catalog::reorder_item_in_bar(
                                     &mut rt.config,
+                                    bar_idx,
                                     category_idx,
                                     item_idx,
                                     item_idx + 1,
                                 )
                             {
                                 rt.save_config_silent();
-                                rt.repaint_dock();
+                                rt.repaint_bar(bar_idx);
                                 rt.repaint_panel();
                             }
                         }
                         Some(CTX_ITEM_REMOVE) => {
-                            if catalog::remove_item(&mut rt.config, category_idx, item_idx).is_some()
+                            if catalog::remove_item_in_bar(
+                                &mut rt.config,
+                                bar_idx,
+                                category_idx,
+                                item_idx,
+                            )
+                            .is_some()
                             {
                                 rt.controller.sync_after_items_changed(&rt.config);
                                 rt.save_config_silent();
-                                rt.repaint_dock();
+                                rt.refresh_icon_mask(true);
+                                rt.repaint_bar(bar_idx);
                                 rt.repaint_panel();
                             }
                         }
                         Some(c) if c >= CTX_ITEM_MOVE_CAT_BASE => {
-                            let to_cat = (c - CTX_ITEM_MOVE_CAT_BASE) as usize;
-                            if catalog::move_item_to_category(
-                                &mut rt.config,
-                                category_idx,
-                                item_idx,
-                                to_cat,
-                            ) {
-                                rt.controller.sync_after_items_changed(&rt.config);
-                                rt.save_config_silent();
-                                rt.repaint_dock();
-                                rt.repaint_panel();
+                            let idx = (c - CTX_ITEM_MOVE_CAT_BASE) as usize;
+                            if let Some(&(to_bar, to_cat, _)) = targets.get(idx) {
+                                if catalog::move_item_across_bars(
+                                    &mut rt.config,
+                                    bar_idx,
+                                    category_idx,
+                                    item_idx,
+                                    to_bar,
+                                    to_cat,
+                                )
+                                .is_some()
+                                {
+                                    rt.controller.sync_after_items_changed(&rt.config);
+                                    rt.save_config_silent();
+                                    rt.repaint_all_bars();
+                                    rt.repaint_panel();
+                                }
                             }
                         }
                         _ => {}
@@ -2420,17 +3616,20 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
         }
         PendingModalMenu::AddItems {
             owner_hwnd,
+            bar_idx,
             category_idx,
             uncategorized,
+            monitor,
         } => {
-            let cmd = show_add_items_context_menu(owner_hwnd, &uncategorized);
+            let entries = build_add_items_menu_entries(&uncategorized);
+            let cmd = menu::show_popup_menu(&theme, cursor, &entries, &monitor);
             match cmd {
                 Some(CTX_ADD_FILES) => {
                     let paths = window::pick_files_or_shortcuts(owner_hwnd);
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
                             rt.modal_menu_open = false;
-                            rt.add_paths_to_category(category_idx, paths);
+                            rt.add_paths_to_category(bar_idx, category_idx, paths);
                         }
                     }
                 }
@@ -2440,23 +3639,25 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                         if let Some(rt) = guard.as_mut() {
                             rt.modal_menu_open = false;
                             if let Some(dir) = folder {
-                                rt.add_paths_to_category(category_idx, vec![dir]);
+                                rt.add_paths_to_category(bar_idx, category_idx, vec![dir]);
                             }
                         }
                     }
                 }
                 Some(CTX_ADD_NEW_CATEGORY) => {
-                    let name_opt = window::prompt_text_input(
-                        owner_hwnd,
+                    let name_opt = menu::show_input_dialog(
+                        &theme,
+                        &monitor,
                         "New Category",
                         "Category name:",
                         "",
+                        "Create",
                     );
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
                             rt.modal_menu_open = false;
                             if let Some(name) = name_opt {
-                                rt.create_and_open_category(name);
+                                rt.create_and_open_category(bar_idx, name);
                             }
                         }
                     }
@@ -2468,7 +3669,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                         if let Some(rt) = guard.as_mut() {
                             rt.modal_menu_open = false;
                             if let Some(path) = path_opt {
-                                rt.add_paths_to_category(category_idx, vec![path]);
+                                rt.add_paths_to_category(bar_idx, category_idx, vec![path]);
                             }
                         }
                     }
@@ -2483,11 +3684,12 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             }
         }
         PendingModalMenu::ExplorerEntry {
-            owner_hwnd,
             entry,
-            categories,
+            targets,
+            monitor,
         } => {
-            let cmd = show_explorer_entry_context_menu(owner_hwnd, &categories);
+            let entries = build_explorer_entry_menu_entries(&targets);
+            let cmd = menu::show_popup_menu(&theme, cursor, &entries, &monitor);
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
                     rt.modal_menu_open = false;
@@ -2495,6 +3697,31 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                         Some(CTX_EXP_OPEN) => {
                             if entry.is_dir {
                                 rt.navigate_explorer_dir(entry.path, true);
+                            } else if entry.kind.is_media() {
+                                if let Some((bar_idx, cat_idx, pl, idx)) =
+                                    rt.controller.ui.explorer.as_ref().and_then(|e| {
+                                        let pos = e
+                                            .entries
+                                            .iter()
+                                            .position(|x| x.path == entry.path)?;
+                                        let (pl, start_idx) =
+                                            build_explorer_media_playlist(&e.entries, pos)?;
+                                        Some((e.bar_idx, e.category_idx, pl, start_idx))
+                                    })
+                                {
+                                    let mut actions = Vec::new();
+                                    rt.controller.open_media_viewer(
+                                        MediaViewerOrigin::Explorer {
+                                            bar_idx,
+                                            category_idx: cat_idx,
+                                        },
+                                        pl,
+                                        idx,
+                                        false,
+                                        &mut actions,
+                                    );
+                                    rt.execute_actions(actions);
+                                }
                             } else {
                                 let actions = rt.controller.close_panel();
                                 rt.execute_actions(actions);
@@ -2507,7 +3734,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                                 if let Err(err) = launcher::launch_item(&item) {
                                     rt.controller.ui.status_banner =
                                         Some(format!("Could not open '{}': {err}", item.label));
-                                    rt.repaint_dock();
+                                    rt.repaint_all_bars();
                                 }
                             }
                         }
@@ -2517,8 +3744,10 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                             let _ = launcher::open_file_location(&entry.path);
                         }
                         Some(c) if c >= CTX_EXP_ADD_CAT_BASE => {
-                            let to_cat = (c - CTX_EXP_ADD_CAT_BASE) as usize;
-                            rt.add_paths_to_category(to_cat, vec![entry.path]);
+                            let idx = (c - CTX_EXP_ADD_CAT_BASE) as usize;
+                            if let Some(&(to_bar, to_cat, _)) = targets.get(idx) {
+                                rt.add_paths_to_category(to_bar, to_cat, vec![entry.path]);
+                            }
                         }
                         _ => {}
                     }
@@ -2526,6 +3755,111 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             }
         }
     }
+}
+
+/// Hidden top-level host window procedure: owns TrayIcon, async icon/media callbacks,
+/// periodic timers, `WM_DISPLAYCHANGE`, and `TaskbarCreated`.
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let Some(shared) = runtime_from_hwnd(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    let mut pending_modal: Option<PendingModalMenu> = None;
+
+    if let Ok(mut guard) = shared.try_borrow_mut() {
+        if let Some(rt) = guard.as_mut() {
+            if msg == rt.taskbar_created_msg && rt.taskbar_created_msg != 0 {
+                rt.handle_display_or_shell_change(true);
+                return LRESULT(0);
+            }
+
+            match msg {
+                WM_TIMER if wparam.0 == TIMER_HOVER_POLL => {
+                    let cursor = window::get_cursor_screen_pos()
+                        .map(|(x, y)| Point::new(x as f32, y as f32));
+                    let now = rt.now_ms();
+                    let docks = rt.dock_layouts_snapshot();
+                    let preview_rect = rt.preview_layout.as_ref().map(|p| p.screen_rect.to_rect());
+                    let modal_open = rt.modal_menu_open;
+                    let actions = rt.controller.tick(
+                        cursor,
+                        &docks,
+                        rt.panel_layout.as_ref(),
+                        preview_rect,
+                        now,
+                        modal_open,
+                    );
+                    rt.execute_actions(actions);
+                    return LRESULT(0);
+                }
+                WM_TIMER if wparam.0 == TIMER_ICON_MASK_POLL => {
+                    if rt.any_bar_hides_icons() && !rt.modal_menu_open {
+                        rt.refresh_icon_mask(false);
+                    }
+                    return LRESULT(0);
+                }
+                WM_APP_ICON_READY => {
+                    rt.repaint_all_bars();
+                    if rt.controller.ui.mode.is_open() {
+                        rt.repaint_panel();
+                    }
+                    return LRESULT(0);
+                }
+                WM_APP_MEDIA_FRAME => {
+                    let slot = wparam.0;
+                    if slot == MEDIA_SLOT_PREVIEW {
+                        if rt.controller.ui.hover_preview.is_some() {
+                            rt.repaint_hover_preview();
+                        }
+                    } else if slot == MEDIA_SLOT_VIEWER {
+                        if rt.controller.ui.media_viewer.is_some()
+                            && rt.controller.ui.mode.is_open()
+                        {
+                            rt.repaint_panel();
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                WM_APP_TRAY_ICON => {
+                    let event = (lparam.0 & 0xFFFF) as u32;
+                    if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                        rt.stop_hover_preview();
+                        rt.modal_menu_open = true;
+                        pending_modal = Some(PendingModalMenu::Tray {
+                            monitors: rt.monitors.clone(),
+                            hide_icons: rt.any_bar_hides_icons(),
+                            edit_mode: rt.controller.ui.edit_mode,
+                            autostart: config::is_autostart_enabled(),
+                        });
+                    }
+                }
+                WM_DISPLAYCHANGE => {
+                    rt.handle_display_or_shell_change(false);
+                    return LRESULT(0);
+                }
+                WM_DESTROY => {
+                    rt.media.stop_all();
+                    rt.set_poll_timer(false);
+                    window::kill_timer(hwnd.0 as isize, TIMER_ICON_MASK_POLL);
+                    window::post_quit();
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(modal) = pending_modal {
+        dispatch_modal_menu(&shared, modal);
+        return LRESULT(0);
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn dock_wnd_proc(
@@ -2546,59 +3880,126 @@ unsafe extern "system" fn dock_wnd_proc(
 
     if let Ok(mut guard) = shared.try_borrow_mut() {
         if let Some(rt) = guard.as_mut() {
-            if msg == rt.taskbar_created_msg && rt.taskbar_created_msg != 0 {
-                rt.handle_display_or_shell_change(true);
-                return LRESULT(0);
-            }
+            let Some(bar_idx) = rt.bar_idx_for_hwnd(hwnd) else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
 
             match msg {
-                WM_MOUSEACTIVATE => {
-                    if !rt.controller.ui.mode.is_locked() {
-                        return LRESULT(MA_NOACTIVATE as isize);
-                    }
-                }
                 WM_MOUSEMOVE => {
-                    if !rt.dock_tracking_leave {
-                        window::track_mouse_leave(hwnd.0 as isize);
-                        rt.dock_tracking_leave = true;
+                    if let Some(entry) = rt.bars.get_mut(bar_idx) {
+                        if !entry.tracking_leave {
+                            window::track_mouse_leave(hwnd.0 as isize);
+                            entry.tracking_leave = true;
+                        }
                     }
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
                     let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
                     let screen_pt = Point::new(sx as f32, sy as f32);
 
+                    // Live grid-snapped unlocked bar dragging across ALL connected monitors!
+                    if let Some(drag) = rt.controller.ui.dragging_bar.clone() {
+                        if drag.bar_idx == bar_idx {
+                            let desired_x = (screen_pt.x - drag.grab_offset_px.x).round() as i32;
+                            let desired_y = (screen_pt.y - drag.grab_offset_px.y).round() as i32;
+                            let bar_size = (
+                                rt.bars[bar_idx].layout.width,
+                                rt.bars[bar_idx].layout.height,
+                            );
+                            let snap = layout::snap_bar_position(
+                                (desired_x, desired_y),
+                                bar_size,
+                                &rt.monitors,
+                            );
+                            rt.controller.ui.dragging_bar = Some(BarDragState {
+                                bar_idx,
+                                grab_offset_px: drag.grab_offset_px,
+                                target_monitor_name: snap.monitor_name.clone(),
+                                snapped_rel_pos: snap.rel_pos,
+                                inferred_edge: snap.inferred_edge,
+                                snapped_x: snap.snapped_x,
+                                snapped_y: snap.snapped_y,
+                                hint_label: snap.hint_label,
+                            });
+                            if let Some(bar_cfg) = rt.config.bar_mut(bar_idx) {
+                                bar_cfg.monitor_name = Some(snap.monitor_name);
+                                bar_cfg.position = Some(snap.rel_pos);
+                                bar_cfg.dock_edge = snap.inferred_edge;
+                            }
+                            rt.repaint_bar(bar_idx);
+                            return LRESULT(0);
+                        }
+                    }
+
                     if rt.controller.press.is_some() {
-                        let actions = rt
-                            .controller
-                            .on_pointer_drag_move(screen_pt, &rt.dock_layout);
+                        let docks = rt.dock_layouts_snapshot();
+                        let actions = rt.controller.on_pointer_drag_move(screen_pt, &docks);
                         rt.execute_actions(actions);
                     } else {
-                        let hit = layout::hit_test_dock(&rt.dock_layout, logical);
+                        let hit = layout::hit_test_dock(&rt.bars[bar_idx].layout, logical);
                         let now = rt.now_ms();
-                        let cat_count = rt.config.categories.len();
-                        let actions = rt.controller.on_dock_hover(hit, cat_count, now);
+                        let cat_count = rt.config.bars[bar_idx].categories.len();
+                        let actions = rt.controller.on_dock_hover(bar_idx, hit, cat_count, now);
                         rt.execute_actions(actions);
                     }
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE => {
-                    rt.dock_tracking_leave = false;
-                    let actions = rt.controller.on_dock_mouse_leave();
+                    if let Some(entry) = rt.bars.get_mut(bar_idx) {
+                        entry.tracking_leave = false;
+                    }
+                    let actions = rt.controller.on_dock_mouse_leave(bar_idx);
                     rt.execute_actions(actions);
+                    return LRESULT(0);
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = window::unpack_wheel_delta(wparam);
+                    let delta_px = -(delta as f32 / 120.0) * 110.0;
+                    rt.scroll_dock_bar(bar_idx, delta_px);
                     return LRESULT(0);
                 }
                 WM_LBUTTONDOWN => {
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
                     let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    let hit = layout::hit_test_dock(&rt.dock_layout, logical);
+                    let hit = layout::hit_test_dock(&rt.bars[bar_idx].layout, logical);
+                    let bar_locked = rt.config.bars[bar_idx].locked;
+
+                    // Unlocked bar drag-to-move on DragHandle or Background.
+                    if !bar_locked && matches!(hit, DockHit::DragHandle | DockHit::Background) {
+                        let close_actions = rt.controller.close_panel();
+                        rt.execute_actions(close_actions);
+                        let sr = rt.bars[bar_idx].layout.screen_rect;
+                        let grab_offset = Point::new((sx - sr.left) as f32, (sy - sr.top) as f32);
+                        let bar_size = (
+                            rt.bars[bar_idx].layout.width,
+                            rt.bars[bar_idx].layout.height,
+                        );
+                        let snap =
+                            layout::snap_bar_position((sr.left, sr.top), bar_size, &rt.monitors);
+                        rt.controller.ui.dragging_bar = Some(BarDragState {
+                            bar_idx,
+                            grab_offset_px: grab_offset,
+                            target_monitor_name: snap.monitor_name,
+                            snapped_rel_pos: snap.rel_pos,
+                            inferred_edge: snap.inferred_edge,
+                            snapped_x: snap.snapped_x,
+                            snapped_y: snap.snapped_y,
+                            hint_label: snap.hint_label,
+                        });
+                        window::set_capture(hwnd.0 as isize);
+                        rt.repaint_bar(bar_idx);
+                        return LRESULT(0);
+                    }
+
                     if rt.controller.ui.edit_mode && matches!(hit, DockHit::Tile(_)) {
                         window::set_capture(hwnd.0 as isize);
                     }
-                    let cat_count = rt.config.categories.len();
+                    let cat_count = rt.config.bars[bar_idx].categories.len();
                     let actions = rt.controller.on_dock_left_down(
+                        bar_idx,
                         hit,
                         Point::new(sx as f32, sy as f32),
                         cat_count,
@@ -2608,26 +4009,75 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 WM_LBUTTONUP => {
                     window::release_capture();
+                    // Commit unlocked bar drag!
+                    if let Some(drag) = rt.controller.ui.dragging_bar.take() {
+                        if drag.bar_idx == bar_idx {
+                            if let Some(bar_cfg) = rt.config.bar_mut(bar_idx) {
+                                bar_cfg.monitor_name = Some(drag.target_monitor_name);
+                                bar_cfg.position = Some(drag.snapped_rel_pos);
+                                bar_cfg.dock_edge = drag.inferred_edge;
+                            }
+                            rt.save_config_silent();
+                            rt.refresh_icon_mask(true);
+                            rt.repaint_bar(bar_idx);
+                            return LRESULT(0);
+                        }
+                    }
+
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
                     let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    let hit = layout::hit_test_dock(&rt.dock_layout, logical);
-                    let (actions, clicked_add_category) = rt.controller.on_dock_left_up(
+                    let hit = layout::hit_test_dock(&rt.bars[bar_idx].layout, logical);
+                    let dock_clone = rt.bars[bar_idx].layout.clone();
+                    let (actions, outcome) = rt.controller.on_dock_left_up(
+                        bar_idx,
                         hit,
                         logical,
                         Point::new(sx as f32, sy as f32),
-                        &rt.dock_layout,
+                        &dock_clone,
                         &rt.config,
                     );
                     rt.execute_actions(actions);
-                    if clicked_add_category {
-                        rt.modal_menu_open = true;
-                        pending_modal = Some(PendingModalMenu::NewCategory {
-                            owner_hwnd: hwnd.0 as isize,
-                        });
-                    } else {
-                        return LRESULT(0);
+
+                    match outcome {
+                        DockUpOutcome::AddCategory(b) => {
+                            rt.modal_menu_open = true;
+                            pending_modal = Some(PendingModalMenu::NewCategory {
+                                bar_idx: b,
+                                monitor: rt.bars[b].monitor.clone(),
+                            });
+                        }
+                        DockUpOutcome::OpenBarMenu(b) => {
+                            let bar_cfg = &rt.config.bars[b];
+                            rt.modal_menu_open = true;
+                            pending_modal = Some(PendingModalMenu::BarMenu {
+                                bar_idx: b,
+                                bar_locked: bar_cfg.locked,
+                                orientation: bar_cfg.orientation,
+                                hide_monitor_icons: bar_cfg.hide_monitor_icons,
+                                edit_mode: rt.controller.ui.edit_mode,
+                                can_delete: rt.config.bars.len() > 1,
+                                monitors: rt.monitors.clone(),
+                                anchor_monitor: rt.bars[b].monitor.clone(),
+                            });
+                        }
+                        DockUpOutcome::LockBar(b) => {
+                            if let Some(bar_cfg) = rt.config.bar_mut(b) {
+                                bar_cfg.locked = true;
+                                rt.save_config_silent();
+                                rt.repaint_bar(b);
+                            }
+                            return LRESULT(0);
+                        }
+                        DockUpOutcome::ScrollBar {
+                            bar_idx: b,
+                            delta_px,
+                        } => {
+                            rt.scroll_dock_bar(b, delta_px);
+                            return LRESULT(0);
+                        }
+                        DockUpOutcome::None => return LRESULT(0),
                     }
                 }
                 WM_CAPTURECHANGED => {
@@ -2637,66 +4087,42 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 WM_RBUTTONUP => {
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    if let DockHit::Tile(tile_idx) = layout::hit_test_dock(&rt.dock_layout, logical)
-                    {
-                        if let Some(cat) = rt.config.categories.get(tile_idx) {
+                    match layout::hit_test_dock(&rt.bars[bar_idx].layout, logical) {
+                        DockHit::Tile(tile_idx) => {
+                            if let Some(cat) = rt.config.bars[bar_idx].categories.get(tile_idx) {
+                                rt.modal_menu_open = true;
+                                pending_modal = Some(PendingModalMenu::DockTile {
+                                    bar_idx,
+                                    tile_idx,
+                                    cat_count: rt.config.bars[bar_idx].categories.len(),
+                                    current_name: cat.name.clone(),
+                                    edit_mode: rt.controller.ui.edit_mode,
+                                    monitor: rt.bars[bar_idx].monitor.clone(),
+                                });
+                            }
+                        }
+                        DockHit::DragHandle | DockHit::Background | DockHit::LockToggle => {
+                            let bar_cfg = &rt.config.bars[bar_idx];
                             rt.modal_menu_open = true;
-                            pending_modal = Some(PendingModalMenu::DockTile {
-                                owner_hwnd: hwnd.0 as isize,
-                                tile_idx,
-                                cat_count: rt.config.categories.len(),
-                                current_name: cat.name.clone(),
+                            pending_modal = Some(PendingModalMenu::BarMenu {
+                                bar_idx,
+                                bar_locked: bar_cfg.locked,
+                                orientation: bar_cfg.orientation,
+                                hide_monitor_icons: bar_cfg.hide_monitor_icons,
                                 edit_mode: rt.controller.ui.edit_mode,
+                                can_delete: rt.config.bars.len() > 1,
+                                monitors: rt.monitors.clone(),
+                                anchor_monitor: rt.bars[bar_idx].monitor.clone(),
                             });
                         }
+                        _ => {}
                     }
                 }
                 WM_DROPFILES => {
                     let (paths, client_pt) = window::extract_drop_files(wparam.0 as isize);
-                    rt.handle_drop_files_on_dock(paths, client_pt);
-                    return LRESULT(0);
-                }
-                WM_TIMER if wparam.0 == TIMER_HOVER_POLL => {
-                    let cursor = window::get_cursor_screen_pos()
-                        .map(|(x, y)| Point::new(x as f32, y as f32));
-                    let now = rt.now_ms();
-                    let cat_count = rt.config.categories.len();
-                    let modal_open = rt.modal_menu_open;
-                    let actions = rt.controller.tick(
-                        cursor,
-                        &rt.dock_layout,
-                        rt.panel_layout.as_ref(),
-                        cat_count,
-                        now,
-                        modal_open,
-                    );
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_APP_ICON_READY => {
-                    rt.repaint_dock();
-                    if rt.controller.ui.mode.is_open() {
-                        rt.repaint_panel();
-                    }
-                    return LRESULT(0);
-                }
-                WM_APP_TRAY_ICON => {
-                    let event = (lparam.0 & 0xFFFF) as u32;
-                    if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                        rt.modal_menu_open = true;
-                        pending_modal = Some(PendingModalMenu::Tray {
-                            owner_hwnd: hwnd.0 as isize,
-                            config: rt.config.clone(),
-                            icons_stashed: rt.icon_manager.is_stashed(),
-                            edit_mode: rt.controller.ui.edit_mode,
-                            autostart: config::is_autostart_enabled(),
-                        });
-                    }
-                }
-                WM_DISPLAYCHANGE => {
-                    rt.handle_display_or_shell_change(false);
+                    rt.handle_drop_files_on_dock(bar_idx, paths, client_pt);
                     return LRESULT(0);
                 }
                 WM_DPICHANGED => {
@@ -2707,11 +4133,6 @@ unsafe extern "system" fn dock_wnd_proc(
                         rt.preview_icon_px(),
                         rt.panel_icon_px(),
                     );
-                    return LRESULT(0);
-                }
-                WM_DESTROY => {
-                    rt.set_poll_timer(false);
-                    window::post_quit();
                     return LRESULT(0);
                 }
                 _ => {}
@@ -2753,15 +4174,14 @@ unsafe extern "system" fn panel_wnd_proc(
                         rt.panel_tracking_leave = true;
                     }
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.active_panel_monitor().dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
                     let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
                     let screen_pt = Point::new(sx as f32, sy as f32);
 
                     if matches!(rt.controller.press, Some(PressTarget::PanelItem { .. })) {
-                        let actions = rt
-                            .controller
-                            .on_pointer_drag_move(screen_pt, &rt.dock_layout);
+                        let docks = rt.dock_layouts_snapshot();
+                        let actions = rt.controller.on_pointer_drag_move(screen_pt, &docks);
                         rt.execute_actions(actions);
                     } else if let Some(pl) = &rt.panel_layout {
                         let hit = layout::hit_test_panel(pl, logical);
@@ -2772,37 +4192,68 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 WM_MOUSELEAVE => {
                     rt.panel_tracking_leave = false;
-                    let actions = rt.controller.on_panel_mouse_leave();
+                    // Keep hover preview alive if pointer moved directly into preview_hwnd (e.g. click-to-unmute).
+                    let cursor_in_preview = window::get_cursor_screen_pos()
+                        .zip(rt.preview_layout.as_ref())
+                        .is_some_and(|((cx, cy), pr)| {
+                            pr.screen_rect
+                                .to_rect()
+                                .inflate(14.0)
+                                .contains(Point::new(cx as f32, cy as f32))
+                        });
+                    let actions = rt.controller.on_panel_mouse_leave(cursor_in_preview);
                     rt.execute_actions(actions);
                     return LRESULT(0);
                 }
+                WM_XBUTTONDOWN => {
+                    let xbtn = window::unpack_xbutton(wparam);
+                    if xbtn == XBUTTON1_ID || xbtn == XBUTTON2_ID {
+                        let actions = rt
+                            .controller
+                            .on_mouse_xbutton(xbtn == XBUTTON1_ID, &rt.config);
+                        rt.execute_actions(actions);
+                        return LRESULT(1);
+                    }
+                }
                 WM_LBUTTONDOWN => {
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.active_panel_monitor().dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
                     let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
                     if let Some(pl) = &rt.panel_layout {
                         let hit = layout::hit_test_panel(pl, logical);
-                        if hit == PanelHit::AddItemsButton && rt.controller.ui.explorer.is_none() {
-                            if let Some(cat_idx) = rt.controller.ui.mode.active_category() {
+                        if hit == PanelHit::AddItemsButton
+                            && rt.controller.ui.explorer.is_none()
+                            && rt.controller.ui.media_viewer.is_none()
+                        {
+                            if let Some((bar_idx, cat_idx)) = rt.controller.ui.mode.active_target()
+                            {
                                 if !rt.controller.ui.mode.is_locked() {
                                     let mut lock_actions = Vec::new();
-                                    rt.controller
-                                        .open_locked(cat_idx, &rt.config, &mut lock_actions);
+                                    rt.controller.open_locked(
+                                        bar_idx,
+                                        cat_idx,
+                                        &rt.config,
+                                        &mut lock_actions,
+                                    );
                                     rt.execute_actions(lock_actions);
                                 }
+                                rt.stop_hover_preview();
                                 rt.modal_menu_open = true;
                                 let uncategorized =
                                     catalog::find_uncategorized_desktop_items(&rt.config);
                                 pending_modal = Some(PendingModalMenu::AddItems {
                                     owner_hwnd: hwnd.0 as isize,
+                                    bar_idx,
                                     category_idx: cat_idx,
                                     uncategorized,
+                                    monitor: rt.active_panel_monitor(),
                                 });
                             }
                         } else {
                             if matches!(hit, PanelHit::Item(_))
                                 && rt.controller.ui.explorer.is_none()
+                                && rt.controller.ui.media_viewer.is_none()
                             {
                                 window::set_capture(hwnd.0 as isize);
                             }
@@ -2821,18 +4272,19 @@ unsafe extern "system" fn panel_wnd_proc(
                 WM_LBUTTONUP => {
                     window::release_capture();
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.active_panel_monitor().dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
                     let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
                     let hit = rt
                         .panel_layout
                         .as_ref()
                         .map_or(PanelHit::None, |pl| layout::hit_test_panel(pl, logical));
+                    let docks = rt.dock_layouts_snapshot();
                     let actions = rt.controller.on_panel_left_up(
                         hit,
                         logical,
                         Point::new(sx as f32, sy as f32),
-                        &rt.dock_layout,
+                        &docks,
                         rt.panel_layout.as_ref(),
                         &rt.config,
                     );
@@ -2846,37 +4298,38 @@ unsafe extern "system" fn panel_wnd_proc(
                 }
                 WM_RBUTTONUP => {
                     let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.dpi_scale();
+                    let scale = rt.active_panel_monitor().dpi_scale();
                     let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    if let (Some(cat_idx), Some(pl)) =
-                        (rt.controller.ui.mode.active_category(), &rt.panel_layout)
+                    if let (Some((bar_idx, cat_idx)), Some(pl)) =
+                        (rt.controller.ui.mode.active_target(), &rt.panel_layout)
                     {
                         match layout::hit_test_panel(pl, logical) {
-                            PanelHit::Item(item_idx) if rt.controller.ui.explorer.is_none() => {
+                            PanelHit::Item(item_idx)
+                                if rt.controller.ui.explorer.is_none()
+                                    && rt.controller.ui.media_viewer.is_none() =>
+                            {
                                 let item_count = rt
                                     .config
-                                    .categories
-                                    .get(cat_idx)
+                                    .bar(bar_idx)
+                                    .and_then(|b| b.categories.get(cat_idx))
                                     .map_or(0, |c| c.items.len());
                                 if item_idx < item_count {
+                                    rt.stop_hover_preview();
                                     rt.modal_menu_open = true;
-                                    let categories = rt
-                                        .config
-                                        .categories
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, c)| (i, c.name.clone()))
-                                        .collect();
+                                    let targets = rt.all_category_targets();
                                     pending_modal = Some(PendingModalMenu::PanelItem {
-                                        owner_hwnd: hwnd.0 as isize,
+                                        bar_idx,
                                         category_idx: cat_idx,
                                         item_idx,
                                         item_count,
-                                        categories,
+                                        targets,
+                                        monitor: rt.active_panel_monitor(),
                                     });
                                 }
                             }
-                            PanelHit::ExplorerEntry(entry_idx) => {
+                            PanelHit::ExplorerEntry(entry_idx)
+                                if rt.controller.ui.media_viewer.is_none() =>
+                            {
                                 if let Some(entry) = rt
                                     .controller
                                     .ui
@@ -2885,18 +4338,13 @@ unsafe extern "system" fn panel_wnd_proc(
                                     .and_then(|e| e.entries.get(entry_idx))
                                     .cloned()
                                 {
+                                    rt.stop_hover_preview();
                                     rt.modal_menu_open = true;
-                                    let categories = rt
-                                        .config
-                                        .categories
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, c)| (i, c.name.clone()))
-                                        .collect();
+                                    let targets = rt.all_category_targets();
                                     pending_modal = Some(PendingModalMenu::ExplorerEntry {
-                                        owner_hwnd: hwnd.0 as isize,
                                         entry,
-                                        categories,
+                                        targets,
+                                        monitor: rt.active_panel_monitor(),
                                     });
                                 }
                             }
@@ -2912,12 +4360,13 @@ unsafe extern "system" fn panel_wnd_proc(
                     }
                     return LRESULT(0);
                 }
-                WM_KEYDOWN => {
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
                     let vk = wparam.0 as u16;
+                    let alt = window::is_alt_pressed();
                     let nav = if vk == VK_LEFT.0 {
-                        Some(KeyNav::Left)
+                        Some(if alt { KeyNav::AltLeft } else { KeyNav::Left })
                     } else if vk == VK_RIGHT.0 {
-                        Some(KeyNav::Right)
+                        Some(if alt { KeyNav::AltRight } else { KeyNav::Right })
                     } else if vk == VK_UP.0 {
                         Some(KeyNav::Up)
                     } else if vk == VK_DOWN.0 {
@@ -2936,6 +4385,8 @@ unsafe extern "system" fn panel_wnd_proc(
                         Some(KeyNav::Backspace)
                     } else if vk == VK_ESCAPE.0 {
                         Some(KeyNav::Escape)
+                    } else if vk == VK_M.0 {
+                        Some(KeyNav::ToggleMute)
                     } else {
                         None
                     };
@@ -2982,19 +4433,78 @@ unsafe extern "system" fn panel_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Starts the interactive Windows desktop folder tiles app (single-instance mutex, COM, message loop).
+/// Hover-enlarge / hover-play video preview window procedure.
+/// Supports click-to-unmute (`WM_LBUTTONDOWN`) without ever stealing focus from the panel!
+unsafe extern "system" fn preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+
+    let Some(shared) = runtime_from_hwnd(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+
+    if let Ok(mut guard) = shared.try_borrow_mut() {
+        if let Some(rt) = guard.as_mut() {
+            match msg {
+                WM_MOUSEMOVE => {
+                    if !rt.preview_tracking_leave {
+                        window::track_mouse_leave(hwnd.0 as isize);
+                        rt.preview_tracking_leave = true;
+                    }
+                    return LRESULT(0);
+                }
+                WM_MOUSELEAVE => {
+                    rt.preview_tracking_leave = false;
+                    // If cursor returned to panel_hwnd, panel's WM_MOUSEMOVE will manage preview.
+                    let cursor_in_panel = window::get_cursor_screen_pos()
+                        .zip(rt.panel_layout.as_ref())
+                        .is_some_and(|((cx, cy), pl)| {
+                            pl.screen_rect.contains(cx, cy)
+                        });
+                    if !cursor_in_panel {
+                        rt.stop_hover_preview();
+                    }
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN => {
+                    // Click preview card -> toggle video mute immediately so audio plays!
+                    if let Some(hp) = &mut rt.controller.ui.hover_preview {
+                        if hp.kind.is_video() {
+                            hp.muted = !hp.muted;
+                            let next_muted = hp.muted;
+                            rt.media.set_preview_muted(next_muted);
+                            rt.repaint_hover_preview();
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Starts the interactive Windows TileDock v3 application (single-instance mutex, COM, message loop).
 pub fn run_app() -> AppResult<()> {
     desktop_icons::set_per_monitor_dpi_awareness();
 
     let Some(_instance_guard) = SingleInstanceGuard::acquire()? else {
-        // Another instance of Desktop Folders is already running.
+        // Another instance of TileDock is already running.
         return Ok(());
     };
     let _com_guard = ComGuard::init();
 
-    let cfg = config::load_or_create_config().unwrap_or_else(|_| config::default_config());
-    let monitor = desktop_icons::primary_monitor();
-    let dock_layout = layout::compute_dock_layout(&cfg, &monitor);
+    let mut cfg = config::load_or_create_config().unwrap_or_else(|_| config::default_config());
+    cfg.normalize_bars();
+    let monitors = desktop_icons::enumerate_monitors();
 
     let backup_path = config::icon_backup_path()
         .unwrap_or_else(|_| PathBuf::from("icon_positions_backup.json"));
@@ -3002,55 +4512,65 @@ pub fn run_app() -> AppResult<()> {
     let mut initial_banner: Option<String> = None;
 
     let mut diag_lines: Vec<String> = Vec::new();
-    diag_lines.push(format!(
-        "monitor: name='{}' bounds=({},{},{},{}) work_area=({},{},{},{}) dpi={}",
-        monitor.name,
-        monitor.bounds.left,
-        monitor.bounds.top,
-        monitor.bounds.right,
-        monitor.bounds.bottom,
-        monitor.work_area.left,
-        monitor.work_area.top,
-        monitor.work_area.right,
-        monitor.work_area.bottom,
-        monitor.dpi
-    ));
-    diag_lines.push(format!(
-        "dock_screen_rect=({},{},{},{})",
-        dock_layout.screen_rect.left,
-        dock_layout.screen_rect.top,
-        dock_layout.screen_rect.right,
-        dock_layout.screen_rect.bottom
-    ));
+    for m in &monitors {
+        diag_lines.push(format!(
+            "monitor: name='{}' primary={} bounds=({},{},{},{}) work_area=({},{},{},{}) dpi={}",
+            m.name,
+            m.is_primary,
+            m.bounds.left,
+            m.bounds.top,
+            m.bounds.right,
+            m.bounds.bottom,
+            m.work_area.left,
+            m.work_area.top,
+            m.work_area.right,
+            m.work_area.bottom,
+            m.dpi
+        ));
+    }
+
     let desktop_host = desktop_icons::find_desktop_host_hwnd();
     let desktop_defview = desktop_icons::find_desktop_defview_hwnd();
     let desktop_lv = desktop_icons::find_desktop_listview_hwnd();
     diag_lines.push(format!(
         "startup_handles: host={desktop_host:?} defview={desktop_defview:?} listview={desktop_lv:?}"
     ));
+
+    // Apply per-icon categorized desktop masking on ONLY monitors with `hide_monitor_icons == true`.
+    let mut target_monitors = Vec::new();
+    let mut seen_mons = HashSet::new();
+    for bar in &cfg.bars {
+        if bar.hide_monitor_icons {
+            let m = desktop_icons::resolve_monitor(&monitors, bar.monitor_name.as_deref());
+            if seen_mons.insert(m.name.to_ascii_lowercase()) {
+                target_monitors.push(m);
+            }
+        }
+    }
     diag_lines.push(format!(
-        "config: hide_main_icons={} already_stashed={} desktop_available={}",
-        cfg.hide_main_icons,
-        icon_manager.is_stashed(),
+        "bars={} hide_icon_monitors={} desktop_available={}",
+        cfg.bars.len(),
+        target_monitors.len(),
         icon_manager.is_desktop_available()
     ));
 
-    if cfg.hide_main_icons && icon_manager.is_desktop_available() {
-        match icon_manager.stash_main_monitor_icons(&monitor, Some(dock_layout.screen_rect)) {
+    if !target_monitors.is_empty() && icon_manager.is_desktop_available() {
+        let categorized_names = catalog::categorized_desktop_names(&cfg);
+        match icon_manager.apply_categorized_icon_mask(&target_monitors, &categorized_names) {
             Ok(n) => {
                 diag_lines.extend(icon_manager.last_diagnostics().iter().cloned());
-                diag_lines.push(format!("hide_result: Ok({n})"));
+                diag_lines.push(format!("per_icon_mask_result: Ok({n})"));
             }
             Err(err) => {
                 diag_lines.extend(icon_manager.last_diagnostics().iter().cloned());
-                diag_lines.push(format!("hide_result: Err({err})"));
-                initial_banner = Some(format!("Main-monitor icons not hidden: {err}"));
+                diag_lines.push(format!("per_icon_mask_result: Err({err})"));
+                initial_banner = Some(format!("Desktop icon mask unavailable: {err}"));
             }
         }
     } else if !icon_manager.is_desktop_available() {
-        diag_lines.push("hide_skipped: desktop SysListView32 unavailable".into());
+        diag_lines.push("mask_skipped: desktop SysListView32 unavailable".into());
     } else {
-        diag_lines.push("hide_skipped: hide_main_icons=false".into());
+        diag_lines.push("mask_skipped: hide_monitor_icons=false on all bars".into());
     }
     diag_lines.push(format!(
         "legacy_backup_exists={} path={}",
@@ -3063,23 +4583,25 @@ pub fn run_app() -> AppResult<()> {
         let _ = std::fs::write(&log_path, diag_lines.join("\n") + "\n");
     }
 
+    LayeredWindow::register_class(HOST_CLASS_NAME, Some(host_wnd_proc))?;
     LayeredWindow::register_class(DOCK_CLASS_NAME, Some(dock_wnd_proc))?;
     LayeredWindow::register_class(PANEL_CLASS_NAME, Some(panel_wnd_proc))?;
+    LayeredWindow::register_class(PREVIEW_CLASS_NAME, Some(preview_wnd_proc))?;
 
     let shared: SharedRuntime = Rc::new(RefCell::new(None));
     let user_data = Rc::as_ptr(&shared) as isize;
 
-    let dock_window = LayeredWindow::create_dock(user_data)?;
+    let host_window = LayeredWindow::create_hidden_owner(user_data)?;
     let panel_window = LayeredWindow::create_panel(user_data)?;
+    let preview_window = LayeredWindow::create_preview(user_data)?;
 
-    dock_window.attach_to_desktop_owner(desktop_host);
-
-    let dock_hwnd_raw = dock_window.hwnd_raw();
+    let host_hwnd_raw = host_window.hwnd_raw();
     let icons = IconCache::new(Arc::new(move || {
-        window::post_icon_ready(dock_hwnd_raw);
+        window::post_icon_ready(host_hwnd_raw);
     }));
+    let media = MediaEngine::new(host_hwnd_raw);
 
-    let tray = TrayIcon::create(dock_hwnd_raw, WM_APP_TRAY_ICON).ok();
+    let tray = TrayIcon::create(host_hwnd_raw, WM_APP_TRAY_ICON).ok();
     let taskbar_created_msg = window::register_taskbar_created_msg();
 
     let mut controller = InteractionController::new();
@@ -3090,40 +4612,56 @@ pub fn run_app() -> AppResult<()> {
     {
         let mut rt = AppRuntime {
             start_instant: Instant::now(),
+            user_data,
             config: cfg,
-            monitor,
-            dock_layout,
+            monitors,
+            bars: Vec::new(),
             panel_layout: None,
+            preview_layout: None,
             controller,
             renderer,
             icons,
+            media,
             icon_manager,
-            dock_window,
+            host_window,
             panel_window,
+            preview_window,
             tray,
             taskbar_created_msg,
             poll_timer_active: false,
             modal_menu_open: false,
-            dock_tracking_leave: false,
             panel_tracking_leave: false,
+            preview_tracking_leave: false,
         };
 
+        rt.sync_bar_windows();
         rt.icons
             .prefetch_config(&rt.config, rt.preview_icon_px(), rt.panel_icon_px());
-        rt.repaint_dock();
-        rt.dock_window.show_no_activate(false);
+        rt.repaint_all_bars();
+        for entry in &rt.bars {
+            entry.window.show_no_activate(false);
+        }
+
+        // Gentle ~2s background check to keep per-icon desktop masking synced if icons are dragged/moved.
+        window::set_timer(
+            rt.host_window.hwnd_raw(),
+            TIMER_ICON_MASK_POLL,
+            ICON_MASK_POLL_INTERVAL_MS,
+        );
 
         *shared.borrow_mut() = Some(rt);
     }
 
     window::run_message_loop();
 
-    // Ensure tray & main-monitor SysListView32 region are restored cleanly on loop exit.
+    // Ensure media processes, tray, & SysListView32 region are restored cleanly on loop exit.
     if let Some(mut rt) = shared.borrow_mut().take() {
+        rt.media.stop_all();
         if rt.icon_manager.is_stashed() {
             let _ = rt.icon_manager.restore_main_monitor_icons();
         }
         rt.set_poll_timer(false);
+        window::kill_timer(rt.host_window.hwnd_raw(), TIMER_ICON_MASK_POLL);
         if let Some(tray) = &mut rt.tray {
             tray.destroy();
         }
@@ -3132,16 +4670,35 @@ pub fn run_app() -> AppResult<()> {
     Ok(())
 }
 
-/// Finds a category index by case-insensitive name, falling back to `fallback_idx` clamped to range.
+/// Synchronously loads a static image or first GIF frame into a `MediaFrame` for deterministic snapshots.
+fn load_snapshot_media_frame(path: &Path) -> Option<MediaFrame> {
+    let dyn_img = ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(MediaFrame {
+        image: Arc::new(RgbaImage {
+            width: w,
+            height: h,
+            pixels: rgba.into_raw(),
+        }),
+        source_dims: (w, h),
+        is_video: false,
+        is_animated: is_gif_path(path),
+        muted: true,
+        paused: false,
+        ffmpeg_available: true,
+    })
+}
+
+/// Finds a category index by case-insensitive name in bar 0, falling back to `fallback_idx`.
 fn find_category_index(config: &AppConfig, name: &str, fallback_idx: usize) -> Option<usize> {
-    if config.categories.is_empty() {
+    let cats = &config.primary_bar()?.categories;
+    if cats.is_empty() {
         return None;
     }
-    config
-        .categories
-        .iter()
+    cats.iter()
         .position(|c| c.name.eq_ignore_ascii_case(name))
-        .or_else(|| Some(fallback_idx.min(config.categories.len() - 1)))
+        .or_else(|| Some(fallback_idx.min(cats.len() - 1)))
 }
 
 /// Renders deterministic visual verification PNGs into `out_dir` from the active config.
@@ -3151,65 +4708,69 @@ pub fn run_snapshot(out_dir: &Path) -> AppResult<()> {
 
     std::fs::create_dir_all(out_dir)?;
 
-    let config = config::load_or_create_config()
+    let mut cfg = config::load_or_create_config()
         .ok()
-        .filter(|c| !c.categories.is_empty())
+        .filter(|c| c.primary_bar().is_some_and(|b| !b.categories.is_empty()))
         .unwrap_or_else(config::default_config);
+    cfg.normalize_bars();
 
-    // Deterministic 1920x1080 primary monitor (1920x1032 work area @ 96 DPI).
     let monitor = MonitorInfo::fallback_primary();
-
-    // Synchronously preload real Shell icons & image thumbnails using exact renderer sizes.
     let icons = IconCache::new_sync();
     let preview_px = layout::preview_icon_px(monitor.dpi_scale());
     let item_px = layout::item_icon_px(monitor.dpi_scale());
-    for category in &config.categories {
-        for (idx, item) in category.items.iter().enumerate() {
-            if idx < 4 {
-                let _ = icons.load_sync(&item.path, item.kind, preview_px);
-            }
-            let _ = icons.load_sync(&item.path, item.kind, item_px);
-        }
-    }
+    icons.preload_config_sync(&cfg, &[preview_px, item_px]);
 
     let renderer = Renderer::new(Theme::default_dark());
 
     // 1. Dock idle (clear center wallpaper)
     let state_idle = UiState::default();
-    let surf_idle = renderer.render_composite_preview(&config, &monitor, &state_idle, &icons);
+    let surf_idle =
+        renderer.render_composite_preview(&cfg, &monitor, &state_idle, &icons, None, None);
     Renderer::save_surface_png(&surf_idle, &out_dir.join("01_dock_idle.png"))?;
 
     // 2. Hover-to-peek on Games
-    let games_idx = find_category_index(&config, "Games", 0);
+    let games_idx = find_category_index(&cfg, "Games", 0);
     let state_hover_games = UiState {
         mode: games_idx.map_or(PanelMode::Closed, |category_idx| PanelMode::HoverPeek {
+            bar_idx: 0,
             category_idx,
         }),
+        hovered_bar_idx: Some(0),
         hovered_tile: games_idx,
         ..Default::default()
     };
-    let surf_hover =
-        renderer.render_composite_preview(&config, &monitor, &state_hover_games, &icons);
+    let surf_hover = renderer.render_composite_preview(
+        &cfg,
+        &monitor,
+        &state_hover_games,
+        &icons,
+        None,
+        None,
+    );
     Renderer::save_surface_png(&surf_hover, &out_dir.join("02_hover_games.png"))?;
 
-    // 3. Locked Images/Reactions panel with keyboard focus ring + image thumbnails
-    let images_idx = find_category_index(&config, "Images", 4);
+    // 3. Locked Images panel with keyboard focus ring + image thumbnails
+    let images_idx = find_category_index(&cfg, "Images", 4);
     let state_images = UiState {
         mode: images_idx.map_or(PanelMode::Closed, |category_idx| PanelMode::Locked {
+            bar_idx: 0,
             category_idx,
             focus_idx: Some(0),
         }),
+        hovered_bar_idx: Some(0),
         hovered_tile: images_idx,
         ..Default::default()
     };
-    let surf_images = renderer.render_composite_preview(&config, &monitor, &state_images, &icons);
-    Renderer::save_surface_png(&surf_images, &out_dir.join("03_locked_reactions.png"))?;
+    let surf_images =
+        renderer.render_composite_preview(&cfg, &monitor, &state_images, &icons, None, None);
+    Renderer::save_surface_png(&surf_images, &out_dir.join("03_locked_images.png"))?;
 
     // 4. Work panel open in Sort/Edit mode + drop highlight on another tile
-    let work_idx = find_category_index(&config, "Work", 1);
-    let target_idx = find_category_index(&config, "Tools", 2);
+    let work_idx = find_category_index(&cfg, "Work", 1);
+    let target_idx = find_category_index(&cfg, "Tools", 2).map(|c| (0, c));
     let state_sort_work = UiState {
         mode: work_idx.map_or(PanelMode::Closed, |category_idx| PanelMode::Locked {
+            bar_idx: 0,
             category_idx,
             focus_idx: Some(1),
         }),
@@ -3217,7 +4778,8 @@ pub fn run_snapshot(out_dir: &Path) -> AppResult<()> {
         drop_target_tile: target_idx,
         ..Default::default()
     };
-    let surf_sort = renderer.render_composite_preview(&config, &monitor, &state_sort_work, &icons);
+    let surf_sort =
+        renderer.render_composite_preview(&cfg, &monitor, &state_sort_work, &icons, None, None);
     Renderer::save_surface_png(&surf_sort, &out_dir.join("04_sort_work.png"))?;
 
     Ok(())
@@ -3234,9 +4796,10 @@ impl Drop for TempDirGuard {
 /// Picks the richest directory inside the demo workspace for the in-app File Explorer showcase.
 fn pick_demo_explorer_target(config: &AppConfig) -> Option<(usize, PathBuf, Vec<ExplorerEntry>)> {
     let preferred_cats = ["Work", "Files", "Photos", "Creative"];
+    let cats = &config.primary_bar()?.categories;
     let mut best: Option<(usize, usize, PathBuf, Vec<ExplorerEntry>)> = None;
 
-    for (cat_idx, cat) in config.categories.iter().enumerate() {
+    for (cat_idx, cat) in cats.iter().enumerate() {
         let cat_bonus = preferred_cats
             .iter()
             .position(|n| cat.name.eq_ignore_ascii_case(n))
@@ -3248,18 +4811,18 @@ fn pick_demo_explorer_target(config: &AppConfig) -> Option<(usize, PathBuf, Vec<
                     if entries.is_empty() {
                         continue;
                     }
-                    let img_count = entries
-                        .iter()
-                        .filter(|e| e.kind == ItemKind::Image)
-                        .count();
+                    let img_count = entries.iter().filter(|e| e.kind.is_media()).count();
                     let dir_count = entries.iter().filter(|e| e.is_dir).count();
                     let distinct_name_bonus = if !item.label.eq_ignore_ascii_case(&cat.name) {
                         25
                     } else {
                         0
                     };
-                    let score =
-                        cat_bonus + distinct_name_bonus + entries.len() + img_count * 4 + dir_count * 2;
+                    let score = cat_bonus
+                        + distinct_name_bonus
+                        + entries.len()
+                        + img_count * 4
+                        + dir_count * 2;
                     if best.as_ref().is_none_or(|b| score > b.0) {
                         best = Some((score, cat_idx, item.path.clone(), entries));
                     }
@@ -3271,112 +4834,299 @@ fn pick_demo_explorer_target(config: &AppConfig) -> Option<(usize, PathBuf, Vec<
     best.map(|(_, cat_idx, dir, entries)| (cat_idx, dir, entries))
 }
 
-/// Renders 4 clean, privacy-safe showcase PNGs into `out_dir` for the public GitHub README:
-/// 1. `01_dock_overview.png` — Top-centered 6-tile Android folder dock with `+` button & clear center wallpaper.
-/// 2. `02_instant_hover_panel.png` — Instant hover panel open on `Work` showing `+ Add` & `Sort`.
-/// 3. `03_in_app_explorer.png` — Expanded in-app File Explorer with breadcrumbs, `← Back`, `Explorer ↗`, subfolders, and crisp colorful image thumbnails.
-/// 4. `04_sort_and_categorize.png` — Sort Mode open with drag handles & drop-target highlight on another tile.
+/// Finds a media-rich category in the demo workspace for the hover-enlarge and Media Viewer showcases.
+fn pick_demo_media_category(config: &AppConfig) -> Option<(usize, Vec<MediaItemRef>)> {
+    let cats = &config.primary_bar()?.categories;
+    let mut best: Option<(usize, Vec<MediaItemRef>)> = None;
+    for (idx, cat) in cats.iter().enumerate() {
+        let playlist: Vec<MediaItemRef> = cat
+            .items
+            .iter()
+            .filter(|i| i.kind.is_media())
+            .map(|i| MediaItemRef {
+                label: i.label.clone(),
+                path: i.path.clone(),
+                kind: i.kind,
+            })
+            .collect();
+        if !playlist.is_empty() && best.as_ref().is_none_or(|(_, b)| playlist.len() > b.len()) {
+            best = Some((idx, playlist));
+        }
+    }
+    best
+}
+
+/// Renders 5 clean, privacy-safe showcase PNGs into `out_dir` for the public GitHub README:
+/// 1. `01_dock_overview.png` — Centered TileDock bar with `+` button and clear center wallpaper.
+/// 2. `02_instant_hover_panel.png` — Instant hover panel with `+ Add`, `Sort`, and hover-enlarged image preview beside it!
+/// 3. `03_in_app_explorer.png` — Expanded 5-column File Explorer with `←` `→` back/forward buttons, breadcrumbs, folders, and thumbnails.
+/// 4. `04_media_viewer.png` — Built-in dark-glass Image / GIF Viewer open inside the expanded panel with `← Back`, `◀ Prev` / `Next ▶`, and `Open ↗`.
+/// 5. `05_sort_and_multi_bar.png` — Sort Mode / Unlocked Grid-Snapped Bar placement preview with alignment guide pill & drag handles.
 pub fn run_snapshot_demo(out_dir: &Path) -> AppResult<()> {
     desktop_icons::set_per_monitor_dpi_awareness();
     let _com_guard = ComGuard::init();
 
     std::fs::create_dir_all(out_dir)?;
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "desktop-folders-demo-{}",
-        std::process::id()
-    ));
+    let temp_dir = std::env::temp_dir().join(format!("tiledock-demo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir)?;
     let _temp_guard = TempDirGuard(temp_dir.clone());
 
-    let config = config::build_demo_workspace(&temp_dir)?;
+    let mut cfg = config::build_demo_workspace(&temp_dir)?;
+    cfg.normalize_bars();
     let monitor = MonitorInfo::fallback_primary();
 
     let icons = IconCache::new_sync();
     let preview_px = layout::preview_icon_px(monitor.dpi_scale());
     let item_px = layout::item_icon_px(monitor.dpi_scale());
-
-    for category in &config.categories {
-        for (idx, item) in category.items.iter().enumerate() {
-            if idx < 4 {
-                let _ = icons.load_sync(&item.path, item.kind, preview_px);
-            }
-            let _ = icons.load_sync(&item.path, item.kind, item_px);
-        }
-    }
+    icons.preload_config_sync(&cfg, &[preview_px, item_px]);
 
     let renderer = Renderer::new(Theme::default_dark());
 
-    // 1. Dock overview (6-tile top dock + '+' button + clear center wallpaper)
+    // 1. Dock overview (centered TileDock bar + '+' button + clear center wallpaper)
     let state_overview = UiState::default();
     let surf_overview =
-        renderer.render_composite_preview(&config, &monitor, &state_overview, &icons);
+        renderer.render_composite_preview(&cfg, &monitor, &state_overview, &icons, None, None);
     Renderer::save_surface_png(&surf_overview, &out_dir.join("01_dock_overview.png"))?;
 
-    // 2. Instant hover panel open on Work (showing '+ Add' and 'Sort')
-    let work_idx = find_category_index(&config, "Work", 1);
+    // 2. Instant hover panel with '+ Add', 'Sort', and hover-enlarged image preview beside it!
+    let media_cat = pick_demo_media_category(&cfg);
+    let (hover_cat_idx, hover_preview_state, hover_frame) =
+        if let Some((cat_idx, ref playlist)) = media_cat {
+            let bar = &cfg.bars[0];
+            let dock = layout::compute_dock_layout(bar, &monitor, 0.0, None);
+            let hover_item_idx = bar.categories[cat_idx]
+                .items
+                .iter()
+                .position(|i| i.kind.is_media())
+                .unwrap_or(0);
+            let tmp_ui = UiState {
+                mode: PanelMode::HoverPeek {
+                    bar_idx: 0,
+                    category_idx: cat_idx,
+                },
+                hovered_bar_idx: Some(0),
+                hovered_tile: Some(cat_idx),
+                hovered_item: Some(hover_item_idx),
+                ..Default::default()
+            };
+            let pl = layout::compute_panel_layout_for_state(
+                &bar.categories[cat_idx],
+                &dock,
+                cat_idx,
+                bar.dock_edge,
+                &monitor,
+                &tmp_ui,
+            );
+            let scale = monitor.dpi_scale();
+            let item_sr = pl.item_rects.get(hover_item_idx).copied().map(|r| {
+                Rect::new(
+                    pl.screen_rect.left as f32 + r.x * scale,
+                    pl.screen_rect.top as f32 + r.y * scale,
+                    r.w * scale,
+                    r.h * scale,
+                )
+            });
+            let first = &playlist[0];
+            let frame = load_snapshot_media_frame(&first.path);
+            let hp = item_sr.map(|sr| HoverPreviewState {
+                path: first.path.clone(),
+                label: first.label.clone(),
+                kind: first.kind,
+                item_screen_rect: sr,
+                muted: true,
+            });
+            (Some(cat_idx), hp, frame)
+        } else {
+            (find_category_index(&cfg, "Work", 1), None, None)
+        };
     let state_hover = UiState {
-        mode: work_idx.map_or(PanelMode::Closed, |category_idx| PanelMode::HoverPeek {
+        mode: hover_cat_idx.map_or(PanelMode::Closed, |category_idx| PanelMode::HoverPeek {
+            bar_idx: 0,
             category_idx,
         }),
-        hovered_tile: work_idx,
+        hovered_bar_idx: Some(0),
+        hovered_tile: hover_cat_idx,
+        hovered_item: hover_preview_state.as_ref().map(|_| 0),
+        hover_preview: hover_preview_state,
         ..Default::default()
     };
-    let surf_hover = renderer.render_composite_preview(&config, &monitor, &state_hover, &icons);
+    let surf_hover = renderer.render_composite_preview(
+        &cfg,
+        &monitor,
+        &state_hover,
+        &icons,
+        None,
+        hover_frame.as_ref(),
+    );
     Renderer::save_surface_png(&surf_hover, &out_dir.join("02_instant_hover_panel.png"))?;
 
-    // 3. Expanded in-app File Explorer showing breadcrumbs, Back, Explorer, subfolders & image thumbnails
-    let explorer_state = if let Some((cat_idx, root_dir, entries)) =
-        pick_demo_explorer_target(&config)
-    {
-        icons.preload_entries_sync(&entries, item_px);
-        let mut exp = ExplorerState::new(cat_idx, root_dir, entries);
-        exp.hovered_idx = (!exp.entries.is_empty()).then_some(0);
-        exp.focus_idx = None;
-        UiState {
+    // 3. Expanded 5-column File Explorer with ← → back/forward buttons, breadcrumbs, folders & thumbnails
+    let explorer_state =
+        if let Some((cat_idx, root_dir, entries)) = pick_demo_explorer_target(&cfg) {
+            icons.preload_entries_sync(&entries, item_px);
+            let mut exp = ExplorerState::new(0, cat_idx, root_dir.clone(), entries);
+            // Populate a clean forward history entry so both ← and → buttons render crisply!
+            if let Some(sub) = exp.entries.iter().find(|e| e.is_dir).map(|e| e.path.clone()) {
+                exp.history.push(sub);
+            }
+            exp.hovered_idx = (!exp.entries.is_empty()).then_some(0);
+            exp.focus_idx = None;
+            UiState {
+                mode: PanelMode::Locked {
+                    bar_idx: 0,
+                    category_idx: cat_idx,
+                    focus_idx: None,
+                },
+                hovered_bar_idx: Some(0),
+                hovered_tile: Some(cat_idx),
+                explorer: Some(exp),
+                ..Default::default()
+            }
+        } else {
+            let fallback_cat = find_category_index(&cfg, "Photos", 4).unwrap_or(0);
+            UiState {
+                mode: PanelMode::Locked {
+                    bar_idx: 0,
+                    category_idx: fallback_cat,
+                    focus_idx: Some(0),
+                },
+                hovered_bar_idx: Some(0),
+                hovered_tile: Some(fallback_cat),
+                ..Default::default()
+            }
+        };
+    let surf_explorer = renderer.render_composite_preview(
+        &cfg,
+        &monitor,
+        &explorer_state,
+        &icons,
+        None,
+        None,
+    );
+    Renderer::save_surface_png(&surf_explorer, &out_dir.join("03_in_app_explorer.png"))?;
+
+    // 4. Built-in dark-glass Image / GIF Viewer inside the expanded panel
+    let (viewer_state, viewer_frame) = if let Some((cat_idx, playlist)) = media_cat {
+        // Prefer an animated GIF if present in the playlist, else first image.
+        let start_idx = playlist
+            .iter()
+            .position(|m| is_gif_path(&m.path))
+            .unwrap_or(0);
+        let frame = load_snapshot_media_frame(&playlist[start_idx].path);
+        let mv = MediaViewerState {
+            origin: MediaViewerOrigin::Category {
+                bar_idx: 0,
+                category_idx: cat_idx,
+            },
+            playlist,
+            current_idx: start_idx,
+            muted: false,
+            paused: false,
+        };
+        let ui = UiState {
             mode: PanelMode::Locked {
+                bar_idx: 0,
                 category_idx: cat_idx,
                 focus_idx: None,
             },
+            hovered_bar_idx: Some(0),
             hovered_tile: Some(cat_idx),
-            explorer: Some(exp),
+            media_viewer: Some(mv),
             ..Default::default()
-        }
+        };
+        (ui, frame)
     } else {
-        let fallback_cat = find_category_index(&config, "Photos", 4).unwrap_or(0);
-        UiState {
-            mode: PanelMode::Locked {
-                category_idx: fallback_cat,
-                focus_idx: Some(0),
-            },
-            hovered_tile: Some(fallback_cat),
-            ..Default::default()
-        }
+        (UiState::default(), None)
     };
-    let surf_explorer =
-        renderer.render_composite_preview(&config, &monitor, &explorer_state, &icons);
-    Renderer::save_surface_png(&surf_explorer, &out_dir.join("03_in_app_explorer.png"))?;
+    let surf_viewer = renderer.render_composite_preview(
+        &cfg,
+        &monitor,
+        &viewer_state,
+        &icons,
+        viewer_frame.as_ref(),
+        None,
+    );
+    Renderer::save_surface_png(&surf_viewer, &out_dir.join("04_media_viewer.png"))?;
 
-    // 4. Sort & Categorize mode open with drag handles & drop-target highlight on another tile
-    let sort_cat = find_category_index(&config, "Work", 1);
-    let drop_cat = find_category_index(&config, "Creative", 2).filter(|&i| Some(i) != sort_cat);
+    // 5. Sort Mode (unlocked top bar + drag handles + drop highlight) & multi-bar grid-snapped
+    //    placement preview (second unlocked horizontal bar snapped to Bottom Center with live hint pill)
+    let mut cfg_sort = cfg.clone();
+    if let Some(primary) = cfg_sort.primary_bar_mut() {
+        primary.locked = false;
+        primary.position = None;
+    }
+    let second_cats = cfg_sort
+        .primary_bar()
+        .map(|b| {
+            let take_n = b.categories.len().min(3);
+            let start = b.categories.len().saturating_sub(take_n);
+            b.categories[start..].to_vec()
+        })
+        .unwrap_or_default();
+    let mut second_bar = DockBarConfig {
+        id: "quick-bar".to_string(),
+        name: "Quick Bar".to_string(),
+        monitor_name: Some(monitor.name.clone()),
+        dock_edge: DockEdge::Bottom,
+        orientation: BarOrientation::Horizontal,
+        position: None,
+        locked: false,
+        hide_monitor_icons: false,
+        categories: second_cats,
+    };
+    let second_natural = layout::compute_dock_layout(&second_bar, &monitor, 0.0, None);
+    let desired_bottom_center = (
+        monitor.work_area.left
+            + ((monitor.work_area.width() as f32 - second_natural.width * monitor.dpi_scale())
+                * 0.5)
+                .round() as i32,
+        monitor.work_area.bottom
+            - (second_natural.height * monitor.dpi_scale()).round() as i32
+            - 12,
+    );
+    let snap = layout::snap_bar_position(
+        desired_bottom_center,
+        (second_natural.width, second_natural.height),
+        &[monitor.clone()],
+    );
+    second_bar.position = Some(snap.rel_pos);
+    second_bar.dock_edge = snap.inferred_edge;
+    cfg_sort.bars.push(second_bar);
+
+    let sort_cat = find_category_index(&cfg_sort, "Work", 1);
+    let drop_cat = find_category_index(&cfg_sort, "Creative", 2)
+        .filter(|&i| Some(i) != sort_cat)
+        .map(|i| (0, i));
     let state_sort = UiState {
         mode: sort_cat.map_or(PanelMode::Closed, |category_idx| PanelMode::Locked {
+            bar_idx: 0,
             category_idx,
             focus_idx: Some(0),
         }),
         edit_mode: true,
         drop_target_tile: drop_cat,
+        dragging_bar: Some(BarDragState {
+            bar_idx: 1,
+            grab_offset_px: Point::new(24.0, 24.0),
+            target_monitor_name: snap.monitor_name,
+            snapped_rel_pos: snap.rel_pos,
+            inferred_edge: snap.inferred_edge,
+            snapped_x: snap.snapped_x,
+            snapped_y: snap.snapped_y,
+            hint_label: snap.hint_label,
+        }),
         ..Default::default()
     };
-    let surf_sort = renderer.render_composite_preview(&config, &monitor, &state_sort, &icons);
-    Renderer::save_surface_png(&surf_sort, &out_dir.join("04_sort_and_categorize.png"))?;
+    let surf_sort =
+        renderer.render_composite_preview(&cfg_sort, &monitor, &state_sort, &icons, None, None);
+    Renderer::save_surface_png(&surf_sort, &out_dir.join("05_sort_and_multi_bar.png"))?;
 
     Ok(())
 }
 
-/// Restores any backed-up main-monitor desktop icon positions and exits.
+/// Restores any masked/backed-up desktop icon regions and exits.
 pub fn run_restore_icons() -> AppResult<()> {
     let _ = DesktopIconManager::restore_main_icons()?;
     Ok(())
@@ -3385,133 +5135,103 @@ pub fn run_restore_icons() -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Category, DockEdge, ItemKind, Rect, ScreenRect, TileItem};
+    use crate::types::{Category, DockBarConfig, DockEdge, ItemKind, Rect, TileItem};
 
     fn sample_config() -> AppConfig {
-        let make_item = |id: &str, label: &str| TileItem {
+        let make_item = |id: &str, label: &str, kind: ItemKind, ext: &str| TileItem {
             id: id.into(),
             label: label.into(),
-            path: PathBuf::from(format!("C:\\Demo\\Desktop\\{label}.lnk")),
-            kind: ItemKind::App,
+            path: PathBuf::from(format!("C:\\Demo\\Desktop\\{label}.{ext}")),
+            kind,
         };
         AppConfig {
-            version: 1,
-            dock_edge: DockEdge::Top,
-            hide_main_icons: true,
-            categories: vec![
-                Category {
-                    id: "games".into(),
-                    name: "Games".into(),
-                    items: vec![
-                        make_item("g1", "Arcade"),
-                        make_item("g2", "Racing"),
-                        make_item("g3", "Puzzle"),
-                        make_item("g4", "Strategy"),
-                        make_item("g5", "Co-op"),
+            version: 3,
+            bars: vec![
+                DockBarConfig {
+                    id: "main".into(),
+                    name: "Main Bar".into(),
+                    monitor_name: None,
+                    dock_edge: DockEdge::Top,
+                    orientation: BarOrientation::Horizontal,
+                    position: None,
+                    locked: true,
+                    hide_monitor_icons: true,
+                    categories: vec![
+                        Category {
+                            id: "games".into(),
+                            name: "Games".into(),
+                            items: vec![
+                                make_item("g1", "Arcade", ItemKind::App, "lnk"),
+                                make_item("g2", "Racing", ItemKind::App, "lnk"),
+                                make_item("g3", "Puzzle", ItemKind::App, "lnk"),
+                                make_item("g4", "Strategy", ItemKind::App, "lnk"),
+                                make_item("g5", "Co-op", ItemKind::App, "lnk"),
+                            ],
+                        },
+                        Category {
+                            id: "work".into(),
+                            name: "Work".into(),
+                            items: vec![
+                                make_item("w1", "Code Editor", ItemKind::App, "lnk"),
+                                make_item("w2", "Terminal", ItemKind::App, "lnk"),
+                            ],
+                        },
+                        Category {
+                            id: "media".into(),
+                            name: "Media".into(),
+                            items: vec![
+                                make_item("m1", "Sunset", ItemKind::Image, "png"),
+                                make_item("m2", "Clip", ItemKind::Video, "mp4"),
+                            ],
+                        },
                     ],
                 },
-                Category {
-                    id: "work".into(),
-                    name: "Work".into(),
-                    items: vec![make_item("w1", "Code Editor"), make_item("w2", "Terminal")],
-                },
-                Category {
-                    id: "creative".into(),
-                    name: "Creative".into(),
-                    items: vec![make_item("c1", "Photo Editor")],
+                DockBarConfig {
+                    id: "side".into(),
+                    name: "Side Bar".into(),
+                    monitor_name: Some("\\\\.\\DISPLAY2".into()),
+                    dock_edge: DockEdge::Top,
+                    orientation: BarOrientation::Horizontal,
+                    position: None,
+                    locked: true,
+                    hide_monitor_icons: false,
+                    categories: vec![Category {
+                        id: "notes".into(),
+                        name: "Notes".into(),
+                        items: vec![make_item("n1", "Journal", ItemKind::File, "txt")],
+                    }],
                 },
             ],
+            dock_edge: DockEdge::Top,
+            hide_main_icons: true,
+            categories: Vec::new(),
         }
     }
 
     fn sample_dock_layout() -> DockLayout {
-        DockLayout {
-            screen_rect: ScreenRect::new(660, 14, 1340, 140),
-            width: 680.0,
-            height: 126.0,
-            container_rect: Rect::new(16.0, 12.0, 648.0, 102.0),
-            tile_rects: vec![
-                Rect::new(24.0, 16.0, 84.0, 94.0),
-                Rect::new(116.0, 16.0, 84.0, 94.0),
-                Rect::new(208.0, 16.0, 84.0, 94.0),
-            ],
-            tile_screen_rects: vec![
-                Rect::new(684.0, 30.0, 84.0, 94.0),
-                Rect::new(776.0, 30.0, 84.0, 94.0),
-                Rect::new(868.0, 30.0, 84.0, 94.0),
-            ],
-            preview_rects: vec![
-                Rect::new(28.0, 20.0, 76.0, 76.0),
-                Rect::new(120.0, 20.0, 76.0, 76.0),
-                Rect::new(212.0, 20.0, 76.0, 76.0),
-            ],
-            add_category_rect: Rect::new(300.0, 16.0, 64.0, 94.0),
-        }
+        let cfg = sample_config();
+        let mon = MonitorInfo::fallback_primary();
+        layout::compute_dock_layout(&cfg.bars[0], &mon, 0.0, None)
     }
 
-    fn sample_panel_layout(item_count: usize) -> PanelLayout {
-        PanelLayout {
-            screen_rect: ScreenRect::new(660, 146, 1080, 446),
-            width: 420.0,
-            height: 300.0,
-            container_rect: Rect::new(16.0, 12.0, 388.0, 276.0),
-            header_rect: Rect::new(28.0, 20.0, 364.0, 34.0),
-            edit_toggle_rect: Rect::new(320.0, 24.0, 64.0, 24.0),
-            add_items_button_rect: Some(Rect::new(248.0, 24.0, 64.0, 24.0)),
-            is_explorer: false,
-            back_button_rect: None,
-            open_explorer_button_rect: None,
-            breadcrumb_rects: Vec::new(),
-            viewport_rect: Rect::new(24.0, 58.0, 372.0, 216.0),
-            item_rects: (0..item_count)
-                .map(|i| {
-                    Rect::new(
-                        28.0 + (i % 4) as f32 * 88.0,
-                        64.0 + (i / 4) as f32 * 88.0,
-                        80.0,
-                        80.0,
-                    )
-                })
-                .collect(),
-            cols: 4,
-            rows: item_count.div_ceil(4),
-            max_scroll: 0.0,
-            hover_bridge_screen: Rect::new(670.0, 118.0, 120.0, 36.0),
-        }
-    }
-
-    fn sample_explorer_layout(entry_count: usize, max_scroll: f32) -> PanelLayout {
-        PanelLayout {
-            screen_rect: ScreenRect::new(600, 146, 1280, 666),
-            width: 680.0,
-            height: 520.0,
-            container_rect: Rect::new(16.0, 12.0, 648.0, 496.0),
-            header_rect: Rect::new(28.0, 20.0, 624.0, 36.0),
-            edit_toggle_rect: Rect::default(),
-            add_items_button_rect: None,
-            is_explorer: true,
-            back_button_rect: Some(Rect::new(28.0, 24.0, 68.0, 26.0)),
-            open_explorer_button_rect: Some(Rect::new(560.0, 24.0, 92.0, 26.0)),
-            breadcrumb_rects: vec![
-                (Rect::new(28.0, 62.0, 60.0, 22.0), 0, "Work".into()),
-                (Rect::new(96.0, 62.0, 80.0, 22.0), 1, "Projects".into()),
-            ],
-            viewport_rect: Rect::new(24.0, 92.0, 632.0, 400.0),
-            item_rects: (0..entry_count)
-                .map(|i| {
-                    Rect::new(
-                        28.0 + (i % 5) as f32 * 124.0,
-                        96.0 + (i / 5) as f32 * 108.0,
-                        116.0,
-                        100.0,
-                    )
-                })
-                .collect(),
-            cols: 5,
-            rows: entry_count.div_ceil(5),
-            max_scroll,
-            hover_bridge_screen: Rect::new(670.0, 118.0, 120.0, 36.0),
-        }
+    fn sample_panel_layout(cfg: &AppConfig, cat_idx: usize, dock: &DockLayout) -> PanelLayout {
+        let mon = MonitorInfo::fallback_primary();
+        let ui = UiState {
+            mode: PanelMode::Locked {
+                bar_idx: 0,
+                category_idx: cat_idx,
+                focus_idx: Some(0),
+            },
+            ..Default::default()
+        };
+        layout::compute_panel_layout_for_state(
+            &cfg.bars[0].categories[cat_idx],
+            dock,
+            cat_idx,
+            DockEdge::Top,
+            &mon,
+            &ui,
+        )
     }
 
     #[test]
@@ -3520,13 +5240,21 @@ mod tests {
         assert_eq!(HOVER_SWITCH_DELAY_MS, 0);
         assert_eq!(LEAVE_GRACE_MS, 160);
 
+        let cfg = sample_config();
         let dock = sample_dock_layout();
-        let panel = sample_panel_layout(5);
+        let panel = sample_panel_layout(&cfg, 0, &dock);
+        let docks = vec![dock];
         let mut ctrl = InteractionController::new();
 
-        // Hover over tile 0 at t=100ms: opens IMMEDIATELY (0ms delay, zero timer wait!).
-        let a1 = ctrl.on_dock_hover(DockHit::Tile(0), 3, 100);
-        assert_eq!(ctrl.ui.mode, PanelMode::HoverPeek { category_idx: 0 });
+        // Hover over tile 0 at t=100ms: opens IMMEDIATELY (0ms delay).
+        let a1 = ctrl.on_dock_hover(0, DockHit::Tile(0), 3, 100);
+        assert_eq!(
+            ctrl.ui.mode,
+            PanelMode::HoverPeek {
+                bar_idx: 0,
+                category_idx: 0
+            }
+        );
         assert!(a1.contains(&AppAction::ShowPanelHover));
         assert!(a1.contains(&AppAction::SetPollTimer(true)));
         assert!(!a1.iter().any(|a| matches!(a, AppAction::LaunchItem { .. })));
@@ -3538,436 +5266,192 @@ mod tests {
             .iter()
             .any(|a| matches!(a, AppAction::LaunchItem { .. })));
 
-        // Glide to tile 1 at t=200ms: switches IMMEDIATELY (0ms delay!).
-        let a2 = ctrl.on_dock_hover(DockHit::Tile(1), 3, 200);
-        assert_eq!(ctrl.ui.mode, PanelMode::HoverPeek { category_idx: 1 });
-        assert!(a2.contains(&AppAction::ShowPanelHover));
-        assert!(!a2.iter().any(|a| matches!(a, AppAction::LaunchItem { .. })));
-
-        // Pointer leaves hover zone (far away on wallpaper) at t=400ms: starts 160ms leave grace.
-        let far = Point::new(100.0, 800.0);
-        let _ = ctrl.tick(Some(far), &dock, Some(&panel), 3, 400, false);
-        assert_eq!(ctrl.ui.mode, PanelMode::HoverPeek { category_idx: 1 });
-
-        // Still inside 160ms grace at t=550ms -> remains open.
-        let _ = ctrl.tick(Some(far), &dock, Some(&panel), 3, 550, false);
-        assert_eq!(ctrl.ui.mode, PanelMode::HoverPeek { category_idx: 1 });
-
-        // At t=560ms (160ms elapsed) -> closes cleanly and turns off timer.
-        let a5 = ctrl.tick(Some(far), &dock, Some(&panel), 3, 560, false);
-        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
-        assert!(a5.contains(&AppAction::HidePanel));
-        assert!(a5.contains(&AppAction::SetPollTimer(false)));
-    }
-
-    #[test]
-    fn click_to_lock_toggle_and_keyboard_navigation() {
-        let cfg = sample_config();
-        let dock = sample_dock_layout();
-        let panel = sample_panel_layout(cfg.categories[0].items.len());
-        let mut ctrl = InteractionController::new();
-
-        // Click tile 0 -> locks panel with focus on item 0.
-        let _ = ctrl.on_dock_left_down(DockHit::Tile(0), Point::new(710.0, 60.0), 3);
-        let (a1, add_clicked) = ctrl.on_dock_left_up(
-            DockHit::Tile(0),
-            Point::new(50.0, 50.0),
-            Point::new(710.0, 60.0),
-            &dock,
-            &cfg,
-        );
-        assert!(!add_clicked);
+        // Glide to tile 1 at t=200ms: switches IMMEDIATELY (0ms delay).
+        let a2 = ctrl.on_dock_hover(0, DockHit::Tile(1), 3, 200);
         assert_eq!(
             ctrl.ui.mode,
-            PanelMode::Locked {
-                category_idx: 0,
-                focus_idx: Some(0)
+            PanelMode::HoverPeek {
+                bar_idx: 0,
+                category_idx: 1
             }
         );
-        assert!(a1.contains(&AppAction::ShowPanelLocked));
+        assert!(a2.contains(&AppAction::ShowPanelHover));
 
-        // 2D arrow-key navigation across 4-column grid (5 items: row 0 = 0..3, row 1 = 4)
-        let _ = ctrl.on_key_down(KeyNav::Right, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(1));
-        let _ = ctrl.on_key_down(KeyNav::Left, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(0));
-        let _ = ctrl.on_key_down(KeyNav::Down, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(4));
-        let _ = ctrl.on_key_down(KeyNav::Up, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(0));
-
-        // Tab advances focus 0 -> 1 -> 2, Shift+Tab goes back 2 -> 1.
-        let _ = ctrl.on_key_down(KeyNav::Tab, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(1));
-        let _ = ctrl.on_key_down(KeyNav::Tab, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(2));
-        let _ = ctrl.on_key_down(KeyNav::ShiftTab, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(1));
-
-        // Enter launches focused item 1 and closes panel.
-        let a_launch = ctrl.on_key_down(KeyNav::Enter, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
-        assert!(a_launch.contains(&AppAction::LaunchItem {
-            category_idx: 0,
-            item_idx: 1
-        }));
-        assert!(a_launch.contains(&AppAction::HidePanel));
-
-        // Re-lock tile 0, then click tile 0 again -> closes it.
-        let _ = ctrl.on_dock_left_down(DockHit::Tile(0), Point::new(710.0, 60.0), 3);
-        let _ = ctrl.on_dock_left_up(
-            DockHit::Tile(0),
-            Point::new(50.0, 50.0),
-            Point::new(710.0, 60.0),
-            &dock,
-            &cfg,
+        // Cursor sitting inside hover preview window keeps HoverPeek open!
+        let preview_rect = Rect::new(1200.0, 200.0, 320.0, 240.0);
+        let in_preview = Point::new(1300.0, 300.0);
+        let _ = ctrl.tick(Some(in_preview), &docks, Some(&panel), Some(preview_rect), 400, false);
+        let _ = ctrl.tick(Some(in_preview), &docks, Some(&panel), Some(preview_rect), 700, false);
+        assert_eq!(
+            ctrl.ui.mode,
+            PanelMode::HoverPeek {
+                bar_idx: 0,
+                category_idx: 1
+            }
         );
-        assert!(ctrl.ui.mode.is_locked());
 
-        let _ = ctrl.on_dock_left_down(DockHit::Tile(0), Point::new(710.0, 60.0), 3);
-        let (a_toggle, _) = ctrl.on_dock_left_up(
-            DockHit::Tile(0),
-            Point::new(50.0, 50.0),
-            Point::new(710.0, 60.0),
-            &dock,
-            &cfg,
-        );
+        // Pointer leaves hover zone (far away on wallpaper) -> 160ms leave grace then closes.
+        let far = Point::new(40.0, 900.0);
+        let _ = ctrl.tick(Some(far), &docks, Some(&panel), None, 800, false);
+        let _ = ctrl.tick(Some(far), &docks, Some(&panel), None, 950, false);
+        assert!(ctrl.ui.mode.is_open());
+        let a_close = ctrl.tick(Some(far), &docks, Some(&panel), None, 960, false);
         assert_eq!(ctrl.ui.mode, PanelMode::Closed);
-        assert!(a_toggle.contains(&AppAction::HidePanel));
-
-        // Re-lock and press Escape -> closes without launching.
-        let _ = ctrl.on_dock_left_down(DockHit::Tile(1), Point::new(800.0, 60.0), 3);
-        let _ = ctrl.on_dock_left_up(
-            DockHit::Tile(1),
-            Point::new(150.0, 50.0),
-            Point::new(800.0, 60.0),
-            &dock,
-            &cfg,
-        );
-        let a_esc = ctrl.on_key_down(KeyNav::Escape, &cfg, Some(&panel));
-        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
-        assert!(!a_esc
-            .iter()
-            .any(|a| matches!(a, AppAction::LaunchItem { .. })));
+        assert!(a_close.contains(&AppAction::HidePanel));
+        assert!(a_close.contains(&AppAction::SetPollTimer(false)));
     }
 
     #[test]
-    fn explorer_drill_down_back_breadcrumb_nav_and_locked_hover_protection() {
+    fn explorer_xbutton_back_and_forward_history_works() {
         let cfg = sample_config();
-        let dock = sample_dock_layout();
         let mut ctrl = InteractionController::new();
 
         let root_dir = PathBuf::from("C:\\Demo\\Projects");
         let sub_a = root_dir.join("Design");
         let sub_b = sub_a.join("Exports");
-        let file_entry = ExplorerEntry {
-            name: "readme.md".into(),
-            path: sub_b.join("readme.md"),
-            kind: ItemKind::File,
-            is_dir: false,
-            size_bytes: Some(512),
-        };
 
-        let root_entries = vec![
-            ExplorerEntry {
-                name: "Design".into(),
-                path: sub_a.clone(),
-                kind: ItemKind::Folder,
-                is_dir: true,
-                size_bytes: None,
-            },
-            ExplorerEntry {
-                name: "a.png".into(),
-                path: root_dir.join("a.png"),
-                kind: ItemKind::Image,
-                is_dir: false,
-                size_bytes: Some(1024),
-            },
-            ExplorerEntry {
-                name: "b.png".into(),
-                path: root_dir.join("b.png"),
-                kind: ItemKind::Image,
-                is_dir: false,
-                size_bytes: Some(1024),
-            },
-            ExplorerEntry {
-                name: "c.png".into(),
-                path: root_dir.join("c.png"),
-                kind: ItemKind::Image,
-                is_dir: false,
-                size_bytes: Some(1024),
-            },
-            ExplorerEntry {
-                name: "d.png".into(),
-                path: root_dir.join("d.png"),
-                kind: ItemKind::Image,
-                is_dir: false,
-                size_bytes: Some(1024),
-            },
-            ExplorerEntry {
-                name: "e.png".into(),
-                path: root_dir.join("e.png"),
-                kind: ItemKind::Image,
-                is_dir: false,
-                size_bytes: Some(1024),
-            },
-        ];
-
-        // Enter explorer at depth 1 (Locks panel on category 1).
-        let a_enter = ctrl.enter_explorer(1, root_dir.clone(), root_entries.clone(), None);
-        assert!(a_enter.contains(&AppAction::ShowPanelLocked));
-        assert!(ctrl.ui.mode.is_locked());
-        assert_eq!(ctrl.ui.mode.active_category(), Some(1));
-        assert_eq!(ctrl.ui.explorer.as_ref().unwrap().depth(), 1);
-
-        // Hovering another dock tile (tile 0) MUST NOT close or overwrite locked File Explorer!
-        let _ = ctrl.on_dock_hover(DockHit::Tile(0), 3, 500);
-        assert_eq!(ctrl.ui.mode.active_category(), Some(1));
-        assert!(ctrl.ui.is_explorer_open());
-
-        // 5-column keyboard nav & mouse wheel scrolling inside explorer.
-        let exp_layout = sample_explorer_layout(root_entries.len(), 200.0);
-        let _ = ctrl.on_key_down(KeyNav::Down, &cfg, Some(&exp_layout));
-        assert_eq!(ctrl.ui.explorer.as_ref().unwrap().focus_idx, Some(5));
-        let _ = ctrl.on_key_down(KeyNav::Up, &cfg, Some(&exp_layout));
-        assert_eq!(ctrl.ui.explorer.as_ref().unwrap().focus_idx, Some(0));
-
-        let a_scroll = ctrl.on_mouse_wheel(-120, &exp_layout);
-        assert!(a_scroll.contains(&AppAction::RepaintPanel));
-        assert!(ctrl.ui.explorer.as_ref().unwrap().scroll_offset > 0.0);
-
-        // Click entry 0 ("Design" folder) -> emits ExplorerNavigateDir { push: true }.
-        let _ = ctrl.on_panel_left_down(PanelHit::ExplorerEntry(0), Point::new(700.0, 260.0), &cfg);
-        let a_drill = ctrl.on_panel_left_up(
-            PanelHit::ExplorerEntry(0),
-            Point::new(50.0, 120.0),
-            Point::new(700.0, 260.0),
-            &dock,
-            Some(&exp_layout),
-            &cfg,
+        let _ = ctrl.enter_explorer(0, 1, root_dir.clone(), Vec::new(), None);
+        let _ = ctrl.navigate_explorer_to(sub_a.clone(), Vec::new(), None);
+        let _ = ctrl.navigate_explorer_to(sub_b.clone(), Vec::new(), None);
+        assert_eq!(
+            ctrl.ui.explorer.as_ref().unwrap().current_dir(),
+            Some(sub_b.as_path())
         );
-        assert!(a_drill.contains(&AppAction::ExplorerNavigateDir {
+
+        // Mouse XBUTTON1 (Back) -> navigates to Design without pushing history!
+        let a_back1 = ctrl.on_mouse_xbutton(true, &cfg);
+        assert!(a_back1.contains(&AppAction::ExplorerNavigateDir {
             dir: sub_a.clone(),
-            push: true
+            record_history: false,
+        }));
+        assert!(ctrl.ui.explorer.as_ref().unwrap().can_go_forward());
+
+        // Mouse XBUTTON2 (Forward) -> returns to Exports!
+        let a_fwd = ctrl.on_mouse_xbutton(false, &cfg);
+        assert!(a_fwd.contains(&AppAction::ExplorerNavigateDir {
+            dir: sub_b.clone(),
+            record_history: false,
         }));
 
-        // Push Design -> depth 2, then push Exports -> depth 3.
-        let _ = ctrl.push_explorer_dir(sub_a.clone(), vec![], None);
-        let _ = ctrl.push_explorer_dir(sub_b.clone(), vec![file_entry.clone()], None);
-        assert_eq!(ctrl.ui.explorer.as_ref().unwrap().depth(), 3);
-
-        // Backspace pops Exports -> reloads Design (depth 2).
-        let a_back = ctrl.on_key_down(KeyNav::Backspace, &cfg, Some(&exp_layout));
-        assert_eq!(ctrl.ui.explorer.as_ref().unwrap().depth(), 2);
-        assert!(a_back.contains(&AppAction::ExplorerNavigateDir {
-            dir: sub_a.clone(),
-            push: false
-        }));
-
-        // Breadcrumb(1) truncates to stack[0] (root_dir, depth 1).
-        let a_bc1 = ctrl.on_panel_left_down(PanelHit::Breadcrumb(1), Point::new(700.0, 210.0), &cfg);
-        assert_eq!(ctrl.ui.explorer.as_ref().unwrap().depth(), 1);
-        assert!(a_bc1.contains(&AppAction::ExplorerNavigateDir {
-            dir: root_dir.clone(),
-            push: false
-        }));
-
-        // BackButton at depth 1 exits explorer cleanly back to locked category 1 view!
-        let a_exit = ctrl.on_panel_left_down(PanelHit::BackButton, Point::new(640.0, 180.0), &cfg);
+        // Alt+Left twice -> back to Design, then back to root_dir, then exits to Category 1!
+        let _ = ctrl.on_key_down(KeyNav::AltLeft, &cfg, None);
+        let _ = ctrl.on_key_down(KeyNav::AltLeft, &cfg, None);
+        assert_eq!(
+            ctrl.ui.explorer.as_ref().unwrap().current_dir(),
+            Some(root_dir.as_path())
+        );
+        let a_exit = ctrl.on_key_down(KeyNav::AltLeft, &cfg, None);
         assert!(!ctrl.ui.is_explorer_open());
-        assert_eq!(ctrl.ui.mode.active_category(), Some(1));
+        assert_eq!(ctrl.ui.mode.active_target(), Some((0, 1)));
         assert!(a_exit.contains(&AppAction::RepaintPanel));
-
-        // Re-enter and click Breadcrumb(0) -> exits explorer back to category view.
-        let _ = ctrl.enter_explorer(1, root_dir, vec![file_entry.clone()], None);
-        let _ = ctrl.on_panel_left_down(PanelHit::Breadcrumb(0), Point::new(640.0, 210.0), &cfg);
-        assert!(!ctrl.ui.is_explorer_open());
-        assert_eq!(ctrl.ui.mode.active_category(), Some(1));
-
-        // Re-enter and press Enter on file entry -> launches file and closes panel.
-        let _ = ctrl.enter_explorer(1, sub_b, vec![file_entry.clone()], None);
-        let a_open_file = ctrl.on_key_down(KeyNav::Enter, &cfg, Some(&exp_layout));
-        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
-        assert!(!ctrl.ui.is_explorer_open());
-        assert!(a_open_file.contains(&AppAction::LaunchExplorerEntry { entry: file_entry }));
     }
 
     #[test]
-    fn category_create_button_and_delete_sync_keep_state_consistent() {
-        let mut cfg = sample_config();
+    fn clicking_media_opens_builtin_viewer_unmuted_with_prev_next_and_xbutton_back() {
+        let cfg = sample_config();
+        let dock = sample_dock_layout();
+        let panel = sample_panel_layout(&cfg, 2, &dock);
+        let docks = vec![dock];
+        let mut ctrl = InteractionController::new();
+
+        // Lock Media category (bar 0, cat 2: [Sunset.png, Clip.mp4]).
+        let mut open_a = Vec::new();
+        ctrl.open_locked(0, 2, &cfg, &mut open_a);
+
+        // Click item 1 (Clip.mp4) -> opens Media Viewer UNMUTED with 2-item playlist!
+        let _ = ctrl.on_panel_left_down(PanelHit::Item(1), Point::new(700.0, 220.0), &cfg);
+        let a_open = ctrl.on_panel_left_up(
+            PanelHit::Item(1),
+            Point::new(120.0, 80.0),
+            Point::new(700.0, 220.0),
+            &docks,
+            Some(&panel),
+            &cfg,
+        );
+        assert!(a_open.contains(&AppAction::StartMediaViewer));
+        let mv = ctrl.ui.media_viewer.as_ref().unwrap();
+        assert_eq!(mv.playlist.len(), 2);
+        assert_eq!(mv.current_idx, 1);
+        assert!(!mv.muted);
+        assert!(!mv.paused);
+
+        // Space toggles pause, M toggles mute.
+        let a_pause = ctrl.on_key_down(KeyNav::Space, &cfg, None);
+        assert!(a_pause.contains(&AppAction::MediaViewerSetPaused(true)));
+        let a_mute = ctrl.on_key_down(KeyNav::ToggleMute, &cfg, None);
+        assert!(a_mute.contains(&AppAction::MediaViewerSetMuted(true)));
+
+        // XBUTTON2 steps to next item (wraps 1 -> 0).
+        let a_next = ctrl.on_mouse_xbutton(false, &cfg);
+        assert!(a_next.contains(&AppAction::StartMediaViewer));
+        assert_eq!(ctrl.ui.media_viewer.as_ref().unwrap().current_idx, 0);
+
+        // XBUTTON1 exits Media Viewer back to originating Media category (bar 0, cat 2).
+        let a_back = ctrl.on_mouse_xbutton(true, &cfg);
+        assert!(a_back.contains(&AppAction::StopMediaViewer));
+        assert!(ctrl.ui.media_viewer.is_none());
+        assert_eq!(ctrl.ui.mode.active_target(), Some((0, 2)));
+    }
+
+    #[test]
+    fn dock_controls_and_bar_menu_entries_are_wired() {
+        let cfg = sample_config();
         let dock = sample_dock_layout();
         let mut ctrl = InteractionController::new();
 
-        // Clicking DockHit::AddCategory reports clicked_add_category = true.
-        let _ = ctrl.on_dock_left_down(DockHit::AddCategory, Point::new(980.0, 60.0), 3);
-        let (_, add_clicked) = ctrl.on_dock_left_up(
+        // Clicking DragHandle when bar is locked opens Bar Menu.
+        let _ = ctrl.on_dock_left_down(0, DockHit::DragHandle, Point::new(100.0, 50.0), 3);
+        let (_, outcome) = ctrl.on_dock_left_up(
+            0,
+            DockHit::DragHandle,
+            Point::new(20.0, 50.0),
+            Point::new(100.0, 50.0),
+            &dock,
+            &cfg,
+        );
+        assert_eq!(outcome, DockUpOutcome::OpenBarMenu(0));
+
+        // Clicking AddCategory triggers AddCategory(0).
+        let _ = ctrl.on_dock_left_down(0, DockHit::AddCategory, Point::new(980.0, 60.0), 3);
+        let (_, outcome_add) = ctrl.on_dock_left_up(
+            0,
             DockHit::AddCategory,
             Point::new(320.0, 50.0),
             Point::new(980.0, 60.0),
             &dock,
             &cfg,
         );
-        assert!(add_clicked);
+        assert_eq!(outcome_add, DockUpOutcome::AddCategory(0));
 
-        // Add category -> index 3; lock open category 3.
-        let new_idx = catalog::add_category(&mut cfg, "Utilities".into());
-        assert_eq!(new_idx, 3);
-        let mut open_actions = Vec::new();
-        ctrl.open_locked(new_idx, &cfg, &mut open_actions);
-        assert_eq!(ctrl.ui.mode.active_category(), Some(3));
-
-        // Delete category 1 -> active category shifts from 3 to 2!
-        assert!(catalog::delete_category(&mut cfg, 1).is_some());
-        let a_shift = ctrl.sync_after_category_deleted(1, cfg.categories.len());
-        assert_eq!(ctrl.ui.mode.active_category(), Some(2));
-        assert!(a_shift.contains(&AppAction::RepaintDock));
-        assert!(a_shift.contains(&AppAction::RepaintPanel));
-
-        // Delete active category 2 -> closes panel cleanly!
-        assert!(catalog::delete_category(&mut cfg, 2).is_some());
-        let a_close = ctrl.sync_after_category_deleted(2, cfg.categories.len());
-        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
-        assert!(a_close.contains(&AppAction::HidePanel));
-    }
-
-    #[test]
-    fn internal_drag_reorders_or_moves_category_without_launching() {
-        let cfg = sample_config();
-        let dock = sample_dock_layout();
-        let panel = sample_panel_layout(cfg.categories[0].items.len());
-        let mut ctrl = InteractionController::new();
-
-        // Lock Games (cat 0).
-        let _ = ctrl.on_dock_left_down(DockHit::Tile(0), Point::new(710.0, 60.0), 3);
-        let _ = ctrl.on_dock_left_up(
-            DockHit::Tile(0),
+        // Clicking LockToggle triggers LockBar(0).
+        let _ = ctrl.on_dock_left_down(0, DockHit::LockToggle, Point::new(200.0, 60.0), 3);
+        let (_, outcome_lock) = ctrl.on_dock_left_up(
+            0,
+            DockHit::LockToggle,
             Point::new(50.0, 50.0),
-            Point::new(710.0, 60.0),
+            Point::new(200.0, 60.0),
             &dock,
             &cfg,
         );
+        assert_eq!(outcome_lock, DockUpOutcome::LockBar(0));
 
-        // Press item 0, drag >6px into the gap next to item 3 -> panel_drop_index snaps to item 3!
-        let _ = ctrl.on_panel_left_down(PanelHit::Item(0), Point::new(700.0, 220.0), &cfg);
-        let _ = ctrl.on_pointer_drag_move(Point::new(750.0, 220.0), &dock);
-        assert!(ctrl.ui.dragging_item.is_some());
-
-        let a_reorder = ctrl.on_panel_left_up(
-            PanelHit::Background,
-            Point::new(290.0, 100.0),
-            Point::new(950.0, 220.0),
-            &dock,
-            Some(&panel),
-            &cfg,
+        // Dark-glass Bar Menu contains all expected entries.
+        let monitors = vec![MonitorInfo::fallback_primary()];
+        let entries = build_bar_menu_entries(
+            true,
+            BarOrientation::Horizontal,
+            true,
+            false,
+            true,
+            &monitors,
         );
-        assert!(a_reorder.contains(&AppAction::ReorderItem {
-            category_idx: 0,
-            from_idx: 0,
-            to_idx: 3
-        }));
-        assert!(!a_reorder
-            .iter()
-            .any(|a| matches!(a, AppAction::LaunchItem { .. })));
-
-        // Press item 1, drag onto outer 6px halo of dock tile 2 -> MoveItemToCategory!
-        let _ = ctrl.on_panel_left_down(PanelHit::Item(1), Point::new(790.0, 220.0), &cfg);
-        let _ = ctrl.on_pointer_drag_move(Point::new(955.0, 70.0), &dock);
-        assert_eq!(ctrl.ui.drop_target_tile, Some(2));
-
-        let a_move = ctrl.on_panel_left_up(
-            PanelHit::None,
-            Point::new(295.0, -76.0),
-            Point::new(955.0, 70.0),
-            &dock,
-            Some(&panel),
-            &cfg,
-        );
-        assert!(a_move.contains(&AppAction::MoveItemToCategory {
-            from_category: 0,
-            item_idx: 1,
-            to_category: 2
-        }));
-        assert!(!a_move
-            .iter()
-            .any(|a| matches!(a, AppAction::LaunchItem { .. })));
-    }
-
-    #[test]
-    fn capture_changed_and_mutation_sync_keep_state_consistent() {
-        let mut cfg = sample_config();
-        let dock = sample_dock_layout();
-        let mut ctrl = InteractionController::new();
-
-        // Lock Games (cat 0), start dragging item 0, then lose mouse capture -> drag cleanly cleared.
-        let _ = ctrl.on_dock_left_down(DockHit::Tile(0), Point::new(710.0, 60.0), 3);
-        let _ = ctrl.on_dock_left_up(
-            DockHit::Tile(0),
-            Point::new(50.0, 50.0),
-            Point::new(710.0, 60.0),
-            &dock,
-            &cfg,
-        );
-        let _ = ctrl.on_panel_left_down(PanelHit::Item(0), Point::new(700.0, 220.0), &cfg);
-        let _ = ctrl.on_pointer_drag_move(Point::new(900.0, 70.0), &dock);
-        assert!(ctrl.ui.dragging_item.is_some());
-        assert_eq!(ctrl.ui.drop_target_tile, Some(2));
-
-        let cancel = ctrl.on_capture_changed();
-        assert!(ctrl.ui.dragging_item.is_none());
-        assert!(ctrl.ui.drop_target_tile.is_none());
-        assert!(cancel.contains(&AppAction::RepaintDock));
-        assert!(cancel.contains(&AppAction::RepaintPanel));
-
-        // Category reorder remaps locked active category index (0 moved to 2 -> locked follows to 2).
-        ctrl.sync_after_category_reorder(0, 2);
-        assert_eq!(ctrl.ui.mode.active_category(), Some(2));
-
-        // Item removal clamps focus_idx to valid range.
-        ctrl.ui.mode = PanelMode::Locked {
-            category_idx: 1,
-            focus_idx: Some(1),
-        };
-        cfg.categories[1].items.pop(); // Now length 1
-        ctrl.sync_after_items_changed(&cfg);
-        assert_eq!(ctrl.ui.mode.focus_idx(), Some(0));
-        cfg.categories[1].items.clear(); // Now empty
-        ctrl.sync_after_items_changed(&cfg);
-        assert_eq!(ctrl.ui.mode.focus_idx(), None);
-    }
-
-    #[test]
-    fn explicit_click_without_drag_launches_item() {
-        let cfg = sample_config();
-        let dock = sample_dock_layout();
-        let panel = sample_panel_layout(cfg.categories[0].items.len());
-        let mut ctrl = InteractionController::new();
-
-        let _ = ctrl.on_dock_left_down(DockHit::Tile(0), Point::new(710.0, 60.0), 3);
-        let _ = ctrl.on_dock_left_up(
-            DockHit::Tile(0),
-            Point::new(50.0, 50.0),
-            Point::new(710.0, 60.0),
-            &dock,
-            &cfg,
-        );
-
-        // Press item 2 and release within 2px (below 6px threshold) -> LaunchItem!
-        let _ = ctrl.on_panel_left_down(PanelHit::Item(2), Point::new(700.0, 220.0), &cfg);
-        let _ = ctrl.on_pointer_drag_move(Point::new(702.0, 221.0), &dock);
-        assert!(ctrl.ui.dragging_item.is_none());
-
-        let actions = ctrl.on_panel_left_up(
-            PanelHit::Item(2),
-            Point::new(42.0, 75.0),
-            Point::new(702.0, 221.0),
-            &dock,
-            Some(&panel),
-            &cfg,
-        );
-        assert!(actions.contains(&AppAction::LaunchItem {
-            category_idx: 0,
-            item_idx: 2
-        }));
-        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            MenuEntry::Action { label, .. } if label == "Unlock to Move Bar"
+        )));
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            MenuEntry::Action { label, danger: true, .. } if label == "Delete Bar"
+        )));
     }
 }

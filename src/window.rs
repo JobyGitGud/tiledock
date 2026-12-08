@@ -1,32 +1,29 @@
 //! Per-pixel-alpha Win32 `WS_EX_LAYERED` window host (`UpdateLayeredWindow`, `DragAcceptFiles`,
-//! `TrackMouseEvent`, desktop owner z-order management, hover-peek vs locked flyout modes).
+//! `TrackMouseEvent`, desktop owner z-order management, hover-peek/locked flyout, hover media
+//! preview, hidden tray/notification owner, and mouse XBUTTON / keyboard helpers).
 //!
-//! Owned by Builder 3 (`win-host`).
+//! Owned by Builder 4 (`win-host-v3`).
 
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    GetDC, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    TRACKMOUSEEVENT, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FileOpenDialog, IFileOpenDialog,
@@ -34,35 +31,38 @@ use windows::Win32::UI::Shell::{
     FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    IsDialogMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_HWNDPARENT, GWLP_USERDATA,
-    GWL_EXSTYLE, HMENU, HWND_BOTTOM, HWND_TOPMOST, IDCANCEL, IDC_ARROW, IDOK, MA_NOACTIVATE, MSG,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_HWNDPARENT,
+    GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_KEYDOWN, WM_MOUSEACTIVATE, WM_SETFONT, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WNDPROC,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::desktop_icons;
 use crate::types::{AppError, AppResult, BgraSurface};
 
 /// Custom window message posted by `IconCache` worker thread when new icons are ready.
 pub const WM_APP_ICON_READY: u32 = 0x8001;
 /// Custom window message used as `NOTIFYICONDATAW::uCallbackMessage` for the system tray icon.
 pub const WM_APP_TRAY_ICON: u32 = 0x8002;
+/// Custom window message posted by `MediaEngine` when a preview or viewer frame is ready.
+pub const WM_APP_MEDIA_FRAME: u32 = 0x8003;
 
-/// Window class name used for the desktop-anchored dock window.
-pub const DOCK_CLASS_NAME: &str = "DesktopFoldersDockWnd";
-/// Window class name used for the flyout folder panel window.
-pub const PANEL_CLASS_NAME: &str = "DesktopFoldersPanelWnd";
-/// Window class name used for the lightweight modal text prompt window.
-const PROMPT_CLASS_NAME: &str = "DesktopFoldersTextPromptWnd";
+/// `HIWORD(wParam)` mouse X-button identifier for Browser Back (`XBUTTON1`).
+pub const XBUTTON1_ID: u16 = 1;
+/// `HIWORD(wParam)` mouse X-button identifier for Browser Forward (`XBUTTON2`).
+pub const XBUTTON2_ID: u16 = 2;
+
+/// Window class name used for desktop-anchored TileDock bars.
+pub const DOCK_CLASS_NAME: &str = "TileDockBarWnd";
+/// Window class name used for the flyout folder / explorer / media viewer panel window.
+pub const PANEL_CLASS_NAME: &str = "TileDockPanelWnd";
+/// Window class name used for the hover-enlarge image/GIF/video preview window.
+pub const PREVIEW_CLASS_NAME: &str = "TileDockPreviewWnd";
+/// Window class name used for the hidden top-level tray & notification host window.
+pub const HOST_CLASS_NAME: &str = "TileDockHostWnd";
 
 /// Disables Windows DWM fade/slide window transitions so hover/click popups feel instant.
 fn disable_dwm_transitions(hwnd: HWND) {
@@ -85,7 +85,7 @@ pub fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Thin handle around a layered Win32 popup window (`dock_hwnd` or `panel_hwnd`).
+/// Thin handle around a Win32 popup window (`dock`, `panel`, `preview`, or hidden `host`).
 #[derive(Debug, Clone, Copy)]
 pub struct LayeredWindow {
     hwnd: isize,
@@ -139,11 +139,12 @@ impl LayeredWindow {
         Ok(())
     }
 
-    /// Creates the desktop-anchored layered dock window (`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`).
+    /// Creates a desktop-anchored layered dock bar window
+    /// (`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`).
     /// Enables `DragAcceptFiles(hwnd, true)` for external file drops.
     pub fn create_dock(user_data: isize) -> AppResult<Self> {
         let class_wide = to_wide(DOCK_CLASS_NAME);
-        let title_wide = to_wide("Desktop Folders Dock");
+        let title_wide = to_wide("TileDock Bar");
         let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
         let hwnd = unsafe {
@@ -177,11 +178,12 @@ impl LayeredWindow {
         })
     }
 
-    /// Creates the flyout panel layered window (`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`).
+    /// Creates the flyout panel layered window
+    /// (`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`).
     /// Enables `DragAcceptFiles(hwnd, true)` for external file drops.
     pub fn create_panel(user_data: isize) -> AppResult<Self> {
         let class_wide = to_wide(PANEL_CLASS_NAME);
-        let title_wide = to_wide("Desktop Folders Panel");
+        let title_wide = to_wide("TileDock Panel");
         let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
 
         let hwnd = unsafe {
@@ -209,6 +211,81 @@ impl LayeredWindow {
             DragAcceptFiles(hwnd, true);
         }
         disable_dwm_transitions(hwnd);
+
+        Ok(Self {
+            hwnd: hwnd.0 as isize,
+        })
+    }
+
+    /// Creates the hover-enlarge / hover-play video preview layered window
+    /// (`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`).
+    /// Receives `WM_LBUTTONDOWN` for instant click-to-unmute without stealing focus.
+    pub fn create_preview(user_data: isize) -> AppResult<Self> {
+        let class_wide = to_wide(PREVIEW_CLASS_NAME);
+        let title_wide = to_wide("TileDock Preview");
+        let ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+
+        let hwnd = unsafe {
+            let hmodule = GetModuleHandleW(None)
+                .map_err(|e| AppError::Win32(format!("GetModuleHandleW failed: {e}")))?;
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(class_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                HINSTANCE(hmodule.0),
+                Some(user_data as *const c_void),
+            )
+        }
+        .map_err(|e| AppError::Win32(format!("CreateWindowExW(preview) failed: {e}")))?;
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data);
+        }
+        disable_dwm_transitions(hwnd);
+
+        Ok(Self {
+            hwnd: hwnd.0 as isize,
+        })
+    }
+
+    /// Creates a hidden top-level owner window hosting the system tray icon, timers,
+    /// `WM_APP_ICON_READY`, `WM_APP_MEDIA_FRAME`, `WM_DISPLAYCHANGE`, and `TaskbarCreated`
+    /// so dock bars can be added or removed freely without losing tray or async callbacks.
+    pub fn create_hidden_owner(user_data: isize) -> AppResult<Self> {
+        let class_wide = to_wide(HOST_CLASS_NAME);
+        let title_wide = to_wide("TileDock Host");
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+        let hwnd = unsafe {
+            let hmodule = GetModuleHandleW(None)
+                .map_err(|e| AppError::Win32(format!("GetModuleHandleW failed: {e}")))?;
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(class_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                HINSTANCE(hmodule.0),
+                Some(user_data as *const c_void),
+            )
+        }
+        .map_err(|e| AppError::Win32(format!("CreateWindowExW(host) failed: {e}")))?;
+
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_data);
+        }
 
         Ok(Self {
             hwnd: hwnd.0 as isize,
@@ -326,7 +403,7 @@ impl LayeredWindow {
         Ok(())
     }
 
-    /// Shows the window without taking keyboard focus (used for dock & hover-peek flyout).
+    /// Shows the window without taking keyboard focus (used for docks, hover-peek flyout & hover preview).
     pub fn show_no_activate(&self, topmost: bool) {
         if self.hwnd == 0 {
             return;
@@ -391,7 +468,7 @@ impl LayeredWindow {
         }
     }
 
-    /// Attaches the dock window's `GWLP_HWNDPARENT` owner to the desktop host (`Progman`/`WorkerW`)
+    /// Attaches a dock bar window's `GWLP_HWNDPARENT` owner to the desktop host (`Progman`/`WorkerW`)
     /// so it survives Win+D while staying behind normal/maximized windows via `HWND_BOTTOM`.
     pub fn attach_to_desktop_owner(&self, owner_hwnd: Option<isize>) {
         if self.hwnd == 0 {
@@ -422,7 +499,7 @@ impl LayeredWindow {
     }
 }
 
-/// Standard `WM_MOUSEACTIVATE` / `WM_WINDOWPOSCHANGING` guard for the desktop-anchored dock window.
+/// Standard `WM_MOUSEACTIVATE` / `WM_WINDOWPOSCHANGING` guard for desktop-anchored dock bar windows.
 /// Returns `Some(LRESULT)` if handled, or `None` to continue normal dispatch.
 pub fn handle_dock_zorder_message(
     hwnd: HWND,
@@ -532,7 +609,7 @@ pub fn kill_timer(hwnd: isize, id: usize) {
     }
 }
 
-/// Posts `WM_APP_ICON_READY` asynchronously from the icon worker thread to the UI window.
+/// Posts `WM_APP_ICON_READY` asynchronously from the icon worker thread to the host window.
 pub fn post_icon_ready(hwnd: isize) {
     if hwnd == 0 {
         return;
@@ -542,6 +619,21 @@ pub fn post_icon_ready(hwnd: isize) {
             HWND(hwnd as *mut c_void),
             WM_APP_ICON_READY,
             WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Posts `WM_APP_MEDIA_FRAME` asynchronously from the media worker thread to the host window.
+pub fn post_media_frame(hwnd_raw: isize, slot: usize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            HWND(hwnd_raw as *mut c_void),
+            WM_APP_MEDIA_FRAME,
+            WPARAM(slot),
             LPARAM(0),
         );
     }
@@ -568,6 +660,11 @@ pub fn is_shift_pressed() -> bool {
     unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+/// Returns `true` if either Alt (`VK_MENU`) key is currently held down.
+pub fn is_alt_pressed() -> bool {
+    unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 /// Unpacks signed 16-bit `(x, y)` coordinates from Win32 mouse `LPARAM`.
 pub fn unpack_lparam_xy(lparam: LPARAM) -> (i32, i32) {
     let raw = lparam.0 as u32;
@@ -579,6 +676,11 @@ pub fn unpack_lparam_xy(lparam: LPARAM) -> (i32, i32) {
 /// Unpacks signed wheel delta from `WM_MOUSEWHEEL` `WPARAM`.
 pub fn unpack_wheel_delta(wparam: WPARAM) -> i16 {
     ((wparam.0 >> 16) & 0xFFFF) as i16
+}
+
+/// Unpacks the X-button identifier (`XBUTTON1 = 1`, `XBUTTON2 = 2`) from `WM_XBUTTONDOWN` `WPARAM`.
+pub fn unpack_xbutton(wparam: WPARAM) -> u16 {
+    ((wparam.0 >> 16) & 0xFFFF) as u16
 }
 
 /// Signals the Win32 message loop to exit cleanly.
@@ -596,291 +698,6 @@ pub fn run_message_loop() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    }
-}
-
-struct TextPromptState {
-    edit_hwnd: HWND,
-    result: Option<String>,
-    done: bool,
-}
-
-unsafe extern "system" fn text_prompt_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TextPromptState;
-    if !state_ptr.is_null() {
-        let state = &mut *state_ptr;
-        match msg {
-            WM_COMMAND => {
-                let cmd_id = (wparam.0 & 0xFFFF) as i32;
-                if cmd_id == IDOK.0 {
-                    let len = GetWindowTextLengthW(state.edit_hwnd);
-                    let text = if len > 0 {
-                        let mut buf = vec![0u16; (len as usize) + 1];
-                        let copied = GetWindowTextW(state.edit_hwnd, &mut buf);
-                        OsString::from_wide(&buf[..(copied as usize)])
-                            .to_string_lossy()
-                            .trim()
-                            .to_string()
-                    } else {
-                        String::new()
-                    };
-                    state.result = (!text.is_empty()).then_some(text);
-                    state.done = true;
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                } else if cmd_id == IDCANCEL.0 {
-                    state.result = None;
-                    state.done = true;
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                }
-            }
-            WM_CLOSE => {
-                state.result = None;
-                state.done = true;
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-            _ => {}
-        }
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-/// Shows a lightweight, DPI-aware Win32 modal text input dialog centered on the primary monitor.
-/// Returns `Some(trimmed_non_empty)` when the user confirms (`OK` or `Enter`), or `None` on Cancel/`Esc`.
-pub fn prompt_text_input(
-    owner: isize,
-    title: &str,
-    prompt: &str,
-    initial: &str,
-) -> Option<String> {
-    unsafe {
-        let hmodule = GetModuleHandleW(None).ok()?;
-        let hinstance = HINSTANCE(hmodule.0);
-
-        let class_wide = to_wide(PROMPT_CLASS_NAME);
-        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(text_prompt_wnd_proc),
-            hInstance: hinstance,
-            hCursor: cursor,
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut c_void),
-            lpszClassName: PCWSTR(class_wide.as_ptr()),
-            ..Default::default()
-        };
-        let atom = RegisterClassExW(&wc);
-        if atom == 0 && windows::Win32::Foundation::GetLastError().0 != 1410 {
-            return None;
-        }
-
-        let monitor = desktop_icons::primary_monitor();
-        let scale = monitor.dpi_scale();
-        let sx = |v: f32| (v * scale).round() as i32;
-
-        let client_w = sx(368.0);
-        let client_h = sx(126.0);
-        let style = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_CLIPCHILDREN;
-        let ex_style = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
-
-        let mut win_rc = RECT {
-            left: 0,
-            top: 0,
-            right: client_w,
-            bottom: client_h,
-        };
-        let _ = AdjustWindowRectEx(&mut win_rc, style, false, ex_style);
-        let win_w = win_rc.right - win_rc.left;
-        let win_h = win_rc.bottom - win_rc.top;
-        let win_x = monitor.work_area.left + (monitor.work_area.width() - win_w) / 2;
-        let win_y = monitor.work_area.top + (monitor.work_area.height() - win_h) / 2;
-
-        let title_wide = to_wide(title);
-        let owner_hwnd = HWND(owner as *mut c_void);
-
-        let dlg = CreateWindowExW(
-            ex_style,
-            PCWSTR(class_wide.as_ptr()),
-            PCWSTR(title_wide.as_ptr()),
-            style,
-            win_x,
-            win_y,
-            win_w,
-            win_h,
-            owner_hwnd,
-            None,
-            hinstance,
-            None,
-        )
-        .ok()?;
-        disable_dwm_transitions(dlg);
-
-        let font_name = to_wide("Segoe UI");
-        let hfont: HFONT = CreateFontW(
-            -sx(14.5),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR(font_name.as_ptr()),
-        );
-
-        let static_cls = to_wide("STATIC");
-        let prompt_wide = to_wide(prompt);
-        let label_hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(static_cls.as_ptr()),
-            PCWSTR(prompt_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            sx(16.0),
-            sx(14.0),
-            sx(336.0),
-            sx(20.0),
-            dlg,
-            None,
-            hinstance,
-            None,
-        )
-        .ok();
-
-        let edit_cls = to_wide("EDIT");
-        let init_wide = to_wide(initial);
-        let edit_hwnd = match CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            PCWSTR(edit_cls.as_ptr()),
-            PCWSTR(init_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            sx(16.0),
-            sx(38.0),
-            sx(336.0),
-            sx(28.0),
-            dlg,
-            None,
-            hinstance,
-            None,
-        ) {
-            Ok(h) => h,
-            Err(_) => {
-                if !hfont.is_invalid() {
-                    let _ = DeleteObject(hfont);
-                }
-                let _ = DestroyWindow(dlg);
-                return None;
-            }
-        };
-
-        let btn_cls = to_wide("BUTTON");
-        let ok_wide = to_wide("OK");
-        let ok_hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(btn_cls.as_ptr()),
-            PCWSTR(ok_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            sx(182.0),
-            sx(82.0),
-            sx(80.0),
-            sx(28.0),
-            dlg,
-            HMENU(IDOK.0 as *mut c_void),
-            hinstance,
-            None,
-        )
-        .ok();
-
-        let cancel_wide = to_wide("Cancel");
-        let cancel_hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(btn_cls.as_ptr()),
-            PCWSTR(cancel_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            sx(272.0),
-            sx(82.0),
-            sx(80.0),
-            sx(28.0),
-            dlg,
-            HMENU(IDCANCEL.0 as *mut c_void),
-            hinstance,
-            None,
-        )
-        .ok();
-
-        if !hfont.is_invalid() {
-            let font_wp = WPARAM(hfont.0 as usize);
-            if let Some(h) = label_hwnd {
-                let _ = SendMessageW(h, WM_SETFONT, font_wp, LPARAM(1));
-            }
-            let _ = SendMessageW(edit_hwnd, WM_SETFONT, font_wp, LPARAM(1));
-            if let Some(h) = ok_hwnd {
-                let _ = SendMessageW(h, WM_SETFONT, font_wp, LPARAM(1));
-            }
-            if let Some(h) = cancel_hwnd {
-                let _ = SendMessageW(h, WM_SETFONT, font_wp, LPARAM(1));
-            }
-        }
-
-        let mut state = TextPromptState {
-            edit_hwnd,
-            result: None,
-            done: false,
-        };
-        SetWindowLongPtrW(dlg, GWLP_USERDATA, &mut state as *mut TextPromptState as isize);
-
-        let _ = ShowWindow(dlg, SW_SHOW);
-        let _ = SetForegroundWindow(dlg);
-        let _ = SetFocus(edit_hwnd);
-        let _ = SendMessageW(edit_hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
-
-        let mut msg = MSG::default();
-        while !state.done {
-            let gm = GetMessageW(&mut msg, None, 0, 0);
-            if gm.0 == 0 {
-                PostQuitMessage(msg.wParam.0 as i32);
-                break;
-            }
-            if gm.0 < 0 {
-                break;
-            }
-            if msg.message == WM_KEYDOWN {
-                let vk = msg.wParam.0 as u16;
-                if vk == VK_ESCAPE.0 {
-                    let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0));
-                    continue;
-                }
-                if vk == VK_RETURN.0 && msg.hwnd == edit_hwnd {
-                    let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(IDOK.0 as usize), LPARAM(0));
-                    continue;
-                }
-            }
-            if !IsDialogMessageW(dlg, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        if !state.done {
-            SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
-            let _ = DestroyWindow(dlg);
-        }
-        if !hfont.is_invalid() {
-            let _ = DeleteObject(hfont);
-        }
-
-        state.result
     }
 }
 
