@@ -5,10 +5,13 @@
 //!
 //! Owned by Builder A (`core-data-v3`).
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, ImageBuffer, ImageFormat, Rgba};
@@ -30,11 +33,19 @@ const APP_DIR_NAME: &str = "TileDock";
 const LEGACY_APP_DIR_NAME: &str = "DesktopFolders";
 const CONFIG_FILE_NAME: &str = "config.json";
 const ICON_BACKUP_FILE_NAME: &str = "icon_positions_backup.json";
+const CRASH_LOG_FILE_NAME: &str = "crash.log";
+const EVENTS_LOG_FILE_NAME: &str = "events.log";
+const EVENTS_LOG_MAX_BYTES: u64 = 128 * 1024;
+const EVENTS_LOG_KEEP_BYTES: usize = 64 * 1024;
+const CONFIG_READ_RETRIES: usize = 3;
+const CONFIG_READ_RETRY_DELAY: Duration = Duration::from_millis(50);
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE_NAME: PCWSTR = w!("TileDock");
 const LEGACY_RUN_VALUE_NAME: PCWSTR = w!("DesktopFolders");
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CORRUPT_BACKUP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static EVENT_LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn roaming_app_data_base() -> AppResult<PathBuf> {
     std::env::var_os("APPDATA")
@@ -70,6 +81,160 @@ pub fn legacy_config_path() -> AppResult<PathBuf> {
 /// Returns `%APPDATA%\TileDock\icon_positions_backup.json`.
 pub fn icon_backup_path() -> AppResult<PathBuf> {
     Ok(app_data_dir()?.join(ICON_BACKUP_FILE_NAME))
+}
+
+/// Returns `%APPDATA%\TileDock\crash.log`.
+pub fn crash_log_path() -> AppResult<PathBuf> {
+    Ok(app_data_dir()?.join(CRASH_LOG_FILE_NAME))
+}
+
+/// Returns `%APPDATA%\TileDock\events.log`.
+pub fn events_log_path() -> AppResult<PathBuf> {
+    Ok(app_data_dir()?.join(EVENTS_LOG_FILE_NAME))
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Formats Unix epoch seconds into an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
+/// using Howard Hinnant's civil-from-days algorithm (zero external dependencies).
+fn format_utc_timestamp(epoch_secs: u64) -> String {
+    let days = (epoch_secs / 86_400) as i64;
+    let secs_of_day = epoch_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn sanitize_log_field(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\0' => ' ',
+            _ => ch,
+        })
+        .collect()
+}
+
+fn append_event_log_to(
+    path: &Path,
+    category: &str,
+    message: &str,
+    max_bytes: u64,
+    keep_bytes: usize,
+) {
+    let _guard = EVENT_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+
+    let epoch = current_epoch_secs();
+    let utc = format_utc_timestamp(epoch);
+    let pid = std::process::id();
+    let cat = sanitize_log_field(category);
+    let msg = sanitize_log_field(message);
+    let line = format!("[{utc} epoch={epoch} pid={pid}] [{cat}] {msg}\n");
+
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    } else {
+        return;
+    }
+
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    if bytes.len() as u64 <= max_bytes {
+        return;
+    }
+
+    let mut start = bytes.len().saturating_sub(keep_bytes);
+    // Align to the next newline so we never leave a truncated leading line or split UTF-8 char.
+    if let Some(rel_nl) = bytes[start..].iter().position(|&b| b == b'\n') {
+        let after_nl = start + rel_nl + 1;
+        if after_nl < bytes.len() {
+            start = after_nl;
+        }
+    } else {
+        // Fallback: advance past any UTF-8 continuation bytes (0b10xx_xxxx).
+        while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+    }
+
+    let tail = &bytes[start..];
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{seq}.tmp",
+        path.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| EVENTS_LOG_FILE_NAME.to_string()),
+        pid
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let wrote_tmp = File::create(&tmp_path)
+        .and_then(|mut f| {
+            f.write_all(tail)?;
+            f.flush()
+        })
+        .is_ok();
+    if wrote_tmp {
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::copy(&tmp_path, path);
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+        if let Ok(mut f) = File::create(path) {
+            let _ = f.write_all(tail);
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Thread-safe best-effort append to `%APPDATA%\TileDock\events.log` with UTC/epoch timestamp
+/// and PID. Automatically rotates/truncates the log when it exceeds 128 KiB (retaining the
+/// newest ~64 KiB) so disk usage never grows unbounded.
+pub fn append_event_log(category: &str, message: &str) {
+    if let Ok(path) = events_log_path() {
+        append_event_log_to(
+            &path,
+            category,
+            message,
+            EVENTS_LOG_MAX_BYTES,
+            EVENTS_LOG_KEEP_BYTES,
+        );
+    }
 }
 
 fn item(id: &str, label: &str, path: PathBuf, kind: ItemKind) -> TileItem {
@@ -1203,21 +1368,113 @@ pub fn build_demo_workspace(temp_root: &Path) -> AppResult<AppConfig> {
     })
 }
 
+/// Reads a UTF-8 file with up to `CONFIG_READ_RETRIES` retries (50ms backoff) on transient
+/// I/O errors such as antivirus or editor file locks.
+fn read_file_with_retries(path: &Path) -> std::io::Result<String> {
+    let mut attempt = 0usize;
+    loop {
+        match fs::read_to_string(path) {
+            Ok(content) => return Ok(content),
+            Err(err) => {
+                if err.kind() == ErrorKind::NotFound || attempt >= CONFIG_READ_RETRIES {
+                    return Err(err);
+                }
+                attempt += 1;
+                thread::sleep(CONFIG_READ_RETRY_DELAY);
+            }
+        }
+    }
+}
+
+/// Preserves an unreadable/corrupt config file alongside `path` as `config.corrupt.<epoch>.json`
+/// without modifying or overwriting `path`.
+fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let epoch = current_epoch_secs();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidate = parent.join(format!("config.corrupt.{epoch}.json"));
+    if candidate.exists() {
+        let seq = CORRUPT_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+        candidate = parent.join(format!("config.corrupt.{epoch}.{seq}.json"));
+    }
+    fs::copy(path, &candidate).ok()?;
+    Some(candidate)
+}
+
+fn log_config_event(events_log: Option<&Path>, message: &str) {
+    if let Some(log_path) = events_log {
+        append_event_log_to(
+            log_path,
+            "config",
+            message,
+            EVENTS_LOG_MAX_BYTES,
+            EVENTS_LOG_KEEP_BYTES,
+        );
+    }
+}
+
 /// Internal testable helper implementing primary load -> legacy migration -> default creation.
+///
+/// Never silently overwrites an existing unreadable or corrupt `primary_path`.
 fn load_or_create_config_at(
     primary_path: &Path,
     legacy_path: Option<&Path>,
     default_scan_dirs: Option<&[PathBuf]>,
+    events_log: Option<&Path>,
 ) -> AppResult<AppConfig> {
     if primary_path.exists() {
-        return load_config_from(primary_path);
+        return match load_config_from(primary_path) {
+            Ok(cfg) => Ok(cfg),
+            Err(AppError::Json(parse_err)) => {
+                let backup = backup_corrupt_config(primary_path);
+                let backup_label = backup
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "<backup failed>".to_string());
+                let msg = format!(
+                    "config.json failed JSON parsing ({parse_err}); preserved backup as {backup_label} without overwriting config.json"
+                );
+                log_config_event(events_log, &msg);
+                Err(AppError::Config(msg))
+            }
+            Err(err) => {
+                let msg = format!(
+                    "config.json failed to read after {CONFIG_READ_RETRIES} retries ({err}); preserving existing file"
+                );
+                log_config_event(events_log, &msg);
+                Err(err)
+            }
+        };
     }
 
     if let Some(legacy) = legacy_path {
         if legacy.exists() {
-            let cfg = load_config_from(legacy)?;
-            save_config_to(&cfg, primary_path)?;
-            return Ok(cfg);
+            return match load_config_from(legacy) {
+                Ok(cfg) => {
+                    save_config_to(&cfg, primary_path)?;
+                    Ok(cfg)
+                }
+                Err(AppError::Json(parse_err)) => {
+                    let backup = backup_corrupt_config(legacy);
+                    let backup_label = backup
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "<backup failed>".to_string());
+                    let msg = format!(
+                        "legacy config.json failed JSON parsing ({parse_err}); preserved backup as {backup_label}"
+                    );
+                    log_config_event(events_log, &msg);
+                    Err(AppError::Config(msg))
+                }
+                Err(err) => {
+                    log_config_event(
+                        events_log,
+                        &format!("legacy config.json failed to read ({err})"),
+                    );
+                    Err(err)
+                }
+            };
         }
     }
 
@@ -1229,18 +1486,57 @@ fn load_or_create_config_at(
     Ok(cfg)
 }
 
+fn load_or_create_config_safe_at(
+    primary_path: &Path,
+    legacy_path: Option<&Path>,
+    default_scan_dirs: Option<&[PathBuf]>,
+    events_log: Option<&Path>,
+) -> (AppConfig, Option<String>) {
+    match load_or_create_config_at(primary_path, legacy_path, default_scan_dirs, events_log) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => {
+            let cfg = match default_scan_dirs {
+                Some(dirs) => default_config_from_dirs(dirs),
+                None => default_config(),
+            };
+            (cfg, Some(err.to_string()))
+        }
+    }
+}
+
 /// Loads config from `%APPDATA%\TileDock\config.json`, seamlessly migrating legacy
 /// `%APPDATA%\DesktopFolders\config.json` (normalizing v1/v2 into v3 `bars`) if present,
 /// or creates & saves `default_config()`.
+///
+/// If an existing `config.json` fails to read (transient AV/editor lock), retries up to 3 times
+/// with 50ms sleep. If it fails JSON parsing, copies it to `config.corrupt.<epoch>.json`, logs
+/// to `events.log`, and returns `Err` without overwriting `config.json`.
 pub fn load_or_create_config() -> AppResult<AppConfig> {
     let path = config_path()?;
     let legacy = legacy_config_path().ok();
-    load_or_create_config_at(&path, legacy.as_deref(), None)
+    let events = events_log_path().ok();
+    load_or_create_config_at(&path, legacy.as_deref(), None, events.as_deref())
+}
+
+/// Safe startup wrapper around `load_or_create_config()`.
+///
+/// Returns `(config, None)` on clean load/create/migration, or `(default_config(), Some(warning))`
+/// when an existing `config.json` could not be read or parsed (after backing up corrupt JSON to
+/// `config.corrupt.<epoch>.json` and logging to `events.log`, without overwriting `config.json`).
+pub fn load_or_create_config_safe() -> (AppConfig, Option<String>) {
+    let Ok(path) = config_path() else {
+        let msg = "failed to resolve TileDock config path; using in-memory defaults".to_string();
+        append_event_log("config", &msg);
+        return (default_config(), Some(msg));
+    };
+    let legacy = legacy_config_path().ok();
+    let events = events_log_path().ok();
+    load_or_create_config_safe_at(&path, legacy.as_deref(), None, events.as_deref())
 }
 
 /// Loads config from an explicit JSON file path and upgrades v1/v2 schemas via `normalize_bars()`.
 pub fn load_config_from(path: &Path) -> AppResult<AppConfig> {
-    let raw = fs::read_to_string(path)?;
+    let raw = read_file_with_retries(path)?;
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let mut config: AppConfig = serde_json::from_str(trimmed)?;
     config.normalize_bars();
@@ -1278,11 +1574,16 @@ pub fn save_config_to(config: &AppConfig, path: &Path) -> AppResult<()> {
         _ => PathBuf::from(tmp_name),
     };
 
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = File::create(&tmp_path)?;
         f.write_all(json.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
     }
 
     // `std::fs::rename` on Windows uses MoveFileExW(MOVEFILE_REPLACE_EXISTING).
@@ -1547,8 +1848,14 @@ mod tests {
         fs::write(&legacy_file, legacy_json).unwrap();
 
         assert!(!primary_file.exists());
-        let migrated = load_or_create_config_at(&primary_file, Some(&legacy_file), Some(&[]))
-            .expect("migration should succeed");
+        let events_file = tmp.join("TileDock").join("events.log");
+        let migrated = load_or_create_config_at(
+            &primary_file,
+            Some(&legacy_file),
+            Some(&[]),
+            Some(&events_file),
+        )
+        .expect("migration should succeed");
         assert!(primary_file.exists(), "migrated config should be saved to TileDock");
         assert_eq!(migrated.version, 3);
         assert_eq!(migrated.bars.len(), 1);
@@ -1702,5 +2009,115 @@ mod tests {
 
         let bak_p = icon_backup_path().unwrap();
         assert!(bak_p.ends_with(Path::new("TileDock").join("icon_positions_backup.json")));
+
+        let crash_p = crash_log_path().unwrap();
+        assert!(crash_p.ends_with(Path::new("TileDock").join("crash.log")));
+
+        let events_p = events_log_path().unwrap();
+        assert!(events_p.ends_with(Path::new("TileDock").join("events.log")));
+    }
+
+    #[test]
+    fn events_log_appends_timestamps_and_rotates_under_128_kib_cap() {
+        let tmp_dir = make_temp_dir("events-log");
+        let log_file = tmp_dir.join("events.log");
+
+        // Verify known UTC timestamp formatting (Unix epoch & 2026-12-09T00:00:00Z).
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_796_774_400), "2026-12-09T00:00:00Z");
+
+        // Write enough entries (> 200 KiB total) to trigger multiple rotations.
+        let payload = "x".repeat(200);
+        for i in 0..1000usize {
+            append_event_log_to(
+                &log_file,
+                "lifecycle",
+                &format!("event-{i:04} {payload}\nwith-newline"),
+                EVENTS_LOG_MAX_BYTES,
+                EVENTS_LOG_KEEP_BYTES,
+            );
+        }
+
+        let meta = fs::metadata(&log_file).unwrap();
+        assert!(
+            meta.len() <= EVENTS_LOG_MAX_BYTES,
+            "events.log must stay <= {} bytes, got {}",
+            EVENTS_LOG_MAX_BYTES,
+            meta.len()
+        );
+        assert!(
+            meta.len() >= (EVENTS_LOG_KEEP_BYTES as u64) / 2,
+            "events.log should retain recent history after rotation, got {} bytes",
+            meta.len()
+        );
+
+        let contents = fs::read_to_string(&log_file).expect("rotated log must be valid UTF-8");
+        assert!(
+            contents.contains("event-0999"),
+            "newest event must be preserved after rotation"
+        );
+        assert!(
+            !contents.contains("event-0000"),
+            "oldest event must have been rotated out"
+        );
+        // Every line should start cleanly with `[` (aligned on newline boundary) and sanitize newlines.
+        for line in contents.lines() {
+            assert!(
+                line.starts_with('[') && line.contains("pid=") && line.contains("[lifecycle]"),
+                "unexpected malformed rotated line: {line}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_logged_and_never_silently_overwritten() {
+        let tmp_dir = make_temp_dir("corrupt-cfg");
+        let cfg_file = tmp_dir.join("config.json");
+        let events_file = tmp_dir.join("events.log");
+        let corrupt_bytes = "{ \"version\": 3, \"bars\": [ BROKEN JSON ";
+        fs::write(&cfg_file, corrupt_bytes).unwrap();
+
+        // 1. Direct `load_or_create_config_at` returns Err and preserves original + backup.
+        let err = load_or_create_config_at(&cfg_file, None, Some(&[]), Some(&events_file))
+            .unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
+        assert_eq!(
+            fs::read_to_string(&cfg_file).unwrap(),
+            corrupt_bytes,
+            "corrupt config.json must NEVER be silently overwritten"
+        );
+
+        let backups: Vec<PathBuf> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.corrupt.") && n.ends_with(".json"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected 1 corrupt backup file");
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt_bytes);
+
+        let log_contents = fs::read_to_string(&events_file).unwrap();
+        assert!(log_contents.contains("[config]"));
+        assert!(log_contents.contains("config.corrupt."));
+
+        // 2. Safe wrapper returns fallback default config + warning status without overwriting file.
+        let (safe_cfg, warning) =
+            load_or_create_config_safe_at(&cfg_file, None, Some(&[]), Some(&events_file));
+        assert_eq!(safe_cfg.version, 3);
+        assert!(warning.is_some());
+        assert!(warning.unwrap().contains("config.corrupt."));
+        assert_eq!(
+            fs::read_to_string(&cfg_file).unwrap(),
+            corrupt_bytes,
+            "safe wrapper must still preserve corrupt config.json on disk"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

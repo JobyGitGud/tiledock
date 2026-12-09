@@ -12,6 +12,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tiny_skia::{
     Color as SkiaColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
@@ -44,16 +45,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, WindowFromPoint, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MA_NOACTIVATE, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
-    WM_NCRBUTTONDOWN, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetForegroundWindow, GetWindowLongPtrW, KillTimer, LoadCursorW, MsgWaitForMultipleObjects,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
+    IDC_IBEAM, MA_NOACTIVATE, MSG, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NULL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::theme::{Color, Theme};
@@ -164,18 +166,18 @@ pub fn show_popup_menu(
         return None;
     }
 
-    let session = Box::new(RefCell::new(PopupMenuSession::new(theme, monitor.clone())));
-    let session_ptr: *const RefCell<PopupMenuSession<'_>> = &*session;
+    let session_box = Box::new(PopupSessionBox::new(theme, monitor.clone()));
+    let session_ptr: *const PopupSessionBox<'_> = &*session_box;
 
-    if !open_popup_root_level(&session, session_ptr, anchor_screen, items.to_vec()) {
-        destroy_all_popup_levels(&session);
+    if !open_popup_root_level(&session_box, session_ptr, anchor_screen, items.to_vec()) {
+        destroy_all_popup_levels(&session_box.session);
         return None;
     }
 
-    run_popup_modal_loop(&session);
-    let result = session.borrow().result;
+    run_popup_modal_loop(&session_box, session_ptr);
+    let result = session_box.session.try_borrow().ok().and_then(|s| s.result);
     // Explicit cleanup + Drop safety net ensure ZERO leaked root or submenu HWNDs.
-    destroy_all_popup_levels(&session);
+    destroy_all_popup_levels(&session_box.session);
     result
 }
 
@@ -204,7 +206,7 @@ pub fn show_input_dialog(
     };
 
     let layout = compute_input_dialog_layout(monitor);
-    let state = Box::new(RefCell::new(InputDialogSession {
+    let state_box = Box::new(DialogSessionBox::new(InputDialogSession {
         theme,
         monitor: monitor.clone(),
         layout,
@@ -219,22 +221,31 @@ pub fn show_input_dialog(
         pressed_btn: DialogButton::None,
         pending_high_surrogate: None,
         hwnd: 0,
+        ready_for_deactivate: false,
+        ever_foreground: false,
+        prev_mouse_buttons_down: 0,
+        prev_escape_down: false,
         done: false,
         result: None,
     }));
 
-    let state_ptr: *const RefCell<InputDialogSession<'_>> = &*state;
+    let state_ptr: *const DialogSessionBox<'_> = &*state_box;
     let hwnd = create_layered_popup(
         DIALOG_CLASS_NAME,
         "TileDock Dialog",
         false,
         state_ptr as isize,
     )?;
-    {
-        let mut st = state.borrow_mut();
+    if let Ok(mut st) = state_box.session.try_borrow_mut() {
         st.hwnd = hwnd.0 as isize;
         st.ensure_caret_visible();
         st.present();
+    } else {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+        return None;
     }
 
     unsafe {
@@ -252,93 +263,214 @@ pub fn show_input_dialog(
         let _ = SetActiveWindow(hwnd);
         let _ = SetFocus(hwnd);
         let _ = SetTimer(hwnd, TIMER_CARET_BLINK, CARET_BLINK_MS, None);
+        let _ = SetTimer(hwnd, TIMER_OUTSIDE_CLICK, OUTSIDE_CLICK_POLL_MS, None);
     }
 
-    run_dialog_modal_loop(&state);
-    let result = state.borrow().result.clone();
+    if let Ok(mut st) = state_box.session.try_borrow_mut() {
+        st.prev_mouse_buttons_down = async_mouse_buttons_mask();
+        st.prev_escape_down = is_async_key_down(VK_ESCAPE.0 as i32);
+        st.ever_foreground = unsafe { st.owns_hwnd(GetForegroundWindow()) };
+        st.ready_for_deactivate = true;
+    }
+    state_box.ready_for_deactivate.store(true, Ordering::Release);
+
+    run_dialog_modal_loop(&state_box);
+    let result = state_box
+        .session
+        .try_borrow()
+        .ok()
+        .and_then(|s| s.result.clone());
     // Explicit cleanup + Drop safety net ensure ZERO leaked dialog HWNDs.
-    destroy_dialog_session_window(&state);
+    destroy_dialog_session_window(&state_box.session);
     result
 }
 
-fn run_popup_modal_loop(session: &RefCell<PopupMenuSession<'_>>) {
+/// Applies any pending atomic `dismiss_requested` flag on `session_box` and returns `true`
+/// if the popup modal loop should terminate. Never panics on `RefCell` borrow contention.
+fn apply_pending_popup_dismiss<'a>(
+    session_box: &PopupSessionBox<'a>,
+    session_ptr: *const PopupSessionBox<'a>,
+) -> bool {
+    let dismiss_req = session_box.dismiss_requested.load(Ordering::Acquire);
+    let (done, action) = match session_box.session.try_borrow_mut() {
+        Ok(mut s) => {
+            if dismiss_req && !s.done {
+                let act = s.dismiss();
+                (true, act)
+            } else {
+                (s.done, PopupAction::None)
+            }
+        }
+        Err(_) => (dismiss_req, PopupAction::None),
+    };
+    execute_popup_action(session_box, session_ptr, action);
+    done
+}
+
+/// Applies any pending atomic `dismiss_requested` flag on `state_box` and returns `true`
+/// if the dialog modal loop should terminate. Never panics on `RefCell` borrow contention.
+fn apply_pending_dialog_dismiss(state_box: &DialogSessionBox<'_>) -> bool {
+    let dismiss_req = state_box.dismiss_requested.load(Ordering::Acquire);
+    let (done, action) = match state_box.session.try_borrow_mut() {
+        Ok(mut st) => {
+            if dismiss_req && !st.done {
+                let act = st.cancel();
+                (true, act)
+            } else {
+                (st.done, DialogAction::None)
+            }
+        }
+        Err(_) => (dismiss_req, DialogAction::None),
+    };
+    execute_dialog_action(action);
+    done
+}
+
+fn run_popup_modal_loop<'a>(
+    session_box: &PopupSessionBox<'a>,
+    session_ptr: *const PopupSessionBox<'a>,
+) {
     let mut msg = MSG::default();
     unsafe {
-        while !session.borrow().done {
-            let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 <= 0 {
-                if ret.0 == 0 {
-                    // Re-post WM_QUIT so the host application loop exits cleanly too.
-                    PostQuitMessage(msg.wParam.0 as i32);
-                }
+        loop {
+            if apply_pending_popup_dismiss(session_box, session_ptr) {
                 break;
             }
-            let owns = session.borrow().owns_hwnd(msg.hwnd);
-            if !owns {
-                match msg.message {
-                    WM_LBUTTONDOWN
-                    | WM_RBUTTONDOWN
-                    | WM_MBUTTONDOWN
-                    | WM_NCLBUTTONDOWN
-                    | WM_NCRBUTTONDOWN
-                    | WM_NCMBUTTONDOWN => {
-                        // Click landed on another TileDock window (dock bar / panel / preview):
-                        // dismiss the popup menu cleanly and swallow the click so nothing underneath fires.
-                        let action = session.borrow_mut().dismiss();
-                        execute_popup_action(session, session as *const _, action);
-                        continue;
+
+            let mut got_quit = false;
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    // Re-post WM_QUIT so the host application loop exits cleanly too.
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    got_quit = true;
+                    break;
+                }
+                let owns = session_box
+                    .session
+                    .try_borrow()
+                    .map(|s| s.owns_hwnd(msg.hwnd))
+                    .unwrap_or(false);
+                if !owns {
+                    match msg.message {
+                        WM_LBUTTONDOWN
+                        | WM_RBUTTONDOWN
+                        | WM_MBUTTONDOWN
+                        | WM_NCLBUTTONDOWN
+                        | WM_NCRBUTTONDOWN
+                        | WM_NCMBUTTONDOWN => {
+                            // Click landed on another TileDock window (dock bar / panel / preview):
+                            // dismiss the popup menu cleanly and swallow the click so nothing underneath fires.
+                            session_box.dismiss_requested.store(true, Ordering::Release);
+                            if apply_pending_popup_dismiss(session_box, session_ptr) {
+                                return;
+                            }
+                            continue;
+                        }
+                        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL => {
+                            // Swallow stray button-up / wheel events for non-menu windows while open.
+                            continue;
+                        }
+                        _ => {}
                     }
-                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL => {
-                        // Swallow stray button-up / wheel events for non-menu windows while open.
-                        continue;
-                    }
-                    _ => {}
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+
+                if apply_pending_popup_dismiss(session_box, session_ptr) {
+                    return;
                 }
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+
+            if got_quit || apply_pending_popup_dismiss(session_box, session_ptr) {
+                break;
+            }
+
+            // Fallback outside-click / Escape / foreground watchdog poll: guarantees clean
+            // dismissal even if `SetTimer` failed or Windows denied `SetForegroundWindow`.
+            let watchdog_action = session_box
+                .session
+                .try_borrow_mut()
+                .map(|mut s| s.handle_outside_click_watchdog())
+                .unwrap_or(PopupAction::None);
+            execute_popup_action(session_box, session_ptr, watchdog_action);
+
+            if apply_pending_popup_dismiss(session_box, session_ptr) {
+                break;
+            }
+
+            let _ = MsgWaitForMultipleObjects(None, false, OUTSIDE_CLICK_POLL_MS, QS_ALLINPUT);
         }
     }
 }
 
-fn run_dialog_modal_loop(state: &RefCell<InputDialogSession<'_>>) {
+fn run_dialog_modal_loop(state_box: &DialogSessionBox<'_>) {
     let mut msg = MSG::default();
     unsafe {
-        while !state.borrow().done {
-            let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 <= 0 {
-                if ret.0 == 0 {
-                    PostQuitMessage(msg.wParam.0 as i32);
-                }
+        loop {
+            if apply_pending_dialog_dismiss(state_box) {
                 break;
             }
-            let (owns, dlg_hwnd) = {
-                let st = state.borrow();
-                (st.owns_hwnd(msg.hwnd), st.hwnd)
-            };
-            if !owns {
-                match msg.message {
-                    WM_LBUTTONDOWN
-                    | WM_RBUTTONDOWN
-                    | WM_MBUTTONDOWN
-                    | WM_NCLBUTTONDOWN
-                    | WM_NCRBUTTONDOWN
-                    | WM_NCMBUTTONDOWN => {
-                        if dlg_hwnd != 0 {
-                            let dlg = HWND(dlg_hwnd as *mut c_void);
-                            let _ = SetForegroundWindow(dlg);
-                            let _ = SetFocus(dlg);
+
+            let mut got_quit = false;
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                    got_quit = true;
+                    break;
+                }
+                let owns = state_box
+                    .session
+                    .try_borrow()
+                    .map(|st| st.owns_hwnd(msg.hwnd))
+                    .unwrap_or(false);
+                if !owns {
+                    match msg.message {
+                        WM_LBUTTONDOWN
+                        | WM_RBUTTONDOWN
+                        | WM_MBUTTONDOWN
+                        | WM_NCLBUTTONDOWN
+                        | WM_NCRBUTTONDOWN
+                        | WM_NCMBUTTONDOWN => {
+                            // Click landed outside the dialog on another TileDock window:
+                            // cancel cleanly and swallow the click so the dialog can never trap the app.
+                            state_box.dismiss_requested.store(true, Ordering::Release);
+                            if apply_pending_dialog_dismiss(state_box) {
+                                return;
+                            }
+                            continue;
                         }
-                        continue;
+                        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL => {
+                            continue;
+                        }
+                        _ => {}
                     }
-                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL => {
-                        continue;
-                    }
-                    _ => {}
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+
+                if apply_pending_dialog_dismiss(state_box) {
+                    return;
                 }
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+
+            if got_quit || apply_pending_dialog_dismiss(state_box) {
+                break;
+            }
+
+            // Fallback outside-click / Escape / foreground watchdog poll: guarantees clean
+            // dismissal even if `SetTimer` failed or Windows denied `SetForegroundWindow`.
+            let watchdog_action = state_box
+                .session
+                .try_borrow_mut()
+                .map(|mut st| st.handle_outside_click_watchdog())
+                .unwrap_or(DialogAction::None);
+            execute_dialog_action(watchdog_action);
+
+            if apply_pending_dialog_dismiss(state_box) {
+                break;
+            }
+
+            let _ = MsgWaitForMultipleObjects(None, false, OUTSIDE_CLICK_POLL_MS, QS_ALLINPUT);
         }
     }
 }
@@ -961,6 +1093,65 @@ fn async_mouse_buttons_mask() -> u8 {
     mask
 }
 
+fn is_async_key_down(vk: i32) -> bool {
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+/// Heap-owned wrapper for `PopupMenuSession` pairing the `RefCell` with lock-free atomic
+/// dismissal state so re-entrant `WM_ACTIVATE(WA_INACTIVE)` / `WM_CANCELMODE` / `WM_CLOSE`
+/// messages can NEVER be dropped even if `try_borrow_mut()` is busy inside `present()`.
+struct PopupSessionBox<'a> {
+    session: RefCell<PopupMenuSession<'a>>,
+    dismiss_requested: Arc<AtomicBool>,
+    ready_for_deactivate: AtomicBool,
+}
+
+impl<'a> PopupSessionBox<'a> {
+    fn new(theme: &'a Theme, monitor: MonitorInfo) -> Self {
+        Self {
+            session: RefCell::new(PopupMenuSession::new(theme, monitor)),
+            dismiss_requested: Arc::new(AtomicBool::new(false)),
+            ready_for_deactivate: AtomicBool::new(false),
+        }
+    }
+
+    fn request_dismiss(&self, wake_hwnd: HWND) {
+        self.dismiss_requested.store(true, Ordering::Release);
+        if !wake_hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(wake_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Records atomic dismissal before attempting `try_borrow_mut()` so a deactivation or cancel
+    /// during synchronous Win32 re-entrancy (`present()`, `SetWindowPos()`, etc.) is never lost.
+    fn note_reentrant_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM, wake_hwnd: HWND) {
+        match msg {
+            WM_CANCELMODE | WM_CLOSE => {
+                self.request_dismiss(wake_hwnd);
+            }
+            WM_ACTIVATE => {
+                let active_state = (wparam.0 & 0xFFFF) as u32;
+                if active_state == WA_INACTIVE
+                    && self.ready_for_deactivate.load(Ordering::Acquire)
+                {
+                    let other_hwnd = HWND(lparam.0 as *mut c_void);
+                    let owned_other = self
+                        .session
+                        .try_borrow()
+                        .map(|s| s.owns_hwnd(other_hwnd))
+                        .unwrap_or(false);
+                    if !owned_other {
+                        self.request_dismiss(wake_hwnd);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct PopupMenuSession<'a> {
     theme: &'a Theme,
     monitor: MonitorInfo,
@@ -970,6 +1161,7 @@ struct PopupMenuSession<'a> {
     saw_button_down: bool,
     ever_foreground: bool,
     prev_mouse_buttons_down: u8,
+    prev_escape_down: bool,
     done: bool,
     result: Option<u32>,
 }
@@ -991,6 +1183,7 @@ impl<'a> PopupMenuSession<'a> {
             saw_button_down: false,
             ever_foreground: false,
             prev_mouse_buttons_down: 0,
+            prev_escape_down: false,
             done: false,
             result: None,
         }
@@ -1105,6 +1298,14 @@ impl<'a> PopupMenuSession<'a> {
         if self.owns_hwnd(fg) {
             self.ever_foreground = true;
         } else if self.ever_foreground && !fg.0.is_null() {
+            return self.dismiss();
+        }
+
+        // Edge-triggered Escape poll so Esc ALWAYS dismisses even if Windows denied foreground focus.
+        let esc_down = is_async_key_down(VK_ESCAPE.0 as i32);
+        let freshly_escaped = esc_down && !self.prev_escape_down;
+        self.prev_escape_down = esc_down;
+        if freshly_escaped {
             return self.dismiss();
         }
 
@@ -1415,13 +1616,15 @@ impl<'a> PopupMenuSession<'a> {
 }
 
 fn open_popup_root_level<'a>(
-    session_cell: &RefCell<PopupMenuSession<'a>>,
-    session_ptr: *const RefCell<PopupMenuSession<'a>>,
+    session_box: &PopupSessionBox<'a>,
+    session_ptr: *const PopupSessionBox<'a>,
     anchor_screen: (i32, i32),
     items: Vec<MenuEntry>,
 ) -> bool {
     let layout = {
-        let s = session_cell.borrow();
+        let Ok(s) = session_box.session.try_borrow() else {
+            return false;
+        };
         PopupMenuLayout::compute_root(s.theme, &items, anchor_screen, &s.monitor)
     };
     let mut binding = Box::new(MenuWindowBinding {
@@ -1439,8 +1642,7 @@ fn open_popup_root_level<'a>(
         return false;
     };
 
-    {
-        let mut s = session_cell.borrow_mut();
+    if let Ok(mut s) = session_box.session.try_borrow_mut() {
         let level = MenuLevel {
             hwnd: hwnd.0 as isize,
             binding,
@@ -1455,6 +1657,13 @@ fn open_popup_root_level<'a>(
         level.present(s.theme);
         s.levels.push(level);
         s.active_level = 0;
+    } else {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+        drop(binding);
+        return false;
     }
 
     unsafe {
@@ -1474,11 +1683,13 @@ fn open_popup_root_level<'a>(
         let _ = SetTimer(hwnd, TIMER_OUTSIDE_CLICK, OUTSIDE_CLICK_POLL_MS, None);
     }
 
-    if let Ok(mut s) = session_cell.try_borrow_mut() {
+    if let Ok(mut s) = session_box.session.try_borrow_mut() {
         s.prev_mouse_buttons_down = async_mouse_buttons_mask();
+        s.prev_escape_down = is_async_key_down(VK_ESCAPE.0 as i32);
         s.ever_foreground = unsafe { s.owns_hwnd(GetForegroundWindow()) };
         s.ready_for_deactivate = true;
     }
+    session_box.ready_for_deactivate.store(true, Ordering::Release);
     true
 }
 
@@ -1507,12 +1718,13 @@ fn close_popup_levels_after(session_cell: &RefCell<PopupMenuSession<'_>>, keep_l
 }
 
 fn open_popup_submenu<'a>(
-    session_cell: &RefCell<PopupMenuSession<'a>>,
-    session_ptr: *const RefCell<PopupMenuSession<'a>>,
+    session_box: &PopupSessionBox<'a>,
+    session_ptr: *const PopupSessionBox<'a>,
     parent_level: usize,
     row_idx: usize,
     select_first: bool,
 ) {
+    let session_cell = &session_box.session;
     // Fast path: submenu for this exact row is already open.
     {
         let Ok(mut s) = session_cell.try_borrow_mut() else {
@@ -1650,8 +1862,8 @@ fn open_popup_submenu<'a>(
 }
 
 fn execute_popup_action<'a>(
-    session_cell: &RefCell<PopupMenuSession<'a>>,
-    session_ptr: *const RefCell<PopupMenuSession<'a>>,
+    session_box: &PopupSessionBox<'a>,
+    session_ptr: *const PopupSessionBox<'a>,
     action: PopupAction,
 ) {
     match action {
@@ -1673,10 +1885,10 @@ fn execute_popup_action<'a>(
             row_idx,
             select_first,
         } => {
-            open_popup_submenu(session_cell, session_ptr, parent_level, row_idx, select_first);
+            open_popup_submenu(session_box, session_ptr, parent_level, row_idx, select_first);
         }
         PopupAction::CloseLevelsAfter { keep_level } => {
-            close_popup_levels_after(session_cell, keep_level);
+            close_popup_levels_after(&session_box.session, keep_level);
         }
     }
 }
@@ -1727,16 +1939,20 @@ unsafe extern "system" fn popup_menu_wnd_proc(
         if binding_ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let session_ptr = (*binding_ptr).session as *const RefCell<PopupMenuSession<'_>>;
+        let session_ptr = (*binding_ptr).session as *const PopupSessionBox<'_>;
         let level_idx = (*binding_ptr).level;
         if session_ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let session_cell = &*session_ptr;
+        let session_box = &*session_ptr;
+        // Record dismissal atomically BEFORE trying `RefCell::try_borrow_mut()` so a re-entrant
+        // deactivation/cancel/close during `present()` can NEVER be lost.
+        session_box.note_reentrant_message(msg, wparam, lparam, hwnd);
+
         let mut action = PopupAction::None;
         let mut handled: Option<LRESULT> = None;
 
-        if let Ok(mut session) = session_cell.try_borrow_mut() {
+        if let Ok(mut session) = session_box.session.try_borrow_mut() {
             if session.done {
                 return match msg {
                     WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -1806,7 +2022,7 @@ unsafe extern "system" fn popup_menu_wnd_proc(
         }
 
         // Execute Win32 window-lifecycle side effects strictly after releasing the RefCell borrow.
-        execute_popup_action(session_cell, session_ptr, action);
+        execute_popup_action(session_box, session_ptr, action);
 
         if let Some(res) = handled {
             res
@@ -2200,9 +2416,63 @@ fn destroy_dialog_session_window(state_cell: &RefCell<InputDialogSession<'_>>) {
         let hwnd = HWND(hwnd_raw as *mut c_void);
         unsafe {
             let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
+            let _ = KillTimer(hwnd, TIMER_OUTSIDE_CLICK);
             let _ = ShowWindow(hwnd, SW_HIDE);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+/// Heap-owned wrapper for `InputDialogSession` pairing the `RefCell` with lock-free atomic
+/// dismissal state so re-entrant `WM_ACTIVATE(WA_INACTIVE)` / `WM_CANCELMODE` / `WM_CLOSE`
+/// messages can NEVER be dropped even if `try_borrow_mut()` is busy inside `present()`.
+struct DialogSessionBox<'a> {
+    session: RefCell<InputDialogSession<'a>>,
+    dismiss_requested: Arc<AtomicBool>,
+    ready_for_deactivate: AtomicBool,
+}
+
+impl<'a> DialogSessionBox<'a> {
+    fn new(session: InputDialogSession<'a>) -> Self {
+        Self {
+            session: RefCell::new(session),
+            dismiss_requested: Arc::new(AtomicBool::new(false)),
+            ready_for_deactivate: AtomicBool::new(false),
+        }
+    }
+
+    fn request_dismiss(&self, wake_hwnd: HWND) {
+        self.dismiss_requested.store(true, Ordering::Release);
+        if !wake_hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(wake_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn note_reentrant_message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM, wake_hwnd: HWND) {
+        match msg {
+            WM_CANCELMODE | WM_CLOSE => {
+                self.request_dismiss(wake_hwnd);
+            }
+            WM_ACTIVATE => {
+                let active_state = (wparam.0 & 0xFFFF) as u32;
+                if active_state == WA_INACTIVE
+                    && self.ready_for_deactivate.load(Ordering::Acquire)
+                {
+                    let other_hwnd = HWND(lparam.0 as *mut c_void);
+                    let owned_other = self
+                        .session
+                        .try_borrow()
+                        .map(|s| s.owns_hwnd(other_hwnd))
+                        .unwrap_or(false);
+                    if !owned_other {
+                        self.request_dismiss(wake_hwnd);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2222,6 +2492,10 @@ struct InputDialogSession<'a> {
     pressed_btn: DialogButton,
     pending_high_surrogate: Option<u16>,
     hwnd: isize,
+    ready_for_deactivate: bool,
+    ever_foreground: bool,
+    prev_mouse_buttons_down: u8,
+    prev_escape_down: bool,
     done: bool,
     result: Option<String>,
 }
@@ -2327,11 +2601,49 @@ impl<'a> InputDialogSession<'a> {
             self.hwnd = 0;
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
+                let _ = KillTimer(hwnd, TIMER_OUTSIDE_CLICK);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(hwnd);
             }
         }
+    }
+
+    fn handle_outside_click_watchdog(&mut self) -> DialogAction {
+        if self.done || !self.ready_for_deactivate {
+            return DialogAction::None;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if self.owns_hwnd(fg) {
+            self.ever_foreground = true;
+        } else if self.ever_foreground && !fg.0.is_null() {
+            return self.cancel();
+        }
+
+        // Edge-triggered Escape poll so Esc ALWAYS cancels even if Windows denied foreground focus.
+        let esc_down = is_async_key_down(VK_ESCAPE.0 as i32);
+        let freshly_escaped = esc_down && !self.prev_escape_down;
+        self.prev_escape_down = esc_down;
+        if freshly_escaped {
+            return self.cancel();
+        }
+
+        let cur_mask = async_mouse_buttons_mask();
+        let freshly_pressed = cur_mask & !self.prev_mouse_buttons_down;
+        self.prev_mouse_buttons_down = cur_mask;
+
+        if freshly_pressed != 0 && !self.selecting_with_mouse {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor).is_ok() }
+                && !self.layout.card_screen_rect.contains(cursor.x, cursor.y)
+            {
+                let under = unsafe { WindowFromPoint(cursor) };
+                if !self.owns_hwnd(under) {
+                    return self.cancel();
+                }
+            }
+        }
+        DialogAction::None
     }
 
     fn try_confirm(&mut self) -> DialogAction {
@@ -2704,24 +3016,41 @@ unsafe extern "system" fn input_dialog_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     panic::catch_unwind(AssertUnwindSafe(|| {
-        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<InputDialogSession>;
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const DialogSessionBox<'_>;
         if state_ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state_cell = &*state_ptr;
+        let state_box = &*state_ptr;
+        // Record dismissal atomically BEFORE trying `RefCell::try_borrow_mut()` so a re-entrant
+        // deactivation/cancel/close during `present()` can NEVER be lost.
+        state_box.note_reentrant_message(msg, wparam, lparam, hwnd);
+
         let mut action = DialogAction::None;
         let mut handled: Option<LRESULT> = None;
 
-        if let Ok(mut state) = state_cell.try_borrow_mut() {
+        if let Ok(mut state) = state_box.session.try_borrow_mut() {
             if state.done {
                 return match msg {
-                    WM_CLOSE | WM_TIMER | WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_LBUTTONDBLCLK
-                    | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => LRESULT(0),
+                    WM_ACTIVATE | WM_CANCELMODE | WM_CLOSE | WM_TIMER | WM_KEYDOWN | WM_CHAR
+                    | WM_MOUSEMOVE | WM_LBUTTONDBLCLK | WM_LBUTTONDOWN | WM_LBUTTONUP
+                    | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_CAPTURECHANGED => LRESULT(0),
                     _ => DefWindowProcW(hwnd, msg, wparam, lparam),
                 };
             }
             match msg {
-                WM_CLOSE => {
+                WM_ACTIVATE => {
+                    let active_state = (wparam.0 & 0xFFFF) as u32;
+                    if active_state == WA_INACTIVE && state.ready_for_deactivate {
+                        let other_hwnd = HWND(lparam.0 as *mut c_void);
+                        if !state.owns_hwnd(other_hwnd) {
+                            action = state.cancel();
+                        }
+                    } else if active_state != WA_INACTIVE {
+                        state.ever_foreground = true;
+                    }
+                    handled = Some(LRESULT(0));
+                }
+                WM_CANCELMODE | WM_CLOSE => {
                     action = state.cancel();
                     handled = Some(LRESULT(0));
                 }
@@ -2734,6 +3063,8 @@ unsafe extern "system" fn input_dialog_wnd_proc(
                     if wparam.0 == TIMER_CARET_BLINK {
                         state.caret_visible = !state.caret_visible;
                         state.present();
+                    } else if wparam.0 == TIMER_OUTSIDE_CLICK {
+                        action = state.handle_outside_click_watchdog();
                     }
                     handled = Some(LRESULT(0));
                 }
@@ -2794,17 +3125,30 @@ unsafe extern "system" fn input_dialog_wnd_proc(
                     let (x, y) = unpack_lparam_xy(lparam);
                     let scale = state.layout.dpi_scale.max(0.5);
                     let pt = Point::new(x as f32 / scale, y as f32 / scale);
-                    let hit = state.hit_test(pt);
-                    state.pressed_btn = hit;
-                    if hit == DialogButton::Input {
-                        let shift = is_key_down(VK_SHIFT.0 as i32);
-                        let idx = state.char_index_at_logical_x(pt.x);
-                        state.edit.set_cursor(idx, shift);
-                        state.selecting_with_mouse = true;
-                        action = DialogAction::SetCapture(hwnd.0 as isize);
-                        state.ensure_caret_visible();
-                        state.reset_caret_blink();
-                        state.present();
+                    if !state.layout.card_rect.contains(pt) {
+                        action = state.cancel();
+                    } else {
+                        let hit = state.hit_test(pt);
+                        state.pressed_btn = hit;
+                        if hit == DialogButton::Input {
+                            let shift = is_key_down(VK_SHIFT.0 as i32);
+                            let idx = state.char_index_at_logical_x(pt.x);
+                            state.edit.set_cursor(idx, shift);
+                            state.selecting_with_mouse = true;
+                            action = DialogAction::SetCapture(hwnd.0 as isize);
+                            state.ensure_caret_visible();
+                            state.reset_caret_blink();
+                            state.present();
+                        }
+                    }
+                    handled = Some(LRESULT(0));
+                }
+                WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                    let (x, y) = unpack_lparam_xy(lparam);
+                    let scale = state.layout.dpi_scale.max(0.5);
+                    let pt = Point::new(x as f32 / scale, y as f32 / scale);
+                    if !state.layout.card_rect.contains(pt) {
+                        action = state.cancel();
                     }
                     handled = Some(LRESULT(0));
                 }
@@ -3853,6 +4197,10 @@ mod tests {
             pressed_btn: DialogButton::None,
             pending_high_surrogate: None,
             hwnd: 0,
+            ready_for_deactivate: false,
+            ever_foreground: false,
+            prev_mouse_buttons_down: 0,
+            prev_escape_down: false,
             done: false,
             result: None,
         });
@@ -3866,5 +4214,149 @@ mod tests {
         ));
         assert!(dlg_cell.borrow().done);
         assert_eq!(dlg_cell.borrow().result.as_deref(), Some("Utilities"));
+    }
+
+    #[test]
+    fn popup_session_dismiss_requested_survives_reentrant_refcell_borrow() {
+        let theme = Theme::without_fonts();
+        let monitor = MonitorInfo::fallback_primary();
+        let items = sample_entries();
+        let root_layout = PopupMenuLayout::compute_root(&theme, &items, (100, 100), &monitor);
+
+        // 1. WM_ACTIVATE(WA_INACTIVE) during an active RefCell borrow_mut() (e.g. inside present())
+        //    must NEVER panic or drop dismissal once ready_for_deactivate is true.
+        let session_box = PopupSessionBox::new(&theme, monitor.clone());
+        let session_ptr: *const PopupSessionBox<'_> = &session_box;
+        session_box
+            .session
+            .borrow_mut()
+            .levels
+            .push(make_headless_level(items.clone(), root_layout.clone(), 0));
+
+        {
+            let _active_borrow = session_box.session.borrow_mut();
+
+            // Before ready_for_deactivate is true, WA_INACTIVE must not prematurely dismiss.
+            session_box.note_reentrant_message(
+                WM_ACTIVATE,
+                WPARAM(WA_INACTIVE as usize),
+                LPARAM(0),
+                HWND(std::ptr::null_mut()),
+            );
+            assert!(!session_box.dismiss_requested.load(Ordering::Acquire));
+
+            // Once ready, WA_INACTIVE sets dismiss_requested atomically even while RefCell is borrowed!
+            session_box
+                .ready_for_deactivate
+                .store(true, Ordering::Release);
+            session_box.note_reentrant_message(
+                WM_ACTIVATE,
+                WPARAM(WA_INACTIVE as usize),
+                LPARAM(0),
+                HWND(std::ptr::null_mut()),
+            );
+            assert!(session_box.dismiss_requested.load(Ordering::Acquire));
+            // Modal loop check while still borrowed does not panic and reports done=true.
+            assert!(apply_pending_popup_dismiss(&session_box, session_ptr));
+        }
+
+        // Once the borrow ends, modal loop applies the pending dismissal cleanly.
+        assert!(apply_pending_popup_dismiss(&session_box, session_ptr));
+        assert!(session_box.session.borrow().done);
+        assert_eq!(session_box.session.borrow().result, None);
+
+        // 2. WM_CANCELMODE and WM_CLOSE always request dismissal even while borrowed & not ready.
+        for msg in [WM_CANCELMODE, WM_CLOSE] {
+            let sb = PopupSessionBox::new(&theme, monitor.clone());
+            let ptr: *const PopupSessionBox<'_> = &sb;
+            sb.session
+                .borrow_mut()
+                .levels
+                .push(make_headless_level(items.clone(), root_layout.clone(), 0));
+            {
+                let _active_borrow = sb.session.borrow_mut();
+                sb.note_reentrant_message(msg, WPARAM(0), LPARAM(0), HWND(std::ptr::null_mut()));
+                assert!(sb.dismiss_requested.load(Ordering::Acquire));
+            }
+            assert!(apply_pending_popup_dismiss(&sb, ptr));
+            assert!(sb.session.borrow().done);
+            assert_eq!(sb.session.borrow().result, None);
+        }
+    }
+
+    #[test]
+    fn dialog_session_dismiss_requested_survives_reentrant_refcell_borrow() {
+        let theme = Theme::without_fonts();
+        let monitor = MonitorInfo::fallback_primary();
+
+        let make_box = || {
+            DialogSessionBox::new(InputDialogSession {
+                theme: &theme,
+                monitor: monitor.clone(),
+                layout: compute_input_dialog_layout(&monitor),
+                title: "Rename".into(),
+                prompt: "Enter name:".into(),
+                confirm_label: "Save".into(),
+                edit: TextEditState::new("Work"),
+                text_scroll_x: 0.0,
+                caret_visible: true,
+                selecting_with_mouse: false,
+                hovered_btn: DialogButton::None,
+                pressed_btn: DialogButton::None,
+                pending_high_surrogate: None,
+                hwnd: 0,
+                ready_for_deactivate: false,
+                ever_foreground: false,
+                prev_mouse_buttons_down: 0,
+                prev_escape_down: false,
+                done: false,
+                result: None,
+            })
+        };
+
+        // 1. WM_ACTIVATE(WA_INACTIVE) while RefCell is borrowed must set dismiss_requested without panic.
+        let state_box = make_box();
+        {
+            let _active_borrow = state_box.session.borrow_mut();
+
+            // Ignored before ready_for_deactivate.
+            state_box.note_reentrant_message(
+                WM_ACTIVATE,
+                WPARAM(WA_INACTIVE as usize),
+                LPARAM(0),
+                HWND(std::ptr::null_mut()),
+            );
+            assert!(!state_box.dismiss_requested.load(Ordering::Acquire));
+
+            // Honored after ready_for_deactivate even while RefCell is mutably borrowed.
+            state_box
+                .ready_for_deactivate
+                .store(true, Ordering::Release);
+            state_box.note_reentrant_message(
+                WM_ACTIVATE,
+                WPARAM(WA_INACTIVE as usize),
+                LPARAM(0),
+                HWND(std::ptr::null_mut()),
+            );
+            assert!(state_box.dismiss_requested.load(Ordering::Acquire));
+            assert!(apply_pending_dialog_dismiss(&state_box));
+        }
+
+        assert!(apply_pending_dialog_dismiss(&state_box));
+        assert!(state_box.session.borrow().done);
+        assert_eq!(state_box.session.borrow().result, None);
+
+        // 2. WM_CANCELMODE and WM_CLOSE always request dismissal even while borrowed.
+        for msg in [WM_CANCELMODE, WM_CLOSE] {
+            let sb = make_box();
+            {
+                let _active_borrow = sb.session.borrow_mut();
+                sb.note_reentrant_message(msg, WPARAM(0), LPARAM(0), HWND(std::ptr::null_mut()));
+                assert!(sb.dismiss_requested.load(Ordering::Acquire));
+            }
+            assert!(apply_pending_dialog_dismiss(&sb));
+            assert!(sb.session.borrow().done);
+            assert_eq!(sb.session.borrow().result, None);
+        }
     }
 }

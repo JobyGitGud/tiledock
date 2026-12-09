@@ -1058,8 +1058,12 @@ pub struct DesktopIconBackup {
 /// Command-line mode parsed by `main.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
-    /// Normal interactive desktop app mode.
+    /// Default interactive launch: runs the zero-overhead Guardian supervisor which spawns `--worker`.
     Run,
+    /// Runs the interactive desktop worker process (spawned by the Guardian supervisor).
+    RunWorker,
+    /// Runs the interactive desktop worker directly without the Guardian supervisor (`--no-watchdog`).
+    RunDirect,
     /// Render deterministic PNG previews (dock, hover panel, locked panel, media viewer, etc.) to `out_dir`.
     Snapshot { out_dir: PathBuf },
     /// Render clean, privacy-safe showcase PNGs to `dir` for the public GitHub README.

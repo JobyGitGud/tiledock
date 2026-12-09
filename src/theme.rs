@@ -4,6 +4,7 @@
 //! Owned by Builder 2 (`ui-render`).
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use fontdue::{Font, FontSettings};
 
@@ -21,9 +22,10 @@ pub struct PositionedGlyph {
 }
 
 /// Complete visual palette, metrics, and loaded fonts for dock & flyout rendering.
+#[derive(Clone)]
 pub struct Theme {
-    pub font_regular: Option<Font>,
-    pub font_semibold: Option<Font>,
+    pub font_regular: Option<Arc<Font>>,
+    pub font_semibold: Option<Arc<Font>>,
     pub dock_bg: Color,
     pub dock_border: Color,
     pub tile_bg: Color,
@@ -105,23 +107,10 @@ impl Theme {
     pub const PREVIEW_RADIUS: f32 = 16.0;
     pub const MEDIA_STAGE_RADIUS: f32 = 14.0;
 
-    /// Loads Windows Segoe UI fonts (gracefully tolerating missing fonts) and dark frosted-glass tokens.
+    /// Loads Windows Segoe UI fonts (cached once per process, gracefully tolerating missing fonts)
+    /// and dark frosted-glass tokens.
     pub fn default_dark() -> Self {
-        let regular = load_first_available_font(&[
-            "segoeui.ttf",
-            "SegoeUI.ttf",
-            "calibri.ttf",
-            "arial.ttf",
-            "tahoma.ttf",
-        ]);
-        let semibold = load_first_available_font(&[
-            "seguisb.ttf",
-            "segoeuib.ttf",
-            "SegoeUIBold.ttf",
-            "calibrib.ttf",
-            "arialbd.ttf",
-            "tahomabd.ttf",
-        ]);
+        let (regular, semibold) = default_system_fonts();
 
         Self {
             font_regular: regular,
@@ -169,18 +158,24 @@ impl Theme {
     /// Selects the preferred loaded font for regular or semibold weight with cross-fallback.
     pub fn font(&self, semibold: bool) -> Option<&Font> {
         if semibold {
-            self.font_semibold.as_ref().or(self.font_regular.as_ref())
+            self.font_semibold
+                .as_deref()
+                .or(self.font_regular.as_deref())
         } else {
-            self.font_regular.as_ref().or(self.font_semibold.as_ref())
+            self.font_regular
+                .as_deref()
+                .or(self.font_semibold.as_deref())
         }
     }
 
     /// Returns the line height (in pixels) for the given font pixel size.
     pub fn line_height(&self, size_px: f32, semibold: bool) -> f32 {
-        let size_px = size_px.max(1.0);
+        let size_px = sanitize_font_size(size_px);
         if let Some(font) = self.font(semibold) {
             if let Some(lm) = font.horizontal_line_metrics(size_px) {
-                return lm.new_line_size.max(size_px * 1.15);
+                if lm.new_line_size.is_finite() {
+                    return lm.new_line_size.max(size_px * 1.15);
+                }
             }
         }
         size_px * 1.28
@@ -188,10 +183,12 @@ impl Theme {
 
     /// Returns the baseline ascent offset from the top of the line box.
     pub fn ascent(&self, size_px: f32, semibold: bool) -> f32 {
-        let size_px = size_px.max(1.0);
+        let size_px = sanitize_font_size(size_px);
         if let Some(font) = self.font(semibold) {
             if let Some(lm) = font.horizontal_line_metrics(size_px) {
-                return lm.ascent.max(size_px * 0.72);
+                if lm.ascent.is_finite() {
+                    return lm.ascent.max(size_px * 0.72);
+                }
             }
         }
         size_px * 0.82
@@ -202,7 +199,7 @@ impl Theme {
         if text.is_empty() {
             return 0.0;
         }
-        let size_px = size_px.max(1.0);
+        let size_px = sanitize_font_size(size_px);
         let Some(font) = self.font(semibold) else {
             // Reasonable proportional fallback when no system font is available.
             return text.chars().count() as f32 * size_px * 0.56;
@@ -213,14 +210,22 @@ impl Theme {
         for ch in text.chars() {
             if let Some(p) = prev {
                 if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
-                    width += kern;
+                    if kern.is_finite() {
+                        width += kern;
+                    }
                 }
             }
             let metrics = font.metrics(ch, size_px);
-            width += metrics.advance_width;
+            if metrics.advance_width.is_finite() {
+                width += metrics.advance_width;
+            }
             prev = Some(ch);
         }
-        width.max(0.0)
+        if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        }
     }
 
     /// Truncates `text` to a single line that fits within `max_width` px, appending `…` if clipped.
@@ -232,9 +237,10 @@ impl Theme {
         semibold: bool,
     ) -> String {
         let trimmed = text.trim();
-        if trimmed.is_empty() || max_width <= 0.0 {
+        if trimmed.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
             return String::new();
         }
+        let size_px = sanitize_font_size(size_px);
         if self.measure_text(trimmed, size_px, semibold) <= max_width {
             return trimmed.to_string();
         }
@@ -272,9 +278,10 @@ impl Theme {
         semibold: bool,
     ) -> Vec<String> {
         let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if normalized.is_empty() || max_width <= 0.0 {
+        if normalized.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
             return Vec::new();
         }
+        let size_px = sanitize_font_size(size_px);
 
         if self.measure_text(&normalized, size_px, semibold) <= max_width {
             return vec![normalized];
@@ -338,6 +345,7 @@ impl Theme {
         size_px: f32,
         semibold: bool,
     ) -> (f32, f32, Vec<PositionedGlyph>) {
+        let size_px = sanitize_font_size(size_px);
         let line_h = self.line_height(size_px, semibold);
         if text.is_empty() {
             return (0.0, line_h, Vec::new());
@@ -347,7 +355,6 @@ impl Theme {
             return (w, line_h, Vec::new());
         };
 
-        let size_px = size_px.max(1.0);
         let baseline = self.ascent(size_px, semibold);
         let mut cursor_x = 0.0f32;
         let mut prev: Option<char> = None;
@@ -356,7 +363,9 @@ impl Theme {
         for ch in text.chars() {
             if let Some(p) = prev {
                 if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
-                    cursor_x += kern;
+                    if kern.is_finite() {
+                        cursor_x += kern;
+                    }
                 }
             }
 
@@ -372,11 +381,18 @@ impl Theme {
                     bitmap,
                 });
             }
-            cursor_x += metrics.advance_width;
+            if metrics.advance_width.is_finite() {
+                cursor_x += metrics.advance_width;
+            }
             prev = Some(ch);
         }
 
-        (cursor_x.max(0.0), line_h, glyphs)
+        let final_w = if cursor_x.is_finite() {
+            cursor_x.max(0.0)
+        } else {
+            0.0
+        };
+        (final_w, line_h, glyphs)
     }
 
     fn split_token_to_width<'a>(
@@ -402,6 +418,39 @@ impl Theme {
         }
         (token[..split_byte].to_string(), &token[split_byte..])
     }
+}
+
+fn sanitize_font_size(size_px: f32) -> f32 {
+    if size_px.is_finite() {
+        size_px.clamp(1.0, 256.0)
+    } else {
+        12.0
+    }
+}
+
+fn default_system_fonts() -> (Option<Arc<Font>>, Option<Arc<Font>>) {
+    static CACHED: OnceLock<(Option<Arc<Font>>, Option<Arc<Font>>)> = OnceLock::new();
+    let (reg, semi) = CACHED.get_or_init(|| {
+        let regular = load_first_available_font(&[
+            "segoeui.ttf",
+            "SegoeUI.ttf",
+            "calibri.ttf",
+            "arial.ttf",
+            "tahoma.ttf",
+        ])
+        .map(Arc::new);
+        let semibold = load_first_available_font(&[
+            "seguisb.ttf",
+            "segoeuib.ttf",
+            "SegoeUIBold.ttf",
+            "calibrib.ttf",
+            "arialbd.ttf",
+            "tahomabd.ttf",
+        ])
+        .map(Arc::new);
+        (regular, semibold)
+    });
+    (reg.clone(), semi.clone())
 }
 
 fn candidate_font_dirs() -> Vec<PathBuf> {
@@ -517,5 +566,53 @@ mod tests {
         assert!(!lines.is_empty() && lines.len() <= 2);
         let (w, h, glyphs) = theme.rasterize_line("Work", 12.0, false);
         assert!(w > 0.0 && h > 0.0 && glyphs.is_empty());
+    }
+
+    #[test]
+    fn theme_clone_shares_font_arcs_and_default_dark_reuses_cache() {
+        let t1 = Theme::default_dark();
+        let t2 = t1.clone();
+        let t3 = Theme::default_dark();
+
+        match (&t1.font_regular, &t2.font_regular, &t3.font_regular) {
+            (Some(a), Some(b), Some(c)) => {
+                assert!(Arc::ptr_eq(a, b), "Theme::clone must share font_regular Arc");
+                assert!(
+                    Arc::ptr_eq(a, c),
+                    "Theme::default_dark must reuse cached font_regular Arc"
+                );
+            }
+            (None, None, None) => {}
+            _ => panic!("font_regular presence mismatch across clone/default_dark"),
+        }
+
+        match (&t1.font_semibold, &t2.font_semibold, &t3.font_semibold) {
+            (Some(a), Some(b), Some(c)) => {
+                assert!(
+                    Arc::ptr_eq(a, b),
+                    "Theme::clone must share font_semibold Arc"
+                );
+                assert!(
+                    Arc::ptr_eq(a, c),
+                    "Theme::default_dark must reuse cached font_semibold Arc"
+                );
+            }
+            (None, None, None) => {}
+            _ => panic!("font_semibold presence mismatch across clone/default_dark"),
+        }
+    }
+
+    #[test]
+    fn theme_text_helpers_handle_nan_and_infinite_inputs_safely() {
+        let theme = Theme::default_dark();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -50.0, 0.0] {
+            assert!(theme.line_height(bad, false).is_finite());
+            assert!(theme.ascent(bad, true).is_finite());
+            assert!(theme.measure_text("Hello", bad, false).is_finite());
+            let _ = theme.truncate_single_line("Hello World", bad, bad, false);
+            let _ = theme.wrap_two_lines("Hello World Example", bad, bad, true);
+            let (w, h, _) = theme.rasterize_line("Hi", bad, false);
+            assert!(w.is_finite() && h.is_finite());
+        }
     }
 }

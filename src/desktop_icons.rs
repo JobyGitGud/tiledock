@@ -5,10 +5,14 @@
 //!
 //! Owned by Builder 4 (`win-host-v3`).
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
+use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::OsStringExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -16,8 +20,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
-    InvalidateRect, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN, MONITORINFOEXW,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_DIFF,
+    GetWindowRgn, InvalidateRect, RedrawWindow, SetWindowRgn, COMPLEXREGION, HDC, HMONITOR, HRGN,
+    MONITORINFOEXW, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_DIFF, RGN_ERROR,
+    SIMPLEREGION,
 };
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::Memory::{
@@ -36,7 +41,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, SendMessageW, GWL_STYLE, MONITORINFOF_PRIMARY,
+    GetWindowThreadProcessId, SendMessageTimeoutW, GWL_STYLE, MONITORINFOF_PRIMARY,
+    SMTO_ABORTIFHUNG, SMTO_NORMAL,
 };
 
 use crate::config;
@@ -47,6 +53,10 @@ const MAX_ICON_TEXT_LEN: usize = 260;
 
 /// Win32 `LVIR_BOUNDS` (0): full bounding rectangle of an icon + label in `LVM_GETITEMRECT`.
 const LVIR_BOUNDS_CODE: i32 = 0;
+
+/// Timeout in milliseconds for cross-process `SendMessageTimeoutW` calls into Explorer's `SysListView32`.
+/// Guarantees an unresponsive Explorer window can NEVER freeze TileDock.
+pub const LISTVIEW_MSG_TIMEOUT_MS: u32 = 150;
 
 /// Enables Per-Monitor V2 DPI awareness for the current process.
 /// Safe to call multiple times or in headless/isolated sessions (errors are ignored).
@@ -66,43 +76,50 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         _rect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            if lparam.0 == 0 {
+                return TRUE;
+            }
+            let list = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
 
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
-            let r = info.monitorInfo.rcMonitor;
-            let w = info.monitorInfo.rcWork;
-            let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
+                let r = info.monitorInfo.rcMonitor;
+                let w = info.monitorInfo.rcWork;
+                let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
 
-            let mut dpi_x: u32 = 96;
-            let mut dpi_y: u32 = 96;
-            let dpi = if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
-                && dpi_x >= 96
-            {
-                dpi_x
-            } else {
-                96
-            };
+                let mut dpi_x: u32 = 96;
+                let mut dpi_y: u32 = 96;
+                let dpi = if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                    .is_ok()
+                    && dpi_x >= 96
+                {
+                    dpi_x
+                } else {
+                    96
+                };
 
-            let nul_pos = info
-                .szDevice
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(info.szDevice.len());
-            let name = OsString::from_wide(&info.szDevice[..nul_pos])
-                .to_string_lossy()
-                .into_owned();
+                let nul_pos = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let name = OsString::from_wide(&info.szDevice[..nul_pos])
+                    .to_string_lossy()
+                    .into_owned();
 
-            list.push(MonitorInfo {
-                name,
-                bounds: ScreenRect::new(r.left, r.top, r.right, r.bottom),
-                work_area: ScreenRect::new(w.left, w.top, w.right, w.bottom),
-                dpi,
-                is_primary,
-            });
-        }
-        TRUE
+                list.push(MonitorInfo {
+                    name,
+                    bounds: ScreenRect::new(r.left, r.top, r.right, r.bottom),
+                    work_area: ScreenRect::new(w.left, w.top, w.right, w.bottom),
+                    dpi,
+                    is_primary,
+                });
+            }
+            TRUE
+        }))
+        .unwrap_or(TRUE)
     }
 
     unsafe {
@@ -206,16 +223,22 @@ fn find_desktop_host_and_defview() -> Option<(HWND, HWND)> {
         let mut found: Option<(HWND, HWND)> = None;
 
         unsafe extern "system" fn enum_workerw(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let slot = &mut *(lparam.0 as *mut Option<(HWND, HWND)>);
-            if let Ok(defview) =
-                FindWindowExW(hwnd, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null())
-            {
-                if !defview.0.is_null() {
-                    *slot = Some((hwnd, defview));
-                    return BOOL(0);
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                if lparam.0 == 0 {
+                    return TRUE;
                 }
-            }
-            TRUE
+                let slot = &mut *(lparam.0 as *mut Option<(HWND, HWND)>);
+                if let Ok(defview) =
+                    FindWindowExW(hwnd, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null())
+                {
+                    if !defview.0.is_null() {
+                        *slot = Some((hwnd, defview));
+                        return BOOL(0);
+                    }
+                }
+                TRUE
+            }))
+            .unwrap_or(TRUE)
         }
 
         let _ = EnumWindows(
@@ -256,6 +279,71 @@ pub fn find_desktop_listview_hwnd() -> Option<isize> {
         })?;
         Some(lv.0 as isize)
     }
+}
+
+/// Minimal, allocation-free emergency restoration of Explorer's desktop `SysListView32` window
+/// region (`SetWindowRgn(lv_hwnd, NULL, true)` + `InvalidateRect`).
+/// Safe to invoke from `std::panic::set_hook`, Win32 `SetUnhandledExceptionFilter`, `Drop`,
+/// and the Guardian supervisor whenever a worker terminates unexpectedly.
+pub fn emergency_restore_listview_rgn() {
+    let Some((host, defview)) = find_desktop_host_and_defview() else {
+        return;
+    };
+    unsafe {
+        let lv = FindWindowExW(
+            defview,
+            HWND::default(),
+            w!("SysListView32"),
+            w!("FolderView"),
+        )
+        .ok()
+        .filter(|h| !h.0.is_null())
+        .or_else(|| {
+            FindWindowExW(defview, HWND::default(), w!("SysListView32"), PCWSTR::null())
+                .ok()
+                .filter(|h| !h.0.is_null())
+        });
+        if let Some(lv_hwnd) = lv {
+            let _ = SetWindowRgn(lv_hwnd, HRGN::default(), true);
+            let _ = InvalidateRect(lv_hwnd, None, true);
+            let _ = InvalidateRect(defview, None, true);
+            let _ = InvalidateRect(host, None, true);
+        }
+    }
+}
+
+/// Non-blocking cross-process message send into Explorer's `SysListView32` using
+/// `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG | SMTO_NORMAL, timeout_ms, ...)`.
+pub fn send_listview_message_timeout(
+    lv_hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    timeout_ms: u32,
+) -> AppResult<usize> {
+    if lv_hwnd.0.is_null() {
+        return Err(AppError::Win32(
+            "SendMessageTimeoutW called with null SysListView32 HWND".into(),
+        ));
+    }
+    let mut result: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            lv_hwnd,
+            msg,
+            wparam,
+            lparam,
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            timeout_ms,
+            Some(&mut result),
+        )
+    };
+    if ok.0 == 0 {
+        return Err(AppError::Win32(format!(
+            "SendMessageTimeoutW(msg=0x{msg:X}, timeout={timeout_ms}ms) timed out or failed"
+        )));
+    }
+    Ok(result)
 }
 
 /// Single enumerated desktop icon with ListView-client position, virtual-screen position, and
@@ -581,15 +669,14 @@ fn read_icon_position(
     remote_pt: *mut c_void,
     index: usize,
 ) -> AppResult<(i32, i32)> {
-    let ok = unsafe {
-        SendMessageW(
-            lv_hwnd,
-            LVM_GETITEMPOSITION,
-            WPARAM(index),
-            LPARAM(remote_pt as isize),
-        )
-    };
-    if ok.0 == 0 {
+    let ok = send_listview_message_timeout(
+        lv_hwnd,
+        LVM_GETITEMPOSITION,
+        WPARAM(index),
+        LPARAM(remote_pt as isize),
+        LISTVIEW_MSG_TIMEOUT_MS,
+    )?;
+    if ok == 0 {
         return Err(AppError::Win32(format!(
             "LVM_GETITEMPOSITION failed for icon index {index}"
         )));
@@ -634,15 +721,14 @@ fn read_icon_rect(
     }
     .map_err(|e| AppError::Win32(format!("WriteProcessMemory(RECT) failed: {e}")))?;
 
-    let ok = unsafe {
-        SendMessageW(
-            lv_hwnd,
-            LVM_GETITEMRECT,
-            WPARAM(index),
-            LPARAM(remote_rect as isize),
-        )
-    };
-    if ok.0 == 0 {
+    let ok = send_listview_message_timeout(
+        lv_hwnd,
+        LVM_GETITEMRECT,
+        WPARAM(index),
+        LPARAM(remote_rect as isize),
+        LISTVIEW_MSG_TIMEOUT_MS,
+    )?;
+    if ok == 0 {
         return Err(AppError::Win32(format!(
             "LVM_GETITEMRECT failed for icon index {index}"
         )));
@@ -685,14 +771,13 @@ fn write_icon_position(
     }
     .map_err(|e| AppError::Win32(format!("WriteProcessMemory(POINT) failed: {e}")))?;
 
-    unsafe {
-        let _ = SendMessageW(
-            lv_hwnd,
-            LVM_SETITEMPOSITION32,
-            WPARAM(index),
-            LPARAM(remote_pt as isize),
-        );
-    }
+    let _ = send_listview_message_timeout(
+        lv_hwnd,
+        LVM_SETITEMPOSITION32,
+        WPARAM(index),
+        LPARAM(remote_pt as isize),
+        LISTVIEW_MSG_TIMEOUT_MS,
+    )?;
     Ok(())
 }
 
@@ -725,16 +810,13 @@ fn read_icon_text(
     }
     .map_err(|e| AppError::Win32(format!("WriteProcessMemory(LVITEMW) failed: {e}")))?;
 
-    let char_count = unsafe {
-        SendMessageW(
-            lv_hwnd,
-            LVM_GETITEMTEXTW,
-            WPARAM(index),
-            LPARAM(remote_buf as isize),
-        )
-    }
-    .0
-    .max(0) as usize;
+    let char_count = send_listview_message_timeout(
+        lv_hwnd,
+        LVM_GETITEMTEXTW,
+        WPARAM(index),
+        LPARAM(remote_buf as isize),
+        LISTVIEW_MSG_TIMEOUT_MS,
+    )?;
 
     let read_len = char_count.min(MAX_ICON_TEXT_LEN);
     let mut text_buf = vec![0u16; MAX_ICON_TEXT_LEN];
@@ -760,9 +842,20 @@ fn read_icon_text(
         .into_owned())
 }
 
+fn query_listview_item_count(lv_hwnd: HWND) -> AppResult<usize> {
+    let raw = send_listview_message_timeout(
+        lv_hwnd,
+        LVM_GETITEMCOUNT,
+        WPARAM(0),
+        LPARAM(0),
+        LISTVIEW_MSG_TIMEOUT_MS,
+    )?;
+    Ok((raw as isize).max(0) as usize)
+}
+
 fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIcon>> {
-    let count = unsafe { SendMessageW(lv_hwnd, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0 };
-    if count <= 0 {
+    let count = query_listview_item_count(lv_hwnd)?;
+    if count == 0 {
         return Ok(Vec::new());
     }
 
@@ -834,6 +927,101 @@ fn repaint_desktop_surfaces(host: HWND, defview: HWND, lv_hwnd: HWND) {
     }
 }
 
+/// Read-only Desktop folder metadata fingerprint used to detect newly added/removed shortcuts
+/// without calling `OpenProcess`/`VirtualAllocEx` on `explorer.exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopFolderFingerprint {
+    pub user_mtime_nanos: Option<u128>,
+    pub user_entry_count: usize,
+    pub public_mtime_nanos: Option<u128>,
+    pub public_entry_count: usize,
+}
+
+fn fingerprint_single_dir(dir: &Path) -> (Option<u128>, usize) {
+    let mtime = std::fs::metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    let count = std::fs::read_dir(dir)
+        .ok()
+        .map(|rd| rd.count())
+        .unwrap_or(0);
+    (mtime, count)
+}
+
+/// Probes `%USERPROFILE%\Desktop` and `%PUBLIC%\Desktop` using read-only filesystem metadata.
+pub fn probe_desktop_folders() -> DesktopFolderFingerprint {
+    let (user_mtime_nanos, user_entry_count) = std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Desktop"))
+        .map(|p| fingerprint_single_dir(&p))
+        .unwrap_or((None, 0));
+    let (public_mtime_nanos, public_entry_count) = std::env::var_os("PUBLIC")
+        .map(|p| PathBuf::from(p).join("Desktop"))
+        .map(|p| fingerprint_single_dir(&p))
+        .unwrap_or((None, 0));
+    DesktopFolderFingerprint {
+        user_mtime_nanos,
+        user_entry_count,
+        public_mtime_nanos,
+        public_entry_count,
+    }
+}
+
+/// Pure order-independent fingerprint of `categorized_names`.
+pub fn compute_categorized_fingerprint(categorized_names: &HashSet<String>) -> (usize, u64) {
+    let mut xor_acc: u64 = 0;
+    let mut sum_acc: u64 = 0;
+    for name in categorized_names {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        let h = hasher.finish();
+        xor_acc ^= h;
+        sum_acc = sum_acc.wrapping_add(h.rotate_left(17));
+    }
+    (categorized_names.len(), xor_acc ^ sum_acc)
+}
+
+/// Pure predicate checking whether a Win32 `GetWindowRgn` return code indicates our mask is intact.
+/// When `expected_cutouts > 0`, Explorer wiping our region returns `RGN_ERROR` (0), `NULLREGION` (1),
+/// or `SIMPLEREGION` (2) instead of `COMPLEXREGION` (3).
+pub fn is_window_rgn_type_intact(rgn_type: i32, expected_cutouts: usize) -> bool {
+    if expected_cutouts > 0 {
+        rgn_type == COMPLEXREGION.0
+    } else {
+        rgn_type == RGN_ERROR.0 || rgn_type == SIMPLEREGION.0
+    }
+}
+
+fn probe_listview_region_intact(lv_hwnd: HWND, expected_cutouts: usize) -> bool {
+    unsafe {
+        let probe_rgn = CreateRectRgn(0, 0, 0, 0);
+        if probe_rgn.is_invalid() {
+            return true;
+        }
+        let rgn_type = GetWindowRgn(lv_hwnd, probe_rgn);
+        let _ = DeleteObject(probe_rgn);
+        is_window_rgn_type_intact(rgn_type.0, expected_cutouts)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheapMaskProbeState {
+    lv_hwnd: isize,
+    lv_win_screen: ScreenRect,
+    item_count: usize,
+    folder_fp: DesktopFolderFingerprint,
+    monitors_key: Vec<(String, ScreenRect)>,
+    categorized_fp: (usize, u64),
+}
+
+fn build_monitors_key(monitors: &[MonitorInfo]) -> Vec<(String, ScreenRect)> {
+    monitors
+        .iter()
+        .map(|m| (m.name.to_ascii_lowercase(), m.bounds))
+        .collect()
+}
+
 /// Manages reversible per-icon masking & restoration of categorized desktop icons via
 /// `SetWindowRgn(..., RGN_DIFF)` on Explorer's `SysListView32` (zero icon or file moves;
 /// empty wallpaper & uncategorized desktop icons remain 100% interactive and visible).
@@ -844,6 +1032,20 @@ pub struct DesktopIconManager {
     /// Cached `(lv_window_screen, cutout_rects)` from the most recent applied mask so periodic
     /// background checks do zero `SetWindowRgn`/repaints when nothing changed.
     last_mask_signature: Option<(ScreenRect, Vec<ScreenRect>)>,
+    /// Cached cheap read-only probe state so periodic timer ticks perform ZERO
+    /// `OpenProcess`/`VirtualAllocEx` calls when nothing changed.
+    last_probe_state: Option<CheapMaskProbeState>,
+}
+
+impl Drop for DesktopIconManager {
+    fn drop(&mut self) {
+        if self.stashed {
+            if self.restore_main_monitor_icons().is_err() {
+                emergency_restore_listview_rgn();
+            }
+            self.stashed = false;
+        }
+    }
 }
 
 impl DesktopIconManager {
@@ -854,6 +1056,7 @@ impl DesktopIconManager {
             stashed: legacy_stashed,
             last_diagnostics: Vec::new(),
             last_mask_signature: None,
+            last_probe_state: None,
         }
     }
 
@@ -936,28 +1139,23 @@ impl DesktopIconManager {
         Ok((host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan))
     }
 
-    /// Applies per-icon bounding-rect `SetWindowRgn` masking on Explorer's `SysListView32`:
-    /// - Subtracts **ONLY** the `LVIR_BOUNDS` bounding rects of icons sitting inside `monitors`
-    ///   whose display name matches `categorized_names`.
-    /// - Empty desktop wallpaper remains 100% active `SysListView32` (rubber-band selection marquee
-    ///   and desktop right-click work normally!).
-    /// - Newly dragged / uncategorized desktop shortcuts remain 100% VISIBLE until categorized!
-    /// - Non-target monitors (e.g. far-left `DISPLAY3`) are NEVER touched!
-    pub fn apply_categorized_icon_mask(
+    /// Internal helper applying an already-computed `CategorizedMaskPlan` without re-enumerating
+    /// `SysListView32` a second time.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_plan(
         &mut self,
+        host: HWND,
+        defview: HWND,
+        lv_hwnd: HWND,
+        lv_win_screen: ScreenRect,
+        client_rc: RECT,
+        total_icons: usize,
+        plan: CategorizedMaskPlan,
         monitors: &[MonitorInfo],
         categorized_names: &HashSet<String>,
+        probe_state: CheapMaskProbeState,
     ) -> AppResult<usize> {
         self.last_diagnostics.clear();
-        let (host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan) =
-            match Self::query_plan(monitors, categorized_names) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.last_diagnostics.push(format!("error: {err}"));
-                    return Err(err);
-                }
-            };
-
         let target_names: Vec<&str> = monitors.iter().map(|m| m.short_name()).collect();
         self.last_diagnostics.push(format!(
             "handles: host={} defview={} listview={}",
@@ -1006,6 +1204,11 @@ impl DesktopIconManager {
             repaint_desktop_surfaces(host, defview, lv_hwnd);
             self.stashed = false;
             self.last_mask_signature = Some((lv_win_screen, Vec::new()));
+            self.last_probe_state = Some(probe_state);
+            config::append_event_log(
+                "icon_mask",
+                &format!("Applied empty mask (0 cutouts across {total_icons} desktop icons)"),
+            );
             return Ok(0);
         }
 
@@ -1054,24 +1257,159 @@ impl DesktopIconManager {
         repaint_desktop_surfaces(host, defview, lv_hwnd);
         self.stashed = true;
         self.last_mask_signature = Some((lv_win_screen, plan.cutout_rects));
+        self.last_probe_state = Some(probe_state);
+        config::append_event_log(
+            "icon_mask",
+            &format!(
+                "Applied per-icon mask: matched_hidden={} uncategorized_visible={} total={total_icons}",
+                plan.matched_count, plan.uncategorized_visible_count
+            ),
+        );
         Ok(plan.matched_count)
     }
 
-    /// Lightweight background refresh (~2s timer): enumerates `SysListView32` icons and only
-    /// reapplies `SetWindowRgn` when the window rect or any matched icon bounding rect changed.
-    /// Returns `Ok(None)` when unchanged (zero flicker, zero unnecessary repaints).
+    /// Applies per-icon bounding-rect `SetWindowRgn` masking on Explorer's `SysListView32`:
+    /// - Subtracts **ONLY** the `LVIR_BOUNDS` bounding rects of icons sitting inside `monitors`
+    ///   whose display name matches `categorized_names`.
+    /// - Empty desktop wallpaper remains 100% active `SysListView32` (rubber-band selection marquee
+    ///   and desktop right-click work normally!).
+    /// - Newly dragged / uncategorized desktop shortcuts remain 100% VISIBLE until categorized!
+    /// - Non-target monitors (e.g. far-left `DISPLAY3`) are NEVER touched!
+    pub fn apply_categorized_icon_mask(
+        &mut self,
+        monitors: &[MonitorInfo],
+        categorized_names: &HashSet<String>,
+    ) -> AppResult<usize> {
+        self.last_diagnostics.clear();
+        let (host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan) =
+            match Self::query_plan(monitors, categorized_names) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.last_diagnostics.push(format!("error: {err}"));
+                    return Err(err);
+                }
+            };
+
+        let probe_state = CheapMaskProbeState {
+            lv_hwnd: lv_hwnd.0 as isize,
+            lv_win_screen,
+            item_count: total_icons,
+            folder_fp: probe_desktop_folders(),
+            monitors_key: build_monitors_key(monitors),
+            categorized_fp: compute_categorized_fingerprint(categorized_names),
+        };
+        self.apply_plan(
+            host,
+            defview,
+            lv_hwnd,
+            lv_win_screen,
+            client_rc,
+            total_icons,
+            plan,
+            monitors,
+            categorized_names,
+            probe_state,
+        )
+    }
+
+    /// Zero-injection periodic background refresh (~2s timer):
+    /// 1. First checks ONLY cheap read-only signals (ZERO `OpenProcess`/`VirtualAllocEx`):
+    ///    - `GetWindowRgn(lv_hwnd, probe_rgn)` (detects if Explorer wiped our region),
+    ///    - `LVM_GETITEMCOUNT` via non-blocking `SendMessageTimeoutW`,
+    ///    - `%USERPROFILE%\Desktop` & `%PUBLIC%\Desktop` folder mtime/entry count,
+    ///    - `SysListView32` window rect, monitor set, and categorized-name fingerprint.
+    /// 2. ONLY runs full `OpenProcess` + `VirtualAllocEx` enumeration (once!) when one of
+    ///    those signals changed or Explorer wiped our region.
+    /// Returns `Ok(None)` when unchanged (zero injection, zero flicker, zero repaints).
     pub fn refresh_categorized_mask_if_changed(
         &mut self,
         monitors: &[MonitorInfo],
         categorized_names: &HashSet<String>,
     ) -> AppResult<Option<usize>> {
-        let (_, _, _, lv_win_screen, _, _, plan) = Self::query_plan(monitors, categorized_names)?;
-        if let Some((prev_lv, prev_cutouts)) = &self.last_mask_signature {
-            if *prev_lv == lv_win_screen && *prev_cutouts == plan.cutout_rects {
-                return Ok(None);
+        let Some((_host, _defview)) = find_desktop_host_and_defview() else {
+            return Err(AppError::Win32(
+                "Explorer desktop host/SHELLDLL_DefView is unavailable in this session".into(),
+            ));
+        };
+        let lv_raw = find_desktop_listview_hwnd().ok_or_else(|| {
+            AppError::Win32("Explorer desktop SysListView32 is unavailable in this session".into())
+        })?;
+        let lv_hwnd = HWND(lv_raw as *mut c_void);
+
+        let mut win_rc = RECT::default();
+        unsafe {
+            GetWindowRect(lv_hwnd, &mut win_rc)
+                .map_err(|e| AppError::Win32(format!("GetWindowRect(SysListView32) failed: {e}")))?;
+        }
+        let lv_win_screen = ScreenRect::new(win_rc.left, win_rc.top, win_rc.right, win_rc.bottom);
+        let item_count = query_listview_item_count(lv_hwnd)?;
+        let expected_cutouts = self
+            .last_mask_signature
+            .as_ref()
+            .map_or(0, |(_, cutouts)| cutouts.len());
+        let region_intact = if self.last_mask_signature.is_some() {
+            probe_listview_region_intact(lv_hwnd, expected_cutouts)
+        } else {
+            false
+        };
+
+        let probe_state = CheapMaskProbeState {
+            lv_hwnd: lv_raw,
+            lv_win_screen,
+            item_count,
+            folder_fp: probe_desktop_folders(),
+            monitors_key: build_monitors_key(monitors),
+            categorized_fp: compute_categorized_fingerprint(categorized_names),
+        };
+
+        if self.last_mask_signature.is_some()
+            && region_intact
+            && self.last_probe_state.as_ref() == Some(&probe_state)
+        {
+            return Ok(None);
+        }
+
+        if !region_intact && self.last_mask_signature.is_some() {
+            config::append_event_log(
+                "icon_mask",
+                "Explorer wiped SysListView32 window region; re-enumerating and re-applying mask",
+            );
+        }
+
+        // Single query_plan() pass — never enumerate twice back-to-back!
+        let (host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan) =
+            Self::query_plan(monitors, categorized_names)?;
+
+        let updated_probe = CheapMaskProbeState {
+            lv_hwnd: lv_hwnd.0 as isize,
+            lv_win_screen,
+            item_count: total_icons,
+            folder_fp: probe_state.folder_fp,
+            monitors_key: probe_state.monitors_key,
+            categorized_fp: probe_state.categorized_fp,
+        };
+
+        if region_intact {
+            if let Some((prev_lv, prev_cutouts)) = &self.last_mask_signature {
+                if *prev_lv == lv_win_screen && *prev_cutouts == plan.cutout_rects {
+                    self.last_probe_state = Some(updated_probe);
+                    return Ok(None);
+                }
             }
         }
-        let count = self.apply_categorized_icon_mask(monitors, categorized_names)?;
+
+        let count = self.apply_plan(
+            host,
+            defview,
+            lv_hwnd,
+            lv_win_screen,
+            client_rc,
+            total_icons,
+            plan,
+            monitors,
+            categorized_names,
+            updated_probe,
+        )?;
         Ok(Some(count))
     }
 
@@ -1081,6 +1419,7 @@ impl DesktopIconManager {
     pub fn restore_main_monitor_icons(&mut self) -> AppResult<usize> {
         self.last_diagnostics.clear();
         self.last_mask_signature = None;
+        self.last_probe_state = None;
         let Some((host, defview)) = find_desktop_host_and_defview() else {
             self.stashed = false;
             return Err(AppError::Win32(
@@ -1366,5 +1705,54 @@ mod tests {
             &names,
         );
         assert!(plan.cutout_rects.is_empty());
+    }
+
+    #[test]
+    fn send_listview_message_timeout_fails_cleanly_on_invalid_hwnd() {
+        let res = send_listview_message_timeout(
+            HWND::default(),
+            LVM_GETITEMCOUNT,
+            WPARAM(0),
+            LPARAM(0),
+            LISTVIEW_MSG_TIMEOUT_MS,
+        );
+        assert!(res.is_err());
+
+        // Bogus non-null HWND must fail cleanly rather than hanging or panicking.
+        let res_bogus = send_listview_message_timeout(
+            HWND(0xDEAD_BEEFu64 as usize as *mut c_void),
+            LVM_GETITEMCOUNT,
+            WPARAM(0),
+            LPARAM(0),
+            50,
+        );
+        assert!(res_bogus.is_err());
+    }
+
+    #[test]
+    fn region_intact_predicate_and_categorized_fingerprint_detect_changes() {
+        // When cutouts > 0, only COMPLEXREGION (3) means our mask is intact;
+        // RGN_ERROR (0), NULLREGION (1), and SIMPLEREGION (2) mean Explorer wiped it!
+        assert!(is_window_rgn_type_intact(COMPLEXREGION.0, 5));
+        assert!(!is_window_rgn_type_intact(RGN_ERROR.0, 5));
+        assert!(!is_window_rgn_type_intact(1, 5)); // NULLREGION
+        assert!(!is_window_rgn_type_intact(SIMPLEREGION.0, 5));
+
+        // When cutouts == 0, RGN_ERROR (no custom region) or SIMPLEREGION is intact.
+        assert!(is_window_rgn_type_intact(RGN_ERROR.0, 0));
+        assert!(is_window_rgn_type_intact(SIMPLEREGION.0, 0));
+
+        // Order-independent fingerprint
+        let set_a: HashSet<String> = ["games", "work", "notes"].into_iter().map(String::from).collect();
+        let set_b: HashSet<String> = ["notes", "games", "work"].into_iter().map(String::from).collect();
+        let set_c: HashSet<String> = ["games", "work", "media"].into_iter().map(String::from).collect();
+        assert_eq!(
+            compute_categorized_fingerprint(&set_a),
+            compute_categorized_fingerprint(&set_b)
+        );
+        assert_ne!(
+            compute_categorized_fingerprint(&set_a),
+            compute_categorized_fingerprint(&set_c)
+        );
     }
 }

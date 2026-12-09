@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, GenericImageView, ImageFormat, ImageReader};
+use image::{AnimationDecoder, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Limits};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK, WPARAM,
@@ -71,6 +71,20 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Maximum animated GIF frames buffered in memory to cap RAM usage.
 const MAX_GIF_FRAMES: usize = 240;
 
+/// Maximum static image file size decoded in-process (32 MiB) to prevent OOM aborts.
+const MAX_STATIC_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum animated GIF file size decoded in-process (25 MiB) to prevent OOM aborts.
+const MAX_GIF_FILE_BYTES: u64 = 25 * 1024 * 1024;
+/// Maximum decoded image width or height accepted by `image::Limits`.
+const MAX_DECODE_DIMENSION: u32 = 16_384;
+/// Maximum single decoder allocation accepted by `image::Limits` (64 MiB).
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum total decoded RGBA animation memory buffered across all GIF frames (48 MiB).
+const MAX_GIF_ANIMATION_MEMORY_BYTES: usize = 48 * 1024 * 1024;
+
+/// Win32 `MMSYSERR_NOERROR` return code for `waveOut*` APIs.
+const MMSYSERR_NOERROR: u32 = 0;
+
 /// Target playback frame rate for FFmpeg video streaming.
 const VIDEO_TARGET_FPS: u32 = 24;
 
@@ -90,6 +104,7 @@ const AUDIO_CHANNELS: u16 = 2;
 const AUDIO_BITS_PER_SAMPLE: u16 = 16;
 
 static FFMPEG_PATH_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+static FFMPEG_PROBE_STARTED: AtomicBool = AtomicBool::new(false);
 
 // ── Win32 Job Object + Kill-On-Drop Child Process Guard ─────────────────────
 
@@ -184,6 +199,34 @@ impl KillOnDropChild {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    /// Non-blocking termination for UI-thread callers: signals immediate process/job
+    /// termination and hands `child.wait()` + JobObject cleanup off to a tiny background
+    /// reaper thread so hover-leave and `stop_all()` return in sub-millisecond time.
+    fn terminate_async(mut self) {
+        if let Some(ref j) = self.job {
+            j.terminate_all();
+        }
+        if let Some(ref mut child) = self.child {
+            let _ = child.kill();
+        }
+        let child = self.child.take();
+        let job = self.job.take();
+        if child.is_some() || job.is_some() {
+            // If `spawn` fails, the closure is dropped immediately: `JobObject::drop` calls
+            // non-blocking `TerminateJobObject` + `CloseHandle` and `Child` closes its handle
+            // without blocking the UI thread in `wait()`.
+            let _ = thread::Builder::new()
+                .name("tiledock-child-reaper".into())
+                .spawn(move || {
+                    if let Some(mut c) = child {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    drop(job);
+                });
         }
     }
 }
@@ -334,7 +377,9 @@ fn probe_ffmpeg_executable(candidate: &Path) -> bool {
     matches!(cmd.status(), Ok(status) if status.success())
 }
 
-fn resolve_ffmpeg_path() -> Option<PathBuf> {
+/// Blocking FFmpeg discovery — MUST ONLY be called from background worker threads,
+/// never from the Win32 UI thread.
+fn resolve_ffmpeg_path_blocking() -> Option<PathBuf> {
     FFMPEG_PATH_CACHE
         .get_or_init(|| {
             let direct = PathBuf::from("ffmpeg");
@@ -364,6 +409,37 @@ fn resolve_ffmpeg_path() -> Option<PathBuf> {
             None
         })
         .clone()
+}
+
+/// Triggers background FFmpeg probing at most once without blocking the caller.
+fn trigger_ffmpeg_probe_bg() {
+    if FFMPEG_PATH_CACHE.get().is_some() {
+        return;
+    }
+    if FFMPEG_PROBE_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let spawn_res = thread::Builder::new()
+            .name("tiledock-ffmpeg-probe".into())
+            .spawn(|| {
+                let _ = resolve_ffmpeg_path_blocking();
+            });
+        if spawn_res.is_err() {
+            FFMPEG_PROBE_STARTED.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Non-blocking cached FFmpeg lookup safe to call from the UI thread.
+/// Triggers background initialization once if the cache is still cold.
+fn resolve_ffmpeg_path() -> Option<PathBuf> {
+    if let Some(cached) = FFMPEG_PATH_CACHE.get() {
+        cached.clone()
+    } else {
+        trigger_ffmpeg_probe_bg();
+        None
+    }
 }
 
 // ── Playback Slot State ─────────────────────────────────────────────────────
@@ -401,10 +477,9 @@ impl PlaybackSlot {
 
     fn stop_audio(&mut self) {
         self.audio_cancel.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.audio_child.lock() {
-            if let Some(mut child) = guard.take() {
-                child.terminate_now();
-            }
+        let child_opt = self.audio_child.lock().ok().and_then(|mut g| g.take());
+        if let Some(child) = child_opt {
+            child.terminate_async();
         }
         self.audio_cancel = Arc::new(AtomicBool::new(true));
         self.audio_child = Arc::new(Mutex::new(None));
@@ -415,10 +490,9 @@ impl PlaybackSlot {
         self.cancel.store(true, Ordering::SeqCst);
         self.stop_audio();
 
-        if let Ok(mut guard) = self.video_child.lock() {
-            if let Some(mut child) = guard.take() {
-                child.terminate_now();
-            }
+        let child_opt = self.video_child.lock().ok().and_then(|mut g| g.take());
+        if let Some(child) = child_opt {
+            child.terminate_async();
         }
         if let Ok(mut guard) = self.frame.lock() {
             *guard = None;
@@ -522,11 +596,14 @@ impl PlaybackSlot {
         let Some(path) = self.current_path.clone() else {
             return;
         };
-        let Some(ffmpeg) = resolve_ffmpeg_path() else {
+        // Fast non-blocking check: if we already probed and ffmpeg is absent, skip spawning.
+        // If uninitialized, let the audio worker thread run `resolve_ffmpeg_path_blocking()`
+        // off the UI thread so the UI thread NEVER blocks on `Command::status()`.
+        if matches!(FFMPEG_PATH_CACHE.get(), Some(None)) {
             return;
-        };
+        }
 
-        // Ensure any previous audio stream is cleanly terminated first.
+        // Ensure any previous audio stream is cleanly terminated first (non-blocking).
         self.stop_audio();
 
         let audio_cancel = Arc::new(AtomicBool::new(false));
@@ -543,6 +620,9 @@ impl PlaybackSlot {
 
         let _ = thread::Builder::new().name(thread_name.into()).spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let Some(ffmpeg) = resolve_ffmpeg_path_blocking() else {
+                    return;
+                };
                 run_audio_worker(&ffmpeg, &path, slot_cancel, audio_cancel, audio_child);
             }));
         });
@@ -614,6 +694,8 @@ impl MediaEngine {
     /// Creates a new media engine that posts `WM_APP_MEDIA_FRAME` (`0x8003`) to `notify_hwnd`
     /// whenever a decoded image, GIF frame, or video frame is ready.
     pub fn new(notify_hwnd: isize) -> Self {
+        // Warm up FFmpeg discovery asynchronously so the UI thread never blocks on probes.
+        trigger_ffmpeg_probe_bg();
         Self {
             notify_hwnd,
             preview: PlaybackSlot::new(MEDIA_SLOT_PREVIEW),
@@ -621,7 +703,8 @@ impl MediaEngine {
         }
     }
 
-    /// Returns `true` if an `ffmpeg` executable was discovered on PATH or standard install locations.
+    /// Returns `true` if an `ffmpeg` executable has been discovered on PATH or standard install
+    /// locations. Never blocks the calling thread; triggers background discovery once if cold.
     pub fn has_ffmpeg() -> bool {
         resolve_ffmpeg_path().is_some()
     }
@@ -745,6 +828,30 @@ pub fn aspect_fit_dims(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32
     (tw, th)
 }
 
+fn media_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn decode_static_image_with_max_bytes(path: &Path, max_file_bytes: u64) -> Option<image::DynamicImage> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > max_file_bytes {
+        return None;
+    }
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    reader.limits(media_decode_limits());
+    reader.decode().ok()
+}
+
+fn decode_png_frame_bounded(png_bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(png_bytes), ImageFormat::Png);
+    reader.limits(media_decode_limits());
+    reader.decode().ok()
+}
+
 fn run_static_image_worker(
     notify_hwnd: isize,
     slot_id: usize,
@@ -758,12 +865,7 @@ fn run_static_image_worker(
         return;
     }
 
-    let decoded = ImageReader::open(path)
-        .ok()
-        .and_then(|r| r.with_guessed_format().ok())
-        .and_then(|r| r.decode().ok());
-
-    let Some(dyn_img) = decoded else {
+    let Some(dyn_img) = decode_static_image_with_max_bytes(path, MAX_STATIC_IMAGE_FILE_BYTES) else {
         return;
     };
     if cancel.load(Ordering::Relaxed) {
@@ -821,7 +923,8 @@ fn clamp_gif_delay_ms(numer_ms: u32, denom: u32) -> u64 {
     }
 }
 
-/// Decodes an animated GIF file into aspect-fit RGBA frames capped at `max_frames`.
+/// Decodes an animated GIF file into aspect-fit RGBA frames capped at `max_frames`
+/// and `MAX_GIF_ANIMATION_MEMORY_BYTES` (48 MiB), enforcing file-size and dimension limits.
 pub fn decode_gif_frames(
     path: &Path,
     max_w: u32,
@@ -829,10 +932,49 @@ pub fn decode_gif_frames(
     max_frames: usize,
     cancel: Option<&AtomicBool>,
 ) -> Option<((u32, u32), Vec<(Arc<RgbaImage>, u64)>)> {
+    decode_gif_frames_with_budget(
+        path,
+        max_w,
+        max_h,
+        max_frames,
+        MAX_GIF_FILE_BYTES,
+        MAX_GIF_ANIMATION_MEMORY_BYTES,
+        cancel,
+    )
+}
+
+fn decode_gif_frames_with_budget(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    max_frames: usize,
+    max_file_bytes: u64,
+    max_mem_bytes: usize,
+    cancel: Option<&AtomicBool>,
+) -> Option<((u32, u32), Vec<(Arc<RgbaImage>, u64)>)> {
     let file = File::open(path).ok()?;
-    let decoder = GifDecoder::new(BufReader::new(file)).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 || file_len > max_file_bytes {
+        return None;
+    }
+    let mut decoder = GifDecoder::new(BufReader::new(file)).ok()?;
+    decoder.set_limits(media_decode_limits()).ok()?;
+    let (dec_w, dec_h) = decoder.dimensions();
+    if dec_w == 0
+        || dec_h == 0
+        || dec_w > MAX_DECODE_DIMENSION
+        || dec_h > MAX_DECODE_DIMENSION
+        || (dec_w as u64)
+            .saturating_mul(dec_h as u64)
+            .saturating_mul(4)
+            > MAX_DECODE_ALLOC_BYTES
+    {
+        return None;
+    }
+
     let mut frames_out = Vec::new();
     let mut source_dims: Option<(u32, u32)> = None;
+    let mut total_mem_bytes: usize = 0;
 
     for frame_res in decoder.into_frames().take(max_frames.max(1)) {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -851,16 +993,23 @@ pub fn decode_gif_frames(
         source_dims.get_or_insert((orig_w, orig_h));
 
         let (tw, th) = aspect_fit_dims(orig_w, orig_h, max_w, max_h);
+        let frame_bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+        if total_mem_bytes.saturating_add(frame_bytes) > max_mem_bytes {
+            break;
+        }
+
         let rgba = if tw == orig_w && th == orig_h {
             buf
         } else {
             image::imageops::resize(&buf, tw, th, FilterType::Triangle)
         };
+        let raw = rgba.into_raw();
+        total_mem_bytes = total_mem_bytes.saturating_add(raw.len());
         frames_out.push((
             Arc::new(RgbaImage {
                 width: tw,
                 height: th,
-                pixels: rgba.into_raw(),
+                pixels: raw,
             }),
             delay_ms,
         ));
@@ -887,15 +1036,37 @@ fn run_gif_worker(
     let Ok(file) = File::open(path) else {
         return;
     };
-    let Ok(decoder) = GifDecoder::new(BufReader::new(file)) else {
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if meta.len() == 0 || meta.len() > MAX_GIF_FILE_BYTES {
+        return;
+    }
+    let Ok(mut decoder) = GifDecoder::new(BufReader::new(file)) else {
         // Fallback to static image decode if file has .gif extension but isn't GIF-encoded.
         run_static_image_worker(notify_hwnd, slot_id, path, max_w, max_h, cancel, frame_slot);
         return;
     };
+    if decoder.set_limits(media_decode_limits()).is_err() {
+        return;
+    }
+    let (dec_w, dec_h) = decoder.dimensions();
+    if dec_w == 0
+        || dec_h == 0
+        || dec_w > MAX_DECODE_DIMENSION
+        || dec_h > MAX_DECODE_DIMENSION
+        || (dec_w as u64)
+            .saturating_mul(dec_h as u64)
+            .saturating_mul(4)
+            > MAX_DECODE_ALLOC_BYTES
+    {
+        return;
+    }
 
     let ffmpeg_avail = MediaEngine::has_ffmpeg();
     let mut frames: Vec<DecodedGifFrame> = Vec::new();
     let mut source_dims = (1u32, 1u32);
+    let mut total_mem_bytes: usize = 0;
 
     for (idx, frame_res) in decoder.into_frames().take(MAX_GIF_FRAMES).enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -916,15 +1087,23 @@ fn run_gif_worker(
         }
 
         let (tw, th) = aspect_fit_dims(orig_w, orig_h, max_w, max_h);
+        let frame_bytes = (tw as usize).saturating_mul(th as usize).saturating_mul(4);
+        if total_mem_bytes.saturating_add(frame_bytes) > MAX_GIF_ANIMATION_MEMORY_BYTES {
+            // Stop decoding further frames cleanly once the 48 MiB animation budget is reached.
+            break;
+        }
+
         let rgba = if tw == orig_w && th == orig_h {
             buf
         } else {
             image::imageops::resize(&buf, tw, th, FilterType::Triangle)
         };
+        let raw = rgba.into_raw();
+        total_mem_bytes = total_mem_bytes.saturating_add(raw.len());
         let img = Arc::new(RgbaImage {
             width: tw,
             height: th,
-            pixels: rgba.into_raw(),
+            pixels: raw,
         });
 
         // Publish frame 0 immediately so hover previews appear with zero wait.
@@ -1025,7 +1204,7 @@ fn run_video_worker(
         return;
     }
 
-    let Some(ffmpeg) = resolve_ffmpeg_path() else {
+    let Some(ffmpeg) = resolve_ffmpeg_path_blocking() else {
         // Graceful fallback when ffmpeg is unavailable: static Shell thumbnail.
         if let Some(thumb) = extract_shell_video_thumbnail(path, max_w, max_h) {
             let dims = (thumb.width, thumb.height);
@@ -1091,12 +1270,17 @@ fn run_video_worker(
     let job = JobObject::create_kill_on_close();
     let guard = KillOnDropChild::new(child, job);
 
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::SeqCst) {
         drop(guard);
         return;
     }
 
     if let Ok(mut slot) = video_child_arc.lock() {
+        if cancel.load(Ordering::SeqCst) {
+            drop(slot);
+            drop(guard);
+            return;
+        }
         *slot = Some(guard);
     }
 
@@ -1128,9 +1312,7 @@ fn run_video_worker(
                         break;
                     }
 
-                    let Ok(dyn_img) =
-                        image::load_from_memory_with_format(&png_bytes, ImageFormat::Png)
-                    else {
+                    let Some(dyn_img) = decode_png_frame_bounded(&png_bytes) else {
                         continue;
                     };
                     let rgba = dyn_img.to_rgba8();
@@ -1173,10 +1355,10 @@ fn run_video_worker(
     }
 
     // Always clean up child on worker exit (idempotent if main thread already stopped it).
-    if let Ok(mut slot) = video_child_arc.lock() {
-        if let Some(mut c) = slot.take() {
-            c.terminate_now();
-        }
+    // Drop the mutex guard BEFORE waiting on the child so UI-thread `stop()` never blocks.
+    let child_opt = video_child_arc.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut c) = child_opt {
+        c.terminate_now();
     }
 }
 
@@ -1241,14 +1423,18 @@ fn run_audio_worker(
     }
 
     if let Ok(mut slot) = audio_child_arc.lock() {
+        if is_cancelled() {
+            drop(slot);
+            drop(guard);
+            return;
+        }
         *slot = Some(guard);
     }
 
     let cleanup_child = || {
-        if let Ok(mut slot) = audio_child_arc.lock() {
-            if let Some(mut c) = slot.take() {
-                c.terminate_now();
-            }
+        let child_opt = audio_child_arc.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(mut c) = child_opt {
+            c.terminate_now();
         }
     };
 
@@ -1332,14 +1518,21 @@ fn run_audio_worker(
             break;
         }
 
-        unsafe {
+        let unprep_ok = unsafe {
             if (read_wavehdr_flags_volatile(&headers[next_idx]) & WHDR_PREPARED) != 0 {
-                let _ = waveOutUnprepareHeader(
+                waveOutUnprepareHeader(
                     hwo,
                     headers[next_idx].as_mut(),
                     size_of::<WAVEHDR>() as u32,
-                );
+                ) == MMSYSERR_NOERROR
+            } else {
+                true
             }
+        };
+        if !unprep_ok {
+            // Driver unexpectedly still holds this header; break out to safe teardown
+            // rather than overwriting or freeing an active buffer.
+            break;
         }
 
         buffers[next_idx][..n].copy_from_slice(&temp[..n]);
@@ -1347,25 +1540,66 @@ fn run_audio_worker(
         next_idx = (next_idx + 1) % AUDIO_NUM_BUFFERS;
     }
 
-    // Immediate audio cutoff + synchronized Win32 waveOut teardown so zero buffers are dropped
-    // while still referenced by the audio driver.
+    // Immediate audio cutoff + UAF-proof Win32 waveOut teardown:
+    // 1. Reset device and wait up to 3 seconds on `event_handle` for ALL headers to clear `WHDR_INQUEUE`.
+    // 2. For each header, ONLY call `waveOutUnprepareHeader` once `WHDR_INQUEUE` is clear.
+    //    If a stubborn virtual audio driver (e.g. NVIDIA Broadcast / Dolby Access) never clears
+    //    `WHDR_INQUEUE` or `waveOutUnprepareHeader` still returns non-zero (`WAVERR_STILLPLAYING`),
+    //    intentionally `std::mem::forget` that specific boxed `WAVEHDR` + PCM buffer so we NEVER
+    //    free memory the audio driver may still touch (ZERO UAF POSSIBLE).
+    // 3. Retry `waveOutClose` briefly if still playing, and ONLY call `CloseHandle(event_handle)`
+    //    when `waveOutClose` succeeds (`MMSYSERR_NOERROR`) and no headers remain stuck.
     unsafe {
         let _ = waveOutReset(hwo);
-        let deadline = Instant::now() + Duration::from_millis(500);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
         while headers
             .iter()
             .any(|hdr| (read_wavehdr_flags_volatile(hdr) & WHDR_INQUEUE) != 0)
             && Instant::now() < deadline
         {
-            let _ = WaitForSingleObject(event_handle, 15);
+            let _ = WaitForSingleObject(event_handle, 20);
         }
-        for hdr in &mut headers {
-            if (read_wavehdr_flags_volatile(hdr) & WHDR_PREPARED) != 0 {
-                let _ = waveOutUnprepareHeader(hwo, hdr.as_mut(), size_of::<WAVEHDR>() as u32);
+
+        let mut any_stuck = false;
+        let hdr_size = size_of::<WAVEHDR>() as u32;
+        for (mut hdr, buf) in headers.into_iter().zip(buffers.into_iter()) {
+            let flags = read_wavehdr_flags_volatile(&hdr);
+            let still_in_queue = (flags & WHDR_INQUEUE) != 0;
+            let safe_to_free = if still_in_queue {
+                false
+            } else if (flags & WHDR_PREPARED) != 0 {
+                let mut res = waveOutUnprepareHeader(hwo, hdr.as_mut(), hdr_size);
+                if res != MMSYSERR_NOERROR {
+                    let _ = WaitForSingleObject(event_handle, 30);
+                    if (read_wavehdr_flags_volatile(&hdr) & WHDR_INQUEUE) == 0 {
+                        res = waveOutUnprepareHeader(hwo, hdr.as_mut(), hdr_size);
+                    }
+                }
+                res == MMSYSERR_NOERROR
+            } else {
+                true
+            };
+
+            if !safe_to_free {
+                any_stuck = true;
+                std::mem::forget(hdr);
+                std::mem::forget(buf);
             }
         }
-        let _ = waveOutClose(hwo);
-        let _ = CloseHandle(event_handle);
+
+        let mut close_res = waveOutClose(hwo);
+        if close_res != MMSYSERR_NOERROR {
+            let close_deadline = Instant::now() + Duration::from_millis(300);
+            while close_res != MMSYSERR_NOERROR && Instant::now() < close_deadline {
+                let _ = WaitForSingleObject(event_handle, 20);
+                close_res = waveOutClose(hwo);
+            }
+        }
+
+        if close_res == MMSYSERR_NOERROR && !any_stuck {
+            let _ = CloseHandle(event_handle);
+        }
     }
 
     cleanup_child();
@@ -1725,10 +1959,7 @@ mod tests {
 
     #[test]
     fn media_engine_ffmpeg_video_decode_and_clean_stop() {
-        if !MediaEngine::has_ffmpeg() {
-            return;
-        }
-        let Some(ffmpeg) = resolve_ffmpeg_path() else {
+        let Some(ffmpeg) = resolve_ffmpeg_path_blocking() else {
             return;
         };
 
@@ -1811,5 +2042,166 @@ mod tests {
         hdr.dwFlags = WHDR_INQUEUE | WHDR_PREPARED;
         let flags = unsafe { read_wavehdr_flags_volatile(&hdr) };
         assert_eq!(flags, WHDR_INQUEUE | WHDR_PREPARED);
+    }
+
+    fn crc32_png(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn build_oversized_ihdr_png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(&PNG_SIGNATURE);
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32_png(&ihdr).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        png
+    }
+
+    #[test]
+    fn image_reader_limits_reject_oversized_dimensions_and_file_size() {
+        let limits = media_decode_limits();
+        assert_eq!(limits.max_image_width, Some(16_384));
+        assert_eq!(limits.max_image_height, Some(16_384));
+        assert_eq!(limits.max_alloc, Some(64 * 1024 * 1024));
+
+        let tmp_dir = std::env::temp_dir();
+        let huge_path = tmp_dir.join(format!("tiledock_test_huge_ihdr_{}.png", std::process::id()));
+        let tiny_path = tmp_dir.join(format!("tiledock_test_tiny_lim_{}.png", std::process::id()));
+
+        // A tiny file on disk claiming 20000x20000 pixels must be rejected before allocating.
+        std::fs::write(&huge_path, build_oversized_ihdr_png(20_000, 20_000)).unwrap();
+        assert!(
+            decode_static_image_with_max_bytes(&huge_path, MAX_STATIC_IMAGE_FILE_BYTES).is_none(),
+            "oversized PNG dimensions must be rejected by ImageReader limits"
+        );
+
+        // Valid PNG succeeds under normal cap, but fails when file-size cap is exceeded.
+        let valid_png = encode_tiny_png(100, 150, 200, 16, 16);
+        std::fs::write(&tiny_path, &valid_png).unwrap();
+        assert!(
+            decode_static_image_with_max_bytes(&tiny_path, MAX_STATIC_IMAGE_FILE_BYTES).is_some()
+        );
+        assert!(
+            decode_static_image_with_max_bytes(&tiny_path, (valid_png.len() - 1) as u64).is_none(),
+            "files exceeding max_file_bytes must be rejected before decoding"
+        );
+
+        let _ = std::fs::remove_file(&huge_path);
+        let _ = std::fs::remove_file(&tiny_path);
+    }
+
+    #[test]
+    fn gif_decode_enforces_animation_memory_cap_and_file_size_limit() {
+        let tmp_dir = std::env::temp_dir();
+        let gif_path = tmp_dir.join(format!("tiledock_test_gif_cap_{}.gif", std::process::id()));
+
+        {
+            let file = File::create(&gif_path).expect("create temp gif");
+            let mut encoder = GifEncoder::new(file);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            let frames: Vec<image::Frame> = (0..12u8)
+                .map(|i| {
+                    image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(32, 32, image::Rgba([i * 20, 40, 200, 255])),
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(50, 1),
+                    )
+                })
+                .collect();
+            encoder.encode_frames(frames).expect("encode gif");
+        }
+
+        // Each 32x32 RGBA frame is 4096 bytes. A 12288-byte budget must cap cleanly at 3 frames.
+        let budget = 3 * 32 * 32 * 4;
+        let (dims, decoded) = decode_gif_frames_with_budget(
+            &gif_path,
+            32,
+            32,
+            MAX_GIF_FRAMES,
+            MAX_GIF_FILE_BYTES,
+            budget,
+            None,
+        )
+        .expect("gif decode within budget should succeed");
+        assert_eq!(dims, (32, 32));
+        assert_eq!(decoded.len(), 3, "decoder must stop cleanly once memory budget is reached");
+        let total_bytes: usize = decoded.iter().map(|(img, _)| img.pixels.len()).sum();
+        assert!(total_bytes <= budget);
+
+        // File-size cap must reject before decoding.
+        assert!(decode_gif_frames_with_budget(
+            &gif_path,
+            32,
+            32,
+            MAX_GIF_FRAMES,
+            16,
+            MAX_GIF_ANIMATION_MEMORY_BYTES,
+            None
+        )
+        .is_none());
+
+        let _ = std::fs::remove_file(&gif_path);
+    }
+
+    #[test]
+    fn media_engine_stop_all_is_non_blocking_with_active_children() {
+        let spawn_sleeper = || -> Option<KillOnDropChild> {
+            let child = Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .ok()?;
+            let job = JobObject::create_kill_on_close();
+            Some(KillOnDropChild::new(child, job))
+        };
+
+        let mut engine = MediaEngine::new(0);
+        if let Some(c1) = spawn_sleeper() {
+            *engine.preview.video_child.lock().unwrap() = Some(c1);
+        }
+        if let Some(c2) = spawn_sleeper() {
+            *engine.viewer.audio_child.lock().unwrap() = Some(c2);
+        }
+
+        let start = Instant::now();
+        engine.stop_all();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "MediaEngine::stop_all() must be non-blocking on UI thread, took {:?}",
+            elapsed
+        );
+        assert!(engine.current_preview_frame().is_none());
+        assert!(engine.current_viewer_frame().is_none());
+        assert!(engine.preview.video_child.lock().unwrap().is_none());
+        assert!(engine.viewer.audio_child.lock().unwrap().is_none());
     }
 }

@@ -12,11 +12,14 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::ImageReader;
 use windows::Win32::Foundation::{
@@ -25,16 +28,20 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
+use windows::Win32::System::Diagnostics::Debug::{
+    SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_M, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, MA_NOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
-    WM_XBUTTONDOWN,
+    DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, MA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
 };
 
 use crate::catalog;
@@ -71,16 +78,48 @@ pub const LEAVE_GRACE_MS: u64 = 160;
 pub const HOVER_LEAVE_GRACE_MS: u64 = LEAVE_GRACE_MS;
 /// Polling timer cadence (active ONLY while panel is open in hover-peek).
 pub const POLL_TIMER_INTERVAL_MS: u32 = 40;
-/// Gentle background desktop icon mask sync interval (~2s) so new desktop shortcuts stay visible
-/// and moved categorized icons stay cleanly hidden without flicker.
+/// Gentle background desktop icon mask sync interval (~2s, cheap read-only probe with 0 injection).
 pub const ICON_MASK_POLL_INTERVAL_MS: u32 = 2000;
+/// Debounce window for `WM_DISPLAYCHANGE`, sleep/wake, lock/unlock, and wallpaper changes.
+pub const DISPLAY_DEBOUNCE_MS: u32 = 250;
+/// Self-healing watchdog cadence checking desktop anchoring, bar visibility, monitors, and tray icon.
+pub const HEALTH_CHECK_INTERVAL_MS: u32 = 3000;
+/// Lightweight preview visibility watchdog interval (active only while hover preview is visible).
+pub const PREVIEW_WATCHDOG_INTERVAL_MS: u32 = 120;
 /// Pointer movement distance in physical pixels before a press transitions into an internal drag.
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
 /// Maximum logical pixel size for the hover-enlarge / hover-play preview card.
 pub const HOVER_PREVIEW_MAX_PX: u32 = 380;
 
+/// Win32 `MK_LBUTTON` bitmask in `WM_MOUSEMOVE` `wParam`.
+pub const MK_LBUTTON_MASK: usize = 0x0001;
+/// Win32 `CREATE_NO_WINDOW` process creation flag for spawning `--worker` silently.
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+/// Win32 `WM_WTSSESSION_CHANGE` event codes requiring desktop re-anchoring / icon mask check.
+const WTS_CONSOLE_CONNECT_CODE: usize = 0x1;
+const WTS_REMOTE_CONNECT_CODE: usize = 0x3;
+const WTS_SESSION_UNLOCK_CODE: usize = 0x8;
+
+/// Win32 `WM_SETTINGCHANGE` `SPI_*` codes that can alter desktop wallpaper / work area.
+const SPI_SETDESKWALLPAPER_CODE: usize = 0x0014;
+const SPI_SETWORKAREA_CODE: usize = 0x002F;
+
+/// Single-instance named Win32 mutex for the Guardian supervisor process.
+pub const GUARDIAN_MUTEX_NAME: &str = "Local\\TileDock_Guardian";
+/// Single-instance named Win32 mutex for the interactive Worker process.
+pub const WORKER_MUTEX_NAME: &str = "Local\\TileDock_Worker";
+
+/// Guardian crash-loop guard: stop restarting after 5 crashes inside a 60-second sliding window.
+pub const GUARDIAN_MAX_CRASHES_IN_WINDOW: usize = 5;
+pub const GUARDIAN_WINDOW_SECS: u64 = 60;
+pub const GUARDIAN_BACKOFF_SECS: [u64; 3] = [1, 2, 5];
+
 const TIMER_HOVER_POLL: usize = 1;
 const TIMER_ICON_MASK_POLL: usize = 2;
+const TIMER_DISPLAY_DEBOUNCE: usize = 3;
+const TIMER_HEALTH_CHECK: usize = 4;
+const TIMER_PREVIEW_WATCHDOG: usize = 5;
 
 // Context menu command IDs: Bar Menu (click DragHandle when locked or right-click bar background)
 const CTX_BAR_TOGGLE_LOCK: u32 = 1501;
@@ -1444,6 +1483,27 @@ impl InteractionController {
         }
     }
 
+    /// Returns `true` if a mouse press target is currently armed.
+    pub fn has_active_press(&self) -> bool {
+        self.press.is_some()
+    }
+
+    /// Clears any stale press or drag state when `WM_MOUSEMOVE` arrives without `MK_LBUTTON` held.
+    /// Makes stuck hover-to-peek and stuck drag state mathematically impossible.
+    pub fn clear_stale_press_if_unpressed(&mut self, lbutton_down: bool) -> Vec<AppAction> {
+        if lbutton_down {
+            return Vec::new();
+        }
+        if self.press.is_none()
+            && self.ui.dragging_item.is_none()
+            && self.ui.dragging_tile.is_none()
+            && self.ui.dragging_bar.is_none()
+        {
+            return Vec::new();
+        }
+        self.on_capture_changed()
+    }
+
     /// Handles `WM_CAPTURECHANGED` so lost mouse capture cleanly cancels any in-flight drag.
     pub fn on_capture_changed(&mut self) -> Vec<AppAction> {
         let mut actions = Vec::new();
@@ -1920,15 +1980,17 @@ extern "system" {
     ) -> *mut c_void;
 }
 
-/// RAII single-instance Win32 mutex guard (`Local\TileDock_SingleInstance`).
+/// RAII single-instance Win32 named mutex guard (`Local\TileDock_Guardian` / `Local\TileDock_Worker`).
 struct SingleInstanceGuard(HANDLE);
 
 impl SingleInstanceGuard {
-    fn acquire() -> AppResult<Option<Self>> {
-        let name = window::to_wide("Local\\TileDock_SingleInstance");
+    fn acquire_named(mutex_name: &str) -> AppResult<Option<Self>> {
+        let name = window::to_wide(mutex_name);
         let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if raw.is_null() {
-            return Err(AppError::Win32("CreateMutexW returned null handle".into()));
+            return Err(AppError::Win32(format!(
+                "CreateMutexW('{mutex_name}') returned null handle"
+            )));
         }
         let handle = HANDLE(raw);
         let already_exists = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
@@ -1986,6 +2048,7 @@ struct AppRuntime {
     start_instant: Instant,
     user_data: isize,
     config: AppConfig,
+    config_read_only: bool,
     monitors: Vec<MonitorInfo>,
     bars: Vec<BarWindowEntry>,
     panel_layout: Option<PanelLayout>,
@@ -1999,20 +2062,37 @@ struct AppRuntime {
     panel_window: LayeredWindow,
     preview_window: LayeredWindow,
     tray: Option<TrayIcon>,
+    tray_retry_failures: u32,
     taskbar_created_msg: u32,
+    wts_registered: bool,
+    last_desktop_host: Option<isize>,
+    display_debounce_re_add_tray: bool,
+    present_retry_needed: bool,
     poll_timer_active: bool,
-    modal_menu_open: bool,
+    preview_visible: bool,
+    preview_watchdog_active: bool,
+    modal_open: Arc<AtomicBool>,
     panel_tracking_leave: bool,
     preview_tracking_leave: bool,
 }
 
 impl AppRuntime {
     fn is_modal_open(&self) -> bool {
-        self.modal_menu_open || self.controller.modal_menu_open || menu::is_modal_active()
+        self.modal_open.load(Ordering::SeqCst) || menu::is_modal_active()
+    }
+
+    /// Reconciles `controller.modal_menu_open` with the authoritative atomic `modal_open` flag
+    /// (self-healing if `ModalMenuFlagGuard` cleared `modal_open` while `RefCell` was borrowed).
+    fn sync_modal_state(&mut self) -> bool {
+        let open = self.is_modal_open();
+        if !open && self.controller.modal_menu_open {
+            self.controller.set_modal_menu_open(false);
+        }
+        open
     }
 
     fn set_modal_menu_open(&mut self, open: bool) {
-        self.modal_menu_open = open;
+        self.modal_open.store(open, Ordering::SeqCst);
         self.controller.set_modal_menu_open(open);
     }
 
@@ -2093,6 +2173,9 @@ impl AppRuntime {
     /// Ensures `self.bars` matches `self.config.bars` 1-to-1, creating or destroying Win32 dock windows cleanly.
     fn sync_bar_windows(&mut self) {
         let desktop_host = desktop_icons::find_desktop_host_hwnd();
+        if desktop_host.is_some() {
+            self.last_desktop_host = desktop_host;
+        }
 
         while self.bars.len() > self.config.bars.len() {
             if let Some(removed) = self.bars.pop() {
@@ -2115,7 +2198,9 @@ impl AppRuntime {
             let dock_layout = layout::compute_dock_layout(bar_cfg, &monitor, scroll, drag);
             match LayeredWindow::create_dock(self.user_data) {
                 Ok(win) => {
-                    win.attach_to_desktop_owner(desktop_host);
+                    if let Some(host) = desktop_host {
+                        win.attach_to_desktop_owner(Some(host));
+                    }
                     self.bars.push(BarWindowEntry {
                         window: win,
                         monitor,
@@ -2123,7 +2208,13 @@ impl AppRuntime {
                         tracking_leave: false,
                     });
                 }
-                Err(_) => break,
+                Err(err) => {
+                    config::append_event_log(
+                        "window",
+                        &format!("Failed to create dock bar {idx}: {err}"),
+                    );
+                    break;
+                }
             }
         }
 
@@ -2231,7 +2322,13 @@ impl AppRuntime {
             entry.layout.screen_rect.left,
             entry.layout.screen_rect.top,
         );
-        let _ = entry.window.present(&surface, pos);
+        if let Err(err) = entry.window.present(&surface, pos) {
+            config::append_event_log(
+                "render",
+                &format!("UpdateLayeredWindow failed for bar {bar_idx}: {err}"),
+            );
+            self.present_retry_needed = true;
+        }
     }
 
     fn repaint_all_bars(&mut self) {
@@ -2275,7 +2372,13 @@ impl AppRuntime {
             scale,
         );
         let pos = (pl.screen_rect.left, pl.screen_rect.top);
-        let _ = self.panel_window.present(&surface, pos);
+        if let Err(err) = self.panel_window.present(&surface, pos) {
+            config::append_event_log(
+                "render",
+                &format!("UpdateLayeredWindow failed for panel: {err}"),
+            );
+            self.present_retry_needed = true;
+        }
     }
 
     /// Refreshes hover-enlarge / muted hover-play video preview window based on current hovered item.
@@ -2371,11 +2474,15 @@ impl AppRuntime {
     fn repaint_hover_preview(&mut self) {
         if self.is_modal_open() {
             self.preview_window.hide();
+            self.preview_visible = false;
+            self.set_preview_watchdog(false);
             self.preview_layout = None;
             return;
         }
         let Some(preview) = self.controller.ui.hover_preview.clone() else {
             self.preview_window.hide();
+            self.preview_visible = false;
+            self.set_preview_watchdog(false);
             self.preview_layout = None;
             return;
         };
@@ -2400,16 +2507,75 @@ impl AppRuntime {
             .render_hover_preview(&preview, frame.as_ref(), &layout);
         let pos = (layout.screen_rect.left, layout.screen_rect.top);
         self.preview_layout = Some(layout);
-        let _ = self.preview_window.present(&surface, pos);
-        self.preview_window.show_no_activate(true);
+        if let Err(err) = self.preview_window.present(&surface, pos) {
+            config::append_event_log(
+                "render",
+                &format!("UpdateLayeredWindow failed for preview: {err}"),
+            );
+            self.present_retry_needed = true;
+            return;
+        }
+        // Only issue ShowWindow/SetWindowPos when transitioning hidden -> visible (zero 24fps SWP_FRAMECHANGED churn).
+        if !self.preview_visible || !self.preview_window.is_visible() {
+            self.preview_window.show_no_activate(true);
+            self.preview_visible = true;
+            self.set_preview_watchdog(true);
+        }
     }
 
     fn stop_hover_preview(&mut self) {
         self.controller.ui.hover_preview = None;
         self.media.stop_preview();
-        self.preview_window.hide();
+        if self.preview_visible || self.preview_window.is_visible() {
+            self.preview_window.hide();
+        }
+        self.preview_visible = false;
+        self.set_preview_watchdog(false);
         self.preview_layout = None;
         self.preview_tracking_leave = false;
+    }
+
+    fn set_preview_watchdog(&mut self, enable: bool) {
+        if enable && !self.preview_watchdog_active {
+            window::set_timer(
+                self.host_window.hwnd_raw(),
+                TIMER_PREVIEW_WATCHDOG,
+                PREVIEW_WATCHDOG_INTERVAL_MS,
+            );
+            self.preview_watchdog_active = true;
+        } else if !enable && self.preview_watchdog_active {
+            window::kill_timer(self.host_window.hwnd_raw(), TIMER_PREVIEW_WATCHDOG);
+            self.preview_watchdog_active = false;
+        }
+    }
+
+    /// Lightweight watchdog active ONLY while `preview_window` is visible (including `Locked` mode):
+    /// checks `WindowFromPoint` so a topmost preview can NEVER remain stuck over another application.
+    fn check_preview_watchdog(&mut self) {
+        if !self.preview_visible || self.controller.ui.hover_preview.is_none() || self.is_modal_open() {
+            self.stop_hover_preview();
+            return;
+        }
+        let Some((cx, cy)) = window::get_cursor_screen_pos() else {
+            self.stop_hover_preview();
+            return;
+        };
+        let hwnd_under = window::window_from_point(cx, cy);
+        let over_panel = hwnd_under == self.panel_window.hwnd_raw()
+            && self
+                .panel_layout
+                .as_ref()
+                .is_some_and(|pl| pl.screen_rect.contains(cx, cy));
+        let over_preview = hwnd_under == self.preview_window.hwnd_raw()
+            && self.preview_layout.as_ref().is_some_and(|pr| {
+                pr.screen_rect
+                    .to_rect()
+                    .inflate(14.0)
+                    .contains(Point::new(cx as f32, cy as f32))
+            });
+        if !over_panel && !over_preview {
+            self.stop_hover_preview();
+        }
     }
 
     fn start_active_media_viewer(&mut self) {
@@ -2457,7 +2623,15 @@ impl AppRuntime {
     }
 
     fn save_config_silent(&mut self) {
+        if self.config_read_only {
+            config::append_event_log(
+                "config",
+                "Skipped saving config.json while running in read-only fallback mode",
+            );
+            return;
+        }
         if let Err(err) = config::save_config(&self.config) {
+            config::append_event_log("config", &format!("Failed to save config.json: {err}"));
             self.controller.ui.status_banner = Some(format!("Failed to save config: {err}"));
         }
     }
@@ -2889,16 +3063,63 @@ impl AppRuntime {
         self.add_paths_to_category(bar_idx, cat_idx, paths);
     }
 
+    fn schedule_display_debounce(&mut self, re_add_tray: bool) {
+        self.display_debounce_re_add_tray |= re_add_tray;
+        window::set_timer(
+            self.host_window.hwnd_raw(),
+            TIMER_DISPLAY_DEBOUNCE,
+            DISPLAY_DEBOUNCE_MS,
+        );
+    }
+
+    fn try_ensure_tray(&mut self, reason: &str) {
+        if self.tray.is_some() {
+            return;
+        }
+        match TrayIcon::create(self.host_window.hwnd_raw(), WM_APP_TRAY_ICON) {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.tray_retry_failures = 0;
+                config::append_event_log(
+                    "tray",
+                    &format!("TrayIcon registered successfully ({reason})"),
+                );
+            }
+            Err(err) => {
+                self.tray_retry_failures = self.tray_retry_failures.saturating_add(1);
+                if self.tray_retry_failures <= 3 || self.tray_retry_failures % 20 == 0 {
+                    config::append_event_log(
+                        "tray",
+                        &format!(
+                            "TrayIcon registration failed ({reason}, attempt {}): {err}",
+                            self.tray_retry_failures
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     fn handle_display_or_shell_change(&mut self, re_add_tray: bool) {
         self.monitors = desktop_icons::enumerate_monitors();
         let desktop_host = desktop_icons::find_desktop_host_hwnd();
         self.sync_bar_windows();
-        for entry in &self.bars {
-            entry.window.attach_to_desktop_owner(desktop_host);
+        // Never detach a bar on transient desktop_host == None; keep existing owner and retry in health check.
+        if let Some(host) = desktop_host {
+            self.last_desktop_host = Some(host);
+            for entry in &self.bars {
+                entry.window.attach_to_desktop_owner(Some(host));
+            }
         }
-        if re_add_tray {
+        if self.tray.is_none() {
+            self.try_ensure_tray("display_or_shell_change");
+        } else if re_add_tray {
             if let Some(tray) = &mut self.tray {
-                let _ = tray.re_add();
+                if let Err(err) = tray.re_add() {
+                    config::append_event_log("tray", &format!("TrayIcon::re_add failed: {err}"));
+                } else {
+                    config::append_event_log("tray", "TrayIcon re-added after shell event");
+                }
             }
         }
         self.recompute_all_layouts();
@@ -2913,6 +3134,135 @@ impl AppRuntime {
                     .prefetch_entries(&exp.entries, self.panel_icon_px());
             }
             self.repaint_panel();
+        }
+    }
+
+    /// Periodic 3-second self-healing watchdog:
+    /// - Retries `TrayIcon` creation if startup raced Explorer's taskbar.
+    /// - Detects `Progman`/`WorkerW` desktop host rebuilds (Win11 24H2 / Explorer restart / wallpaper change)
+    ///   and re-anchors every dock bar cleanly.
+    /// - Verifies every dock bar HWND is alive, visible, properly owned, and on a valid monitor.
+    /// - Retries any failed `UpdateLayeredWindow` (`present()`) calls.
+    fn run_health_check(&mut self) {
+        if self.tray.is_none() {
+            self.try_ensure_tray("health_check");
+        }
+
+        let current_monitors = desktop_icons::enumerate_monitors();
+        if current_monitors != self.monitors {
+            config::append_event_log(
+                "self_heal",
+                &format!(
+                    "Monitor topology changed ({} -> {} monitors); refreshing layouts",
+                    self.monitors.len(),
+                    current_monitors.len()
+                ),
+            );
+            self.monitors = current_monitors;
+            self.recompute_all_layouts();
+            self.refresh_icon_mask(true);
+            self.repaint_all_bars();
+            for entry in &self.bars {
+                entry.window.show_no_activate(false);
+            }
+        }
+
+        let current_host = desktop_icons::find_desktop_host_hwnd();
+        let host_changed = current_host.is_some() && current_host != self.last_desktop_host;
+        if host_changed {
+            config::append_event_log(
+                "self_heal",
+                &format!(
+                    "Desktop host changed ({:?} -> {:?}); re-anchoring {} bar(s)",
+                    self.last_desktop_host,
+                    current_host,
+                    self.bars.len()
+                ),
+            );
+            self.last_desktop_host = current_host;
+            for idx in 0..self.bars.len() {
+                self.bars[idx].window.attach_to_desktop_owner(current_host);
+                self.repaint_bar(idx);
+                self.bars[idx].window.show_no_activate(false);
+            }
+        }
+
+        let mut healed_bars: Vec<usize> = Vec::new();
+        for idx in 0..self.bars.len() {
+            let is_live = self.bars[idx].window.is_window();
+            if !is_live {
+                config::append_event_log(
+                    "self_heal",
+                    &format!("Dock bar {idx} HWND lost; recreating window"),
+                );
+                if let Ok(new_win) = LayeredWindow::create_dock(self.user_data) {
+                    new_win.attach_to_desktop_owner(current_host);
+                    self.bars[idx].window = new_win;
+                    self.bars[idx].tracking_leave = false;
+                    healed_bars.push(idx);
+                }
+                continue;
+            }
+
+            if let Some(host) = current_host {
+                if self.bars[idx].window.owner_hwnd_raw() != host {
+                    config::append_event_log(
+                        "self_heal",
+                        &format!("Dock bar {idx} detached from desktop owner; re-attaching"),
+                    );
+                    self.bars[idx].window.attach_to_desktop_owner(Some(host));
+                    healed_bars.push(idx);
+                }
+            }
+
+            if !self.bars[idx].window.is_visible() {
+                config::append_event_log(
+                    "self_heal",
+                    &format!("Dock bar {idx} was hidden; re-showing and repainting"),
+                );
+                healed_bars.push(idx);
+            }
+
+            let sr = self.bars[idx].layout.screen_rect;
+            let on_any_monitor = self.monitors.iter().any(|m| {
+                sr.right > m.bounds.left
+                    && sr.left < m.bounds.right
+                    && sr.bottom > m.bounds.top
+                    && sr.top < m.bounds.bottom
+            });
+            if !on_any_monitor {
+                config::append_event_log(
+                    "self_heal",
+                    &format!("Dock bar {idx} orphaned off-screen ({sr:?}); re-centering on monitor"),
+                );
+                if let Some(bar_cfg) = self.config.bar_mut(idx) {
+                    bar_cfg.position = None;
+                }
+                healed_bars.push(idx);
+            }
+        }
+
+        healed_bars.sort_unstable();
+        healed_bars.dedup();
+        for idx in healed_bars {
+            self.repaint_bar(idx);
+            if let Some(entry) = self.bars.get(idx) {
+                entry.window.show_no_activate(false);
+            }
+        }
+
+        if self.present_retry_needed {
+            self.present_retry_needed = false;
+            config::append_event_log("self_heal", "Retrying layered window present after prior error");
+            self.repaint_all_bars();
+            for entry in &self.bars {
+                if !entry.window.is_visible() {
+                    entry.window.show_no_activate(false);
+                }
+            }
+            if self.controller.ui.mode.is_open() {
+                self.repaint_panel();
+            }
         }
     }
 
@@ -2952,21 +3302,36 @@ impl AppRuntime {
                 }
             }
             TrayCommand::ReloadConfig => {
-                if let Ok(cfg) = config::load_or_create_config() {
-                    self.config = cfg;
-                    let actions = self.controller.close_panel();
-                    self.execute_actions(actions);
-                    self.icons.clear();
-                    self.icons.prefetch_config(
-                        &self.config,
-                        self.preview_icon_px(),
-                        self.panel_icon_px(),
-                    );
-                    self.recompute_all_layouts();
-                    self.refresh_icon_mask(true);
-                    self.repaint_all_bars();
-                    for entry in &self.bars {
-                        entry.window.show_no_activate(false);
+                match config::load_or_create_config() {
+                    Ok(mut cfg) => {
+                        cfg.normalize_bars();
+                        self.config = cfg;
+                        self.config_read_only = false;
+                        self.controller.ui.status_banner = None;
+                        config::append_event_log("config", "Reloaded config.json via tray command");
+                        let actions = self.controller.close_panel();
+                        self.execute_actions(actions);
+                        self.icons.clear();
+                        self.icons.prefetch_config(
+                            &self.config,
+                            self.preview_icon_px(),
+                            self.panel_icon_px(),
+                        );
+                        self.recompute_all_layouts();
+                        self.refresh_icon_mask(true);
+                        self.repaint_all_bars();
+                        for entry in &self.bars {
+                            entry.window.show_no_activate(false);
+                        }
+                    }
+                    Err(err) => {
+                        config::append_event_log(
+                            "config",
+                            &format!("ReloadConfig failed: {err}"),
+                        );
+                        self.controller.ui.status_banner =
+                            Some(format!("Config reload failed: {err}"));
+                        self.repaint_all_bars();
                     }
                 }
             }
@@ -2981,6 +3346,7 @@ impl AppRuntime {
                 let _ = config::set_autostart_enabled(next);
             }
             TrayCommand::Exit => {
+                config::append_event_log("lifecycle", "User selected Exit from tray menu");
                 self.shutdown_cleanup();
                 window::post_quit();
             }
@@ -2990,10 +3356,24 @@ impl AppRuntime {
     fn shutdown_cleanup(&mut self) {
         self.media.stop_all();
         if self.icon_manager.is_stashed() {
-            let _ = self.icon_manager.restore_main_monitor_icons();
+            if let Err(err) = self.icon_manager.restore_main_monitor_icons() {
+                config::append_event_log(
+                    "icon_mask",
+                    &format!("restore_main_monitor_icons failed on shutdown ({err}); running emergency restore"),
+                );
+                desktop_icons::emergency_restore_listview_rgn();
+            }
         }
         self.set_poll_timer(false);
-        window::kill_timer(self.host_window.hwnd_raw(), TIMER_ICON_MASK_POLL);
+        self.set_preview_watchdog(false);
+        let host_raw = self.host_window.hwnd_raw();
+        window::kill_timer(host_raw, TIMER_ICON_MASK_POLL);
+        window::kill_timer(host_raw, TIMER_DISPLAY_DEBOUNCE);
+        window::kill_timer(host_raw, TIMER_HEALTH_CHECK);
+        if self.wts_registered {
+            window::unregister_session_notification(host_raw);
+            self.wts_registered = false;
+        }
         if let Some(tray) = &mut self.tray {
             tray.destroy();
         }
@@ -3243,22 +3623,51 @@ unsafe fn runtime_from_hwnd(hwnd: HWND) -> Option<SharedRuntime> {
     Some(Rc::from_raw(ptr))
 }
 
-/// RAII safety guard guaranteeing `modal_menu_open` is always reset to `false` on any exit path.
-struct ModalMenuFlagGuard<'a>(&'a SharedRuntime);
+/// RAII safety guard guaranteeing the atomic `modal_open` flag is ALWAYS reset to `false` on any
+/// exit path (normal return, early return, or panic unwind), even if `SharedRuntime` is borrowed.
+pub struct ModalMenuFlagGuard<'a> {
+    modal_open: Arc<AtomicBool>,
+    shared: Option<&'a SharedRuntime>,
+}
+
+impl<'a> ModalMenuFlagGuard<'a> {
+    fn new(modal_open: Arc<AtomicBool>, shared: &'a SharedRuntime) -> Self {
+        Self {
+            modal_open,
+            shared: Some(shared),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_atomic_only(modal_open: Arc<AtomicBool>) -> Self {
+        Self {
+            modal_open,
+            shared: None,
+        }
+    }
+}
 
 impl Drop for ModalMenuFlagGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.0.try_borrow_mut() {
-            if let Some(rt) = guard.as_mut() {
-                rt.set_modal_menu_open(false);
+        // Unconditionally clear the atomic flag — can NEVER be skipped by try_borrow_mut()!
+        self.modal_open.store(false, Ordering::SeqCst);
+        if let Some(shared) = self.shared {
+            if let Ok(mut guard) = shared.try_borrow_mut() {
+                if let Some(rt) = guard.as_mut() {
+                    rt.controller.set_modal_menu_open(false);
+                }
             }
         }
     }
 }
 
-fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
-    let _flag_guard = ModalMenuFlagGuard(shared);
-    let theme = Theme::default_dark();
+fn dispatch_modal_menu(
+    shared: &SharedRuntime,
+    modal_open: Arc<AtomicBool>,
+    theme: Theme,
+    modal: PendingModalMenu,
+) {
+    let _flag_guard = ModalMenuFlagGuard::new(modal_open, shared);
     let cursor = window::get_cursor_screen_pos().unwrap_or((32, 32));
 
     match modal {
@@ -3355,9 +3764,8 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                         Some(CTX_BAR_ORIENT_HORIZ) => {
                             if let Some(bar) = rt.config.bar_mut(bar_idx) {
                                 bar.orientation = BarOrientation::Horizontal;
-                                if !bar.dock_edge.is_horizontal() {
-                                    bar.dock_edge = DockEdge::Top;
-                                }
+                                bar.dock_edge = DockEdge::Top;
+                                bar.position = None;
                                 rt.save_config_silent();
                                 let actions = rt.controller.close_panel();
                                 rt.execute_actions(actions);
@@ -3367,9 +3775,8 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                         Some(CTX_BAR_ORIENT_VERT) => {
                             if let Some(bar) = rt.config.bar_mut(bar_idx) {
                                 bar.orientation = BarOrientation::Vertical;
-                                if bar.dock_edge.is_horizontal() {
-                                    bar.dock_edge = DockEdge::Left;
-                                }
+                                bar.dock_edge = DockEdge::Left;
+                                bar.position = None;
                                 rt.save_config_silent();
                                 let actions = rt.controller.close_panel();
                                 rt.execute_actions(actions);
@@ -3748,21 +4155,51 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             let cmd = menu::show_popup_menu(&theme, cursor, &entries, &monitor);
             match cmd {
                 Some(CTX_ADD_FILES) => {
+                    // Temporarily hide the WS_EX_TOPMOST panel_window so the native IFileOpenDialog
+                    // (owned by non-topmost host_hwnd) NEVER opens behind the panel!
+                    if let Ok(guard) = shared.try_borrow() {
+                        if let Some(rt) = guard.as_ref() {
+                            rt.panel_window.hide();
+                        }
+                    }
                     let paths = window::pick_files_or_shortcuts(owner_hwnd);
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
                             rt.set_modal_menu_open(false);
                             rt.add_paths_to_category(bar_idx, category_idx, paths);
+                            if rt.controller.ui.mode.is_open() {
+                                rt.repaint_panel();
+                                if rt.controller.ui.mode.is_locked() {
+                                    rt.panel_window.show_and_focus();
+                                } else {
+                                    rt.panel_window.show_no_activate(true);
+                                }
+                            }
                         }
                     }
                 }
                 Some(CTX_ADD_FOLDER) => {
+                    // Temporarily hide the WS_EX_TOPMOST panel_window so the native folder picker
+                    // (owned by non-topmost host_hwnd) NEVER opens behind the panel!
+                    if let Ok(guard) = shared.try_borrow() {
+                        if let Some(rt) = guard.as_ref() {
+                            rt.panel_window.hide();
+                        }
+                    }
                     let folder = window::pick_folder(owner_hwnd);
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
                             rt.set_modal_menu_open(false);
                             if let Some(dir) = folder {
                                 rt.add_paths_to_category(bar_idx, category_idx, vec![dir]);
+                            }
+                            if rt.controller.ui.mode.is_open() {
+                                rt.repaint_panel();
+                                if rt.controller.ui.mode.is_locked() {
+                                    rt.panel_window.show_and_focus();
+                                } else {
+                                    rt.panel_window.show_no_activate(true);
+                                }
                             }
                         }
                     }
@@ -3901,11 +4338,14 @@ unsafe extern "system" fn host_wnd_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
 
-        let mut pending_modal: Option<PendingModalMenu> = None;
+        let mut pending_modal: Option<(Arc<AtomicBool>, Theme, PendingModalMenu)> = None;
 
         if let Ok(mut guard) = shared.try_borrow_mut() {
             if let Some(rt) = guard.as_mut() {
+                let _ = rt.sync_modal_state();
+
                 if msg == rt.taskbar_created_msg && rt.taskbar_created_msg != 0 {
+                    config::append_event_log("shell", "TaskbarCreated received; re-anchoring bars and tray");
                     rt.handle_display_or_shell_change(true);
                     return LRESULT(0);
                 }
@@ -3913,10 +4353,17 @@ unsafe extern "system" fn host_wnd_proc(
                 match msg {
                     WM_ENDSESSION => {
                         if wparam.0 != 0 {
+                            config::append_event_log(
+                                "lifecycle",
+                                "WM_ENDSESSION received; restoring desktop icons and exiting cleanly",
+                            );
                             rt.media.stop_all();
                             if rt.icon_manager.is_stashed() {
-                                let _ = rt.icon_manager.restore_main_monitor_icons();
+                                if rt.icon_manager.restore_main_monitor_icons().is_err() {
+                                    desktop_icons::emergency_restore_listview_rgn();
+                                }
                             }
+                            window::post_quit();
                         }
                         return LRESULT(0);
                     }
@@ -3945,6 +4392,22 @@ unsafe extern "system" fn host_wnd_proc(
                         if rt.any_bar_hides_icons() && !rt.is_modal_open() {
                             rt.refresh_icon_mask(false);
                         }
+                        return LRESULT(0);
+                    }
+                    WM_TIMER if wparam.0 == TIMER_DISPLAY_DEBOUNCE => {
+                        window::kill_timer(hwnd.0 as isize, TIMER_DISPLAY_DEBOUNCE);
+                        let re_add_tray = std::mem::take(&mut rt.display_debounce_re_add_tray);
+                        rt.handle_display_or_shell_change(re_add_tray);
+                        return LRESULT(0);
+                    }
+                    WM_TIMER if wparam.0 == TIMER_HEALTH_CHECK => {
+                        if !rt.is_modal_open() {
+                            rt.run_health_check();
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_TIMER if wparam.0 == TIMER_PREVIEW_WATCHDOG => {
+                        rt.check_preview_watchdog();
                         return LRESULT(0);
                     }
                     WM_APP_ICON_READY => {
@@ -3976,22 +4439,83 @@ unsafe extern "system" fn host_wnd_proc(
                         let event = (lparam.0 & 0xFFFF) as u32;
                         if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                             rt.prepare_for_dock_or_tray_menu();
-                            pending_modal = Some(PendingModalMenu::Tray {
-                                monitors: rt.monitors.clone(),
-                                hide_icons: rt.any_bar_hides_icons(),
-                                edit_mode: rt.controller.ui.edit_mode,
-                                autostart: config::is_autostart_enabled(),
-                            });
+                            pending_modal = Some((
+                                Arc::clone(&rt.modal_open),
+                                rt.renderer.theme.clone(),
+                                PendingModalMenu::Tray {
+                                    monitors: rt.monitors.clone(),
+                                    hide_icons: rt.any_bar_hides_icons(),
+                                    edit_mode: rt.controller.ui.edit_mode,
+                                    autostart: config::is_autostart_enabled(),
+                                },
+                            ));
                         }
                     }
                     WM_DISPLAYCHANGE => {
-                        rt.handle_display_or_shell_change(false);
+                        config::append_event_log(
+                            "display",
+                            "WM_DISPLAYCHANGE received; scheduling 250ms debounced refresh",
+                        );
+                        rt.schedule_display_debounce(false);
+                        return LRESULT(0);
+                    }
+                    WM_POWERBROADCAST => {
+                        if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
+                            || wparam.0 == PBT_APMRESUMESUSPEND as usize
+                        {
+                            config::append_event_log(
+                                "power",
+                                &format!(
+                                    "WM_POWERBROADCAST resume (event=0x{:X}); scheduling debounced self-heal",
+                                    wparam.0
+                                ),
+                            );
+                            rt.schedule_display_debounce(true);
+                        }
+                        return LRESULT(1);
+                    }
+                    WM_WTSSESSION_CHANGE => {
+                        config::append_event_log(
+                            "session",
+                            &format!("WM_WTSSESSION_CHANGE (event=0x{:X})", wparam.0),
+                        );
+                        if matches!(
+                            wparam.0,
+                            WTS_SESSION_UNLOCK_CODE
+                                | WTS_CONSOLE_CONNECT_CODE
+                                | WTS_REMOTE_CONNECT_CODE
+                        ) {
+                            rt.schedule_display_debounce(true);
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_SETTINGCHANGE => {
+                        if wparam.0 == SPI_SETDESKWALLPAPER_CODE
+                            || wparam.0 == SPI_SETWORKAREA_CODE
+                            || wparam.0 == 0
+                        {
+                            config::append_event_log(
+                                "setting",
+                                &format!(
+                                    "WM_SETTINGCHANGE (spi=0x{:X}); scheduling debounced refresh",
+                                    wparam.0
+                                ),
+                            );
+                            rt.schedule_display_debounce(false);
+                        }
                         return LRESULT(0);
                     }
                     WM_DESTROY => {
                         rt.media.stop_all();
                         rt.set_poll_timer(false);
+                        rt.set_preview_watchdog(false);
                         window::kill_timer(hwnd.0 as isize, TIMER_ICON_MASK_POLL);
+                        window::kill_timer(hwnd.0 as isize, TIMER_DISPLAY_DEBOUNCE);
+                        window::kill_timer(hwnd.0 as isize, TIMER_HEALTH_CHECK);
+                        if rt.wts_registered {
+                            window::unregister_session_notification(hwnd.0 as isize);
+                            rt.wts_registered = false;
+                        }
                         window::post_quit();
                         return LRESULT(0);
                     }
@@ -4000,8 +4524,8 @@ unsafe extern "system" fn host_wnd_proc(
             }
         }
 
-        if let Some(modal) = pending_modal {
-            dispatch_modal_menu(&shared, modal);
+        if let Some((modal_open, theme, modal)) = pending_modal {
+            dispatch_modal_menu(&shared, modal_open, theme, modal);
             return LRESULT(0);
         }
 
@@ -4028,7 +4552,7 @@ unsafe extern "system" fn dock_wnd_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
 
-        let mut pending_modal: Option<PendingModalMenu> = None;
+        let mut pending_modal: Option<(Arc<AtomicBool>, Theme, PendingModalMenu)> = None;
 
         if let Ok(mut guard) = shared.try_borrow_mut() {
             if let Some(rt) = guard.as_mut() {
@@ -4041,7 +4565,8 @@ unsafe extern "system" fn dock_wnd_proc(
 
                 // While ANY modal popup menu or dialog is open, suppress ALL dock hover, click,
                 // drag, wheel, and context-menu triggers so nothing opens behind/over the menu.
-                if rt.is_modal_open() {
+                // STILL clear any in-flight press / dragging_* state on WM_CAPTURECHANGED / WM_LBUTTONUP!
+                if rt.sync_modal_state() {
                     match msg {
                         WM_MOUSELEAVE => {
                             if let Some(entry) = rt.bars.get_mut(bar_idx) {
@@ -4049,8 +4574,18 @@ unsafe extern "system" fn dock_wnd_proc(
                             }
                             return LRESULT(0);
                         }
-                        WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONUP
-                        | WM_RBUTTONUP | WM_CAPTURECHANGED => {
+                        WM_CAPTURECHANGED => {
+                            let actions = rt.controller.on_capture_changed();
+                            rt.execute_actions(actions);
+                            return LRESULT(0);
+                        }
+                        WM_LBUTTONUP => {
+                            window::release_capture();
+                            let actions = rt.controller.on_capture_changed();
+                            rt.execute_actions(actions);
+                            return LRESULT(0);
+                        }
+                        WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_RBUTTONUP => {
                             return LRESULT(0);
                         }
                         WM_DROPFILES => {
@@ -4069,6 +4604,15 @@ unsafe extern "system" fn dock_wnd_proc(
                                 entry.tracking_leave = true;
                             }
                         }
+                        // Mathematically impossible stuck hover / stuck drag:
+                        // if MK_LBUTTON is not held, ALWAYS clear stale press / dragging_* first!
+                        let lbutton_down = (wparam.0 & MK_LBUTTON_MASK) != 0;
+                        let stale_actions = rt.controller.clear_stale_press_if_unpressed(lbutton_down);
+                        if !stale_actions.is_empty() {
+                            window::release_capture();
+                            rt.execute_actions(stale_actions);
+                        }
+
                         let (cx, cy) = window::unpack_lparam_xy(lparam);
                         let Some(bar_entry) = rt.bars.get(bar_idx) else {
                             return LRESULT(0);
@@ -4181,15 +4725,15 @@ unsafe extern "system" fn dock_wnd_proc(
                             return LRESULT(0);
                         }
 
-                        if rt.controller.ui.edit_mode && matches!(hit, DockHit::Tile(_)) {
-                            window::set_capture(hwnd.0 as isize);
-                        }
                         let actions = rt.controller.on_dock_left_down(
                             bar_idx,
                             hit,
                             Point::new(sx as f32, sy as f32),
                             cat_count,
                         );
+                        if rt.controller.has_active_press() {
+                            window::set_capture(hwnd.0 as isize);
+                        }
                         rt.execute_actions(actions);
                         return LRESULT(0);
                     }
@@ -4234,10 +4778,14 @@ unsafe extern "system" fn dock_wnd_proc(
                                 if let Some(entry) = rt.bars.get(b) {
                                     let monitor = entry.monitor.clone();
                                     rt.prepare_for_dock_or_tray_menu();
-                                    pending_modal = Some(PendingModalMenu::NewCategory {
-                                        bar_idx: b,
-                                        monitor,
-                                    });
+                                    pending_modal = Some((
+                                        Arc::clone(&rt.modal_open),
+                                        rt.renderer.theme.clone(),
+                                        PendingModalMenu::NewCategory {
+                                            bar_idx: b,
+                                            monitor,
+                                        },
+                                    ));
                                 }
                             }
                             DockUpOutcome::OpenBarMenu(b) => {
@@ -4254,16 +4802,20 @@ unsafe extern "system" fn dock_wnd_proc(
                                     let monitors = rt.monitors.clone();
                                     let anchor_monitor = entry.monitor.clone();
                                     rt.prepare_for_dock_or_tray_menu();
-                                    pending_modal = Some(PendingModalMenu::BarMenu {
-                                        bar_idx: b,
-                                        bar_locked,
-                                        orientation,
-                                        hide_monitor_icons,
-                                        edit_mode,
-                                        can_delete,
-                                        monitors,
-                                        anchor_monitor,
-                                    });
+                                    pending_modal = Some((
+                                        Arc::clone(&rt.modal_open),
+                                        rt.renderer.theme.clone(),
+                                        PendingModalMenu::BarMenu {
+                                            bar_idx: b,
+                                            bar_locked,
+                                            orientation,
+                                            hide_monitor_icons,
+                                            edit_mode,
+                                            can_delete,
+                                            monitors,
+                                            anchor_monitor,
+                                        },
+                                    ));
                                 }
                             }
                             DockUpOutcome::LockBar(b) => {
@@ -4305,14 +4857,18 @@ unsafe extern "system" fn dock_wnd_proc(
                                         let edit_mode = rt.controller.ui.edit_mode;
                                         let monitor = bar_entry.monitor.clone();
                                         rt.prepare_for_dock_or_tray_menu();
-                                        pending_modal = Some(PendingModalMenu::DockTile {
-                                            bar_idx,
-                                            tile_idx,
-                                            cat_count,
-                                            current_name,
-                                            edit_mode,
-                                            monitor,
-                                        });
+                                        pending_modal = Some((
+                                            Arc::clone(&rt.modal_open),
+                                            rt.renderer.theme.clone(),
+                                            PendingModalMenu::DockTile {
+                                                bar_idx,
+                                                tile_idx,
+                                                cat_count,
+                                                current_name,
+                                                edit_mode,
+                                                monitor,
+                                            },
+                                        ));
                                     }
                                 }
                             }
@@ -4328,16 +4884,20 @@ unsafe extern "system" fn dock_wnd_proc(
                                     let monitors = rt.monitors.clone();
                                     let anchor_monitor = bar_entry.monitor.clone();
                                     rt.prepare_for_dock_or_tray_menu();
-                                    pending_modal = Some(PendingModalMenu::BarMenu {
-                                        bar_idx,
-                                        bar_locked,
-                                        orientation,
-                                        hide_monitor_icons,
-                                        edit_mode,
-                                        can_delete,
-                                        monitors,
-                                        anchor_monitor,
-                                    });
+                                    pending_modal = Some((
+                                        Arc::clone(&rt.modal_open),
+                                        rt.renderer.theme.clone(),
+                                        PendingModalMenu::BarMenu {
+                                            bar_idx,
+                                            bar_locked,
+                                            orientation,
+                                            hide_monitor_icons,
+                                            edit_mode,
+                                            can_delete,
+                                            monitors,
+                                            anchor_monitor,
+                                        },
+                                    ));
                                 }
                             }
                             _ => {}
@@ -4363,8 +4923,8 @@ unsafe extern "system" fn dock_wnd_proc(
             }
         }
 
-        if let Some(modal) = pending_modal {
-            dispatch_modal_menu(&shared, modal);
+        if let Some((modal_open, theme, modal)) = pending_modal {
+            dispatch_modal_menu(&shared, modal_open, theme, modal);
             return LRESULT(0);
         }
 
@@ -4387,7 +4947,7 @@ unsafe extern "system" fn panel_wnd_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
 
-        let mut pending_modal: Option<PendingModalMenu> = None;
+        let mut pending_modal: Option<(Arc<AtomicBool>, Theme, PendingModalMenu)> = None;
 
         if let Ok(mut guard) = shared.try_borrow_mut() {
             if let Some(rt) = guard.as_mut() {
@@ -4400,16 +4960,27 @@ unsafe extern "system" fn panel_wnd_proc(
 
                 // While a modal popup menu or dialog is open, suppress ALL panel hover, click,
                 // drag, wheel, and keyboard input so nothing behind the menu can fire or steal focus.
-                if rt.is_modal_open() {
+                // STILL clear any in-flight press / dragging_* state on WM_CAPTURECHANGED / WM_LBUTTONUP!
+                if rt.sync_modal_state() {
                     match msg {
                         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
                         WM_MOUSELEAVE => {
                             rt.panel_tracking_leave = false;
                             return LRESULT(0);
                         }
-                        WM_MOUSEMOVE | WM_XBUTTONDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP
-                        | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN
-                        | WM_SYSKEYDOWN => {
+                        WM_CAPTURECHANGED => {
+                            let actions = rt.controller.on_capture_changed();
+                            rt.execute_actions(actions);
+                            return LRESULT(0);
+                        }
+                        WM_LBUTTONUP => {
+                            window::release_capture();
+                            let actions = rt.controller.on_capture_changed();
+                            rt.execute_actions(actions);
+                            return LRESULT(0);
+                        }
+                        WM_MOUSEMOVE | WM_XBUTTONDOWN | WM_LBUTTONDOWN | WM_RBUTTONUP
+                        | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN => {
                             return LRESULT(0);
                         }
                         WM_DROPFILES => {
@@ -4431,6 +5002,15 @@ unsafe extern "system" fn panel_wnd_proc(
                             window::track_mouse_leave(hwnd.0 as isize);
                             rt.panel_tracking_leave = true;
                         }
+                        // Mathematically impossible stuck drag/press in panel:
+                        // if MK_LBUTTON is not held, ALWAYS clear stale press / dragging_* first!
+                        let lbutton_down = (wparam.0 & MK_LBUTTON_MASK) != 0;
+                        let stale_actions = rt.controller.clear_stale_press_if_unpressed(lbutton_down);
+                        if !stale_actions.is_empty() {
+                            window::release_capture();
+                            rt.execute_actions(stale_actions);
+                        }
+
                         let (cx, cy) = window::unpack_lparam_xy(lparam);
                         let scale = rt.active_panel_monitor().dpi_scale();
                         let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
@@ -4500,26 +5080,29 @@ unsafe extern "system" fn panel_wnd_proc(
                                     rt.prepare_for_panel_menu();
                                     let uncategorized =
                                         catalog::find_uncategorized_desktop_items(&rt.config);
-                                    pending_modal = Some(PendingModalMenu::AddItems {
-                                        owner_hwnd: hwnd.0 as isize,
-                                        bar_idx,
-                                        category_idx: cat_idx,
-                                        uncategorized,
-                                        monitor: rt.active_panel_monitor(),
-                                    });
+                                    // Pass non-topmost host_hwnd as IFileOpenDialog owner so the native
+                                    // file/folder picker NEVER opens behind WS_EX_TOPMOST panel_hwnd!
+                                    pending_modal = Some((
+                                        Arc::clone(&rt.modal_open),
+                                        rt.renderer.theme.clone(),
+                                        PendingModalMenu::AddItems {
+                                            owner_hwnd: rt.host_window.hwnd_raw(),
+                                            bar_idx,
+                                            category_idx: cat_idx,
+                                            uncategorized,
+                                            monitor: rt.active_panel_monitor(),
+                                        },
+                                    ));
                                 }
                             } else {
-                                if matches!(hit, PanelHit::Item(_))
-                                    && rt.controller.ui.explorer.is_none()
-                                    && rt.controller.ui.media_viewer.is_none()
-                                {
-                                    window::set_capture(hwnd.0 as isize);
-                                }
                                 let actions = rt.controller.on_panel_left_down(
                                     hit,
                                     Point::new(sx as f32, sy as f32),
                                     &rt.config,
                                 );
+                                if rt.controller.has_active_press() {
+                                    window::set_capture(hwnd.0 as isize);
+                                }
                                 rt.execute_actions(actions);
                                 return LRESULT(0);
                             }
@@ -4574,14 +5157,18 @@ unsafe extern "system" fn panel_wnd_proc(
                                     if item_idx < item_count {
                                         rt.prepare_for_panel_menu();
                                         let targets = rt.all_category_targets();
-                                        pending_modal = Some(PendingModalMenu::PanelItem {
-                                            bar_idx,
-                                            category_idx: cat_idx,
-                                            item_idx,
-                                            item_count,
-                                            targets,
-                                            monitor: rt.active_panel_monitor(),
-                                        });
+                                        pending_modal = Some((
+                                            Arc::clone(&rt.modal_open),
+                                            rt.renderer.theme.clone(),
+                                            PendingModalMenu::PanelItem {
+                                                bar_idx,
+                                                category_idx: cat_idx,
+                                                item_idx,
+                                                item_count,
+                                                targets,
+                                                monitor: rt.active_panel_monitor(),
+                                            },
+                                        ));
                                     }
                                 }
                                 PanelHit::ExplorerEntry(entry_idx)
@@ -4597,11 +5184,15 @@ unsafe extern "system" fn panel_wnd_proc(
                                     {
                                         rt.prepare_for_panel_menu();
                                         let targets = rt.all_category_targets();
-                                        pending_modal = Some(PendingModalMenu::ExplorerEntry {
-                                            entry,
-                                            targets,
-                                            monitor: rt.active_panel_monitor(),
-                                        });
+                                        pending_modal = Some((
+                                            Arc::clone(&rt.modal_open),
+                                            rt.renderer.theme.clone(),
+                                            PendingModalMenu::ExplorerEntry {
+                                                entry,
+                                                targets,
+                                                monitor: rt.active_panel_monitor(),
+                                            },
+                                        ));
                                     }
                                 }
                                 _ => {}
@@ -4681,8 +5272,8 @@ unsafe extern "system" fn panel_wnd_proc(
             }
         }
 
-        if let Some(modal) = pending_modal {
-            dispatch_modal_menu(&shared, modal);
+        if let Some((modal_open, theme, modal)) = pending_modal {
+            dispatch_modal_menu(&shared, modal_open, theme, modal);
             return LRESULT(0);
         }
 
@@ -4717,7 +5308,7 @@ unsafe extern "system" fn preview_wnd_proc(
                     rt.stop_hover_preview();
                     return LRESULT(0);
                 }
-                if rt.is_modal_open() {
+                if rt.sync_modal_state() {
                     match msg {
                         WM_MOUSELEAVE => {
                             rt.preview_tracking_leave = false;
@@ -4740,10 +5331,15 @@ unsafe extern "system" fn preview_wnd_proc(
                     }
                     WM_MOUSELEAVE => {
                         rt.preview_tracking_leave = false;
-                        // If cursor returned to panel_hwnd, panel's WM_MOUSEMOVE will manage preview.
+                        // Verify both geometry AND WindowFromPoint so another app covering panel_hwnd
+                        // immediately dismisses the topmost preview!
                         let cursor_in_panel = window::get_cursor_screen_pos()
                             .zip(rt.panel_layout.as_ref())
-                            .is_some_and(|((cx, cy), pl)| pl.screen_rect.contains(cx, cy));
+                            .is_some_and(|((cx, cy), pl)| {
+                                pl.screen_rect.contains(cx, cy)
+                                    && window::window_from_point(cx, cy)
+                                        == rt.panel_window.hwnd_raw()
+                            });
                         if !cursor_in_panel {
                             rt.stop_hover_preview();
                         }
@@ -4817,6 +5413,76 @@ pub fn append_crash_log_to(log_path: &Path, entry: &str) -> std::io::Result<()> 
     file.flush()
 }
 
+/// Formats a structured Win32 SEH native crash entry with hex exception code, faulting address,
+/// optional x86_64 RIP register, and PID.
+pub fn format_seh_crash_entry(
+    exception_code: u32,
+    fault_addr: usize,
+    rip: Option<usize>,
+    pid: u32,
+) -> String {
+    let epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut out = format!(
+        "=== TileDock Native SEH Crash Report (unix_ts={epoch_secs}, pid={pid}) ===\n\
+         exception_code: 0x{exception_code:08X}\n\
+         fault_address: 0x{fault_addr:016X}\n"
+    );
+    if let Some(rip_val) = rip {
+        out.push_str(&format!("rip: 0x{rip_val:016X}\n"));
+    }
+    out.push('\n');
+    out
+}
+
+unsafe extern "system" fn unhandled_seh_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    // 1. Immediately restore Explorer's SysListView32 region BEFORE any allocation/IO so desktop
+    // icons are NEVER left stuck hidden on an access violation, stack overflow, or native crash.
+    desktop_icons::emergency_restore_listview_rgn();
+
+    let (code, addr, rip) = if !info.is_null() {
+        let rec = (*info).ExceptionRecord;
+        let ctx = (*info).ContextRecord;
+        let (code, addr) = if !rec.is_null() {
+            (
+                (*rec).ExceptionCode.0 as u32,
+                (*rec).ExceptionAddress as usize,
+            )
+        } else {
+            (0u32, 0usize)
+        };
+        #[cfg(target_arch = "x86_64")]
+        let rip = if !ctx.is_null() {
+            Some((*ctx).Rip as usize)
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let rip: Option<usize> = {
+            let _ = ctx;
+            None
+        };
+        (code, addr, rip)
+    } else {
+        (0u32, 0usize, None)
+    };
+
+    let pid = std::process::id();
+    let entry = format_seh_crash_entry(code, addr, rip, pid);
+    if let Ok(path) = config::crash_log_path() {
+        let _ = append_crash_log_to(&path, &entry);
+    }
+    config::append_event_log(
+        "seh",
+        &format!(
+            "Unhandled native exception 0x{code:08X} at 0x{addr:016X} (rip={rip:?}); desktop icons restored"
+        ),
+    );
+    EXCEPTION_CONTINUE_SEARCH
+}
+
 /// Appends a diagnostic crash/error message with a forced backtrace to `%APPDATA%\TileDock\crash.log`.
 pub fn log_crash_message(message: &str) {
     let thread_name = std::thread::current()
@@ -4825,17 +5491,20 @@ pub fn log_crash_message(message: &str) {
         .to_string();
     let bt = Backtrace::force_capture().to_string();
     let entry = format_crash_entry(&thread_name, message, None, &bt);
-    if let Ok(app_dir) = config::app_data_dir() {
-        let _ = append_crash_log_to(&app_dir.join("crash.log"), &entry);
+    if let Ok(path) = config::crash_log_path() {
+        let _ = append_crash_log_to(&path, &entry);
     }
 }
 
-/// Installs a process-wide `std::panic::set_hook` (once) that records every panic's message,
-/// thread name, source location, and forced backtrace into `%APPDATA%\TileDock\crash.log`.
+/// Installs BOTH a process-wide `std::panic::set_hook` AND Win32 `SetUnhandledExceptionFilter`
+/// (once). Both immediately restore `SysListView32` desktop icons via
+/// `desktop_icons::emergency_restore_listview_rgn()` and record diagnostics into
+/// `%APPDATA%\TileDock\crash.log` + `events.log`.
 pub fn install_crash_hook() {
     CRASH_HOOK_INIT.call_once(|| {
         let prev_hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
+            desktop_icons::emergency_restore_listview_rgn();
             let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
                 (*s).to_string()
             } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -4852,33 +5521,228 @@ pub fn install_crash_hook() {
                 .to_string();
             let bt = Backtrace::force_capture().to_string();
             let entry = format_crash_entry(&thread_name, &payload, loc.as_deref(), &bt);
-            if let Ok(app_dir) = config::app_data_dir() {
-                let _ = append_crash_log_to(&app_dir.join("crash.log"), &entry);
+            if let Ok(path) = config::crash_log_path() {
+                let _ = append_crash_log_to(&path, &entry);
             }
+            config::append_event_log(
+                "panic",
+                &format!("Panic in thread '{thread_name}' ({loc:?}): {payload}"),
+            );
             prev_hook(info);
         }));
+
+        unsafe {
+            SetUnhandledExceptionFilter(Some(unhandled_seh_filter));
+        }
     });
 }
 
-/// Starts the interactive Windows TileDock v3 application (single-instance mutex, COM, message loop).
-pub fn run_app() -> AppResult<()> {
+/// Pure sliding-window restart backoff tracker for the built-in Guardian supervisor:
+/// restarts with backoff `1s`, `2s`, `5s` and halts after 5 crashes inside 60 seconds.
+#[derive(Debug, Default, Clone)]
+pub struct GuardianRestartTracker {
+    crash_times_secs: Vec<u64>,
+}
+
+impl GuardianRestartTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a worker crash at monotonic timestamp `now_secs`.
+    /// Returns `Some(backoff_secs)` to wait before respawning `--worker`, or `None` when
+    /// `>= GUARDIAN_MAX_CRASHES_IN_WINDOW` (5) crashes occurred inside `GUARDIAN_WINDOW_SECS` (60s).
+    pub fn record_crash(&mut self, now_secs: u64) -> Option<u64> {
+        self.crash_times_secs
+            .retain(|&t| now_secs.saturating_sub(t) <= GUARDIAN_WINDOW_SECS);
+        self.crash_times_secs.push(now_secs);
+        if self.crash_times_secs.len() >= GUARDIAN_MAX_CRASHES_IN_WINDOW {
+            return None;
+        }
+        let idx = (self.crash_times_secs.len() - 1).min(GUARDIAN_BACKOFF_SECS.len() - 1);
+        Some(GUARDIAN_BACKOFF_SECS[idx])
+    }
+
+    pub fn recent_crash_count(&self) -> usize {
+        self.crash_times_secs.len()
+    }
+}
+
+/// Runs the zero-overhead built-in Guardian supervisor (`Local\TileDock_Guardian`):
+/// - Spawns the current executable with `--worker` (`CREATE_NO_WINDOW`) and sleeps in
+///   `WaitForSingleObject` (`Child::wait`, 0% CPU, 0 GDI handles).
+/// - Exits `0` cleanly when `--worker` exits with code `0` (user Exit or `WM_ENDSESSION`).
+/// - On any unexpected non-zero exit / crash / kill: IMMEDIATELY restores desktop icons via
+///   `desktop_icons::emergency_restore_listview_rgn()`, logs to `events.log`, and restarts
+///   `--worker` with backoff (`1s`, `2s`, `5s`), stopping after 5 crashes inside 60s.
+pub fn run_guardian() -> AppResult<()> {
     install_crash_hook();
     desktop_icons::set_per_monitor_dpi_awareness();
 
-    let Some(_instance_guard) = SingleInstanceGuard::acquire()? else {
-        // Another instance of TileDock is already running.
+    let Some(_guardian_guard) = SingleInstanceGuard::acquire_named(GUARDIAN_MUTEX_NAME)? else {
+        // Another Guardian supervisor is already running.
+        return Ok(());
+    };
+
+    let exe_path = std::env::current_exe()?;
+    let start_time = Instant::now();
+    let mut tracker = GuardianRestartTracker::new();
+    config::append_event_log(
+        "guardian",
+        &format!("Guardian started (pid={})", std::process::id()),
+    );
+
+    loop {
+        let mut child = match Command::new(&exe_path)
+            .arg("--worker")
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                desktop_icons::emergency_restore_listview_rgn();
+                config::append_event_log(
+                    "guardian",
+                    &format!("Failed to spawn --worker: {err}"),
+                );
+                return Err(AppError::Io(err));
+            }
+        };
+
+        let worker_pid = child.id();
+        config::append_event_log(
+            "guardian",
+            &format!("Spawned --worker (pid={worker_pid})"),
+        );
+
+        let status = child.wait()?;
+        let exit_code = status.code();
+        if status.success() {
+            config::append_event_log(
+                "guardian",
+                &format!("Worker pid={worker_pid} exited cleanly (code 0); guardian exiting"),
+            );
+            return Ok(());
+        }
+
+        // Unexpected crash or external kill: IMMEDIATELY restore desktop icons!
+        desktop_icons::emergency_restore_listview_rgn();
+        let elapsed_secs = start_time.elapsed().as_secs();
+        config::append_event_log(
+            "guardian",
+            &format!(
+                "Worker pid={worker_pid} exited unexpectedly (code={exit_code:?}); restored desktop icons"
+            ),
+        );
+
+        match tracker.record_crash(elapsed_secs) {
+            Some(delay_secs) => {
+                config::append_event_log(
+                    "guardian",
+                    &format!(
+                        "Restarting --worker in {delay_secs}s (crash {}/{} in {}s window)",
+                        tracker.recent_crash_count(),
+                        GUARDIAN_MAX_CRASHES_IN_WINDOW,
+                        GUARDIAN_WINDOW_SECS
+                    ),
+                );
+                std::thread::sleep(Duration::from_secs(delay_secs));
+            }
+            None => {
+                desktop_icons::emergency_restore_listview_rgn();
+                config::append_event_log(
+                    "guardian",
+                    &format!(
+                        "Crash loop limit reached ({} crashes within {}s); stopping supervisor with desktop icons restored",
+                        GUARDIAN_MAX_CRASHES_IN_WINDOW, GUARDIAN_WINDOW_SECS
+                    ),
+                );
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Default entry point launching the Guardian supervisor (kept for backwards compatibility).
+pub fn run_app() -> AppResult<()> {
+    run_guardian()
+}
+
+/// RAII guard ensuring any HWNDs created before `AppRuntime` takes ownership have `GWLP_USERDATA`
+/// cleared and are destroyed on any early `?` error return BEFORE `SharedRuntime` drops.
+struct EarlyWindowCleanup {
+    hwnds: Vec<isize>,
+    armed: bool,
+}
+
+impl EarlyWindowCleanup {
+    fn new() -> Self {
+        Self {
+            hwnds: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, hwnd: isize) {
+        if hwnd != 0 {
+            self.hwnds.push(hwnd);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.hwnds.clear();
+    }
+}
+
+impl Drop for EarlyWindowCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            for &hwnd in self.hwnds.iter().rev() {
+                LayeredWindow::from_raw(hwnd).destroy();
+            }
+        }
+    }
+}
+
+/// Starts the interactive Windows TileDock worker process (`Local\TileDock_Worker`, COM, message loop).
+pub fn run_app_worker() -> AppResult<()> {
+    install_crash_hook();
+    desktop_icons::set_per_monitor_dpi_awareness();
+
+    let Some(_instance_guard) = SingleInstanceGuard::acquire_named(WORKER_MUTEX_NAME)? else {
+        // Another TileDock worker instance is already running.
         return Ok(());
     };
     let _com_guard = ComGuard::init();
 
-    let mut cfg = config::load_or_create_config().unwrap_or_else(|_| config::default_config());
+    config::append_event_log(
+        "lifecycle",
+        &format!("TileDock worker starting (pid={})", std::process::id()),
+    );
+
+    let mut initial_banner: Option<String> = None;
+    let mut config_read_only = false;
+    let mut cfg = match config::load_or_create_config() {
+        Ok(c) => c,
+        Err(err) => {
+            config::append_event_log(
+                "config",
+                &format!(
+                    "load_or_create_config() failed ({err}); falling back to defaults in read-only config mode"
+                ),
+            );
+            initial_banner = Some(format!("Config read error (read-only fallback): {err}"));
+            config_read_only = true;
+            config::default_config()
+        }
+    };
     cfg.normalize_bars();
     let monitors = desktop_icons::enumerate_monitors();
 
     let backup_path = config::icon_backup_path()
         .unwrap_or_else(|_| PathBuf::from("icon_positions_backup.json"));
     let mut icon_manager = DesktopIconManager::new(backup_path.clone());
-    let mut initial_banner: Option<String> = None;
 
     let mut diag_lines: Vec<String> = Vec::new();
     for m in &monitors {
@@ -4933,7 +5797,9 @@ pub fn run_app() -> AppResult<()> {
             Err(err) => {
                 diag_lines.extend(icon_manager.last_diagnostics().iter().cloned());
                 diag_lines.push(format!("per_icon_mask_result: Err({err})"));
-                initial_banner = Some(format!("Desktop icon mask unavailable: {err}"));
+                if initial_banner.is_none() {
+                    initial_banner = Some(format!("Desktop icon mask unavailable: {err}"));
+                }
             }
         }
     } else if !icon_manager.is_desktop_available() {
@@ -4960,9 +5826,16 @@ pub fn run_app() -> AppResult<()> {
     let shared: SharedRuntime = Rc::new(RefCell::new(None));
     let user_data = Rc::as_ptr(&shared) as isize;
 
+    // EarlyWindowCleanup drops BEFORE `shared` (reverse declaration order), so any early `?`
+    // cleanly clears GWLP_USERDATA and destroys every created HWND before `shared` frees!
+    let mut early_cleanup = EarlyWindowCleanup::new();
+
     let host_window = LayeredWindow::create_hidden_owner(user_data)?;
+    early_cleanup.track(host_window.hwnd_raw());
     let panel_window = LayeredWindow::create_panel(user_data)?;
+    early_cleanup.track(panel_window.hwnd_raw());
     let preview_window = LayeredWindow::create_preview(user_data)?;
+    early_cleanup.track(preview_window.hwnd_raw());
 
     let host_hwnd_raw = host_window.hwnd_raw();
     let icons = IconCache::new(Arc::new(move || {
@@ -4970,19 +5843,31 @@ pub fn run_app() -> AppResult<()> {
     }));
     let media = MediaEngine::new(host_hwnd_raw);
 
-    let tray = TrayIcon::create(host_hwnd_raw, WM_APP_TRAY_ICON).ok();
+    let tray = match TrayIcon::create(host_hwnd_raw, WM_APP_TRAY_ICON) {
+        Ok(t) => Some(t),
+        Err(err) => {
+            config::append_event_log(
+                "tray",
+                &format!("Startup TrayIcon::create failed (will retry on TaskbarCreated/health-check): {err}"),
+            );
+            None
+        }
+    };
     let taskbar_created_msg = window::register_taskbar_created_msg();
+    let wts_registered = window::register_session_notification(host_hwnd_raw);
 
     let mut controller = InteractionController::new();
     controller.ui.status_banner = initial_banner;
 
     let renderer = Renderer::new(Theme::default_dark());
+    let modal_open = Arc::new(AtomicBool::new(false));
 
     {
         let mut rt = AppRuntime {
             start_instant: Instant::now(),
             user_data,
             config: cfg,
+            config_read_only,
             monitors,
             bars: Vec::new(),
             panel_layout: None,
@@ -4996,9 +5881,16 @@ pub fn run_app() -> AppResult<()> {
             panel_window,
             preview_window,
             tray,
+            tray_retry_failures: 0,
             taskbar_created_msg,
+            wts_registered,
+            last_desktop_host: desktop_host,
+            display_debounce_re_add_tray: false,
+            present_retry_needed: false,
             poll_timer_active: false,
-            modal_menu_open: false,
+            preview_visible: false,
+            preview_watchdog_active: false,
+            modal_open,
             panel_tracking_leave: false,
             preview_tracking_leave: false,
         };
@@ -5011,16 +5903,24 @@ pub fn run_app() -> AppResult<()> {
             entry.window.show_no_activate(false);
         }
 
-        // Gentle ~2s background check to keep per-icon desktop masking synced if icons are dragged/moved.
+        // Gentle ~2s read-only desktop icon mask check (0 injection when unchanged) +
+        // 3s self-healing watchdog (re-anchors after Explorer/WorkerW rebuilds, retries tray & present).
         window::set_timer(
             rt.host_window.hwnd_raw(),
             TIMER_ICON_MASK_POLL,
             ICON_MASK_POLL_INTERVAL_MS,
         );
+        window::set_timer(
+            rt.host_window.hwnd_raw(),
+            TIMER_HEALTH_CHECK,
+            HEALTH_CHECK_INTERVAL_MS,
+        );
 
         *shared.borrow_mut() = Some(rt);
+        early_cleanup.disarm();
     }
 
+    config::append_event_log("lifecycle", "TileDock worker entered message loop");
     window::run_message_loop();
 
     // Ensure media processes, tray, windows (GWLP_USERDATA cleared), & SysListView32 region
@@ -5028,6 +5928,7 @@ pub fn run_app() -> AppResult<()> {
     if let Some(mut rt) = shared.borrow_mut().take() {
         rt.shutdown_cleanup();
     }
+    config::append_event_log("lifecycle", "TileDock worker exited cleanly");
 
     Ok(())
 }
@@ -5984,5 +6885,126 @@ mod tests {
             &ctrl.ui,
         );
         assert!(panel.screen_rect.width() > 0 && panel.screen_rect.height() > 0);
+    }
+
+    #[test]
+    fn stale_press_clears_on_mousemove_without_mk_lbutton_restoring_hover_peek() {
+        let cfg = sample_config();
+        let mut ctrl = InteractionController::new();
+
+        // Simulate user pressing down on dock tile 0 and releasing outside without WM_LBUTTONUP.
+        let _ = ctrl.on_dock_left_down(0, DockHit::Tile(0), Point::new(120.0, 40.0), 3);
+        assert!(ctrl.has_active_press());
+
+        // While MK_LBUTTON is still held, clear_stale_press_if_unpressed must keep press intact.
+        let keep_actions = ctrl.clear_stale_press_if_unpressed(true);
+        assert!(keep_actions.is_empty());
+        assert!(ctrl.has_active_press());
+
+        // Next WM_MOUSEMOVE arrives with MK_LBUTTON == 0 -> stale press MUST be cleared immediately!
+        let _ = ctrl.clear_stale_press_if_unpressed(false);
+        assert!(!ctrl.has_active_press());
+
+        // Hover-to-peek now works immediately instead of being permanently dead!
+        let hover_actions = ctrl.on_dock_hover(0, DockHit::Tile(1), 3, 250);
+        assert!(hover_actions.contains(&AppAction::ShowPanelHover));
+        assert_eq!(
+            ctrl.ui.mode,
+            PanelMode::HoverPeek {
+                bar_idx: 0,
+                category_idx: 1
+            }
+        );
+
+        // Also verify stale dragging_bar / dragging_item clears when MK_LBUTTON == 0!
+        ctrl.ui.dragging_bar = Some(BarDragState {
+            bar_idx: 0,
+            grab_offset_px: Point::new(10.0, 10.0),
+            target_monitor_name: "\\\\.\\DISPLAY1".into(),
+            snapped_rel_pos: (100, 12),
+            inferred_edge: DockEdge::Top,
+            snapped_x: None,
+            snapped_y: None,
+            hint_label: String::new(),
+        });
+        let clear_drag = ctrl.clear_stale_press_if_unpressed(false);
+        assert!(ctrl.ui.dragging_bar.is_none());
+        assert!(clear_drag.contains(&AppAction::RepaintAllDocks));
+
+        // Also verify panel ExplorerEntry press arms capture and clears cleanly on unpressed move.
+        let _ = ctrl.enter_explorer(
+            0,
+            0,
+            PathBuf::from("C:\\Demo"),
+            vec![ExplorerEntry {
+                name: "Notes.txt".into(),
+                path: PathBuf::from("C:\\Demo\\Notes.txt"),
+                kind: ItemKind::File,
+                is_dir: false,
+                size_bytes: Some(12),
+            }],
+            None,
+        );
+        let _ = ctrl.on_panel_left_down(
+            PanelHit::ExplorerEntry(0),
+            Point::new(200.0, 200.0),
+            &cfg,
+        );
+        assert!(ctrl.has_active_press());
+        let _ = ctrl.clear_stale_press_if_unpressed(false);
+        assert!(!ctrl.has_active_press());
+    }
+
+    #[test]
+    fn guardian_backoff_schedule_and_crash_loop_stop_limit() {
+        let mut tracker = GuardianRestartTracker::new();
+        // Crashes 1..4 inside 60s follow 1s, 2s, 5s, 5s backoff.
+        assert_eq!(tracker.record_crash(10), Some(1));
+        assert_eq!(tracker.record_crash(12), Some(2));
+        assert_eq!(tracker.record_crash(15), Some(5));
+        assert_eq!(tracker.record_crash(25), Some(5));
+        // 5th crash inside 60s window halts restarts (returns None) so icons stay restored.
+        assert_eq!(tracker.record_crash(50), None);
+
+        // Once > 60s elapses since previous crashes, sliding window clears and restarts resume at 1s.
+        let mut fresh_window = GuardianRestartTracker::new();
+        assert_eq!(fresh_window.record_crash(0), Some(1));
+        assert_eq!(fresh_window.record_crash(5), Some(2));
+        assert_eq!(fresh_window.record_crash(100), Some(1));
+        assert_eq!(fresh_window.recent_crash_count(), 1);
+    }
+
+    #[test]
+    fn modal_open_atomic_guard_always_resets_even_on_panic_or_borrowed_runtime() {
+        let modal_open = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = ModalMenuFlagGuard::new_atomic_only(Arc::clone(&modal_open));
+            assert!(modal_open.load(Ordering::SeqCst));
+        }
+        assert!(!modal_open.load(Ordering::SeqCst));
+
+        // Even when SharedRuntime is mutably borrowed AND the scope unwinds via panic,
+        // ModalMenuFlagGuard MUST unconditionally reset the atomic flag to false!
+        let shared: SharedRuntime = Rc::new(RefCell::new(None));
+        let _active_borrow = shared.borrow_mut();
+        modal_open.store(true, Ordering::SeqCst);
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ModalMenuFlagGuard::new(Arc::clone(&modal_open), &shared);
+            panic!("simulated modal menu panic while runtime is borrowed");
+        }));
+        assert!(res.is_err());
+        assert!(
+            !modal_open.load(Ordering::SeqCst),
+            "atomic modal_open flag must ALWAYS clear on Drop even under RefCell borrow + panic"
+        );
+    }
+
+    #[test]
+    fn seh_crash_entry_formats_hex_code_rip_and_pid() {
+        let report = format_seh_crash_entry(0xC000_0005, 0x0000_7FF6_1234_5678, Some(0x0000_7FF6_1234_5678), 4242);
+        assert!(report.contains("0xC0000005"));
+        assert!(report.contains("0x00007FF612345678"));
+        assert!(report.contains("rip: 0x00007FF612345678"));
+        assert!(report.contains("pid=4242"));
     }
 }

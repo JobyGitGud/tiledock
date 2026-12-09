@@ -4,6 +4,7 @@
 //!
 //! Owned by Builder 4 (`win-host-v3`).
 
+use std::cell::RefCell;
 use std::ffi::{c_void, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -14,13 +15,16 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FOR
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
     TRACKMOUSEEVENT, VK_MENU, VK_SHIFT,
@@ -32,13 +36,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWLP_HWNDPARENT,
-    GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
-    WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    WindowFromPoint, CS_HREDRAW, CS_VREDRAW, GWLP_HWNDPARENT, GWLP_USERDATA, GWL_EXSTYLE,
+    HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WINDOWPOS, WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::types::{AppError, AppResult, BgraSurface};
@@ -85,16 +90,111 @@ pub fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Thin handle around a Win32 popup window (`dock`, `panel`, `preview`, or hidden `host`).
-#[derive(Debug, Clone, Copy)]
+/// Reusable per-window GDI memory DC + 32bpp top-down DIBSection so `present()` avoids
+/// allocating & destroying GDI bitmaps on every frame (zero GDI churn during 24fps video).
+#[derive(Debug)]
+struct CachedDib {
+    mem_dc: HDC,
+    dib_bmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    dib_bits: *mut u8,
+    dib_size: (u32, u32),
+}
+
+impl CachedDib {
+    unsafe fn create(screen_dc: HDC, width: u32, height: u32) -> AppResult<Self> {
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            return Err(AppError::Win32("CreateCompatibleDC failed".into()));
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // Negative height selects a top-down DIB matching BgraSurface row order.
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib_bmp = match CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        ) {
+            Ok(bmp) if !bmp.is_invalid() && !bits_ptr.is_null() => bmp,
+            Ok(bmp) => {
+                if !bmp.is_invalid() {
+                    let _ = DeleteObject(bmp);
+                }
+                let _ = DeleteDC(mem_dc);
+                return Err(AppError::Win32("CreateDIBSection returned null bits".into()));
+            }
+            Err(e) => {
+                let _ = DeleteDC(mem_dc);
+                return Err(AppError::Win32(format!("CreateDIBSection failed: {e}")));
+            }
+        };
+
+        let old_obj = SelectObject(mem_dc, dib_bmp);
+        Ok(Self {
+            mem_dc,
+            dib_bmp,
+            old_obj,
+            dib_bits: bits_ptr.cast::<u8>(),
+            dib_size: (width, height),
+        })
+    }
+}
+
+impl Drop for CachedDib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                if !self.dib_bmp.is_invalid() {
+                    let _ = DeleteObject(self.dib_bmp);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            } else if !self.dib_bmp.is_invalid() {
+                let _ = DeleteObject(self.dib_bmp);
+            }
+        }
+    }
+}
+
+/// Handle around a Win32 popup window (`dock`, `panel`, `preview`, or hidden `host`)
+/// with a cached reusable GDI `DIBSection` for zero-churn `UpdateLayeredWindow` presents.
+#[derive(Debug)]
 pub struct LayeredWindow {
     hwnd: isize,
+    dib_cache: RefCell<Option<CachedDib>>,
+}
+
+impl Drop for LayeredWindow {
+    fn drop(&mut self) {
+        self.release_dib_cache();
+    }
 }
 
 impl LayeredWindow {
     /// Wraps an already-created `HWND` raw handle.
     pub fn from_raw(hwnd: isize) -> Self {
-        Self { hwnd }
+        Self {
+            hwnd,
+            dib_cache: RefCell::new(None),
+        }
     }
 
     pub fn hwnd_raw(&self) -> isize {
@@ -103,6 +203,39 @@ impl LayeredWindow {
 
     fn hwnd(&self) -> HWND {
         HWND(self.hwnd as *mut c_void)
+    }
+
+    /// Returns `true` if the underlying Win32 `HWND` is still a valid live window.
+    pub fn is_window(&self) -> bool {
+        self.hwnd != 0 && unsafe { IsWindow(self.hwnd()).as_bool() }
+    }
+
+    /// Returns `true` if the underlying Win32 `HWND` currently has `WS_VISIBLE`.
+    pub fn is_visible(&self) -> bool {
+        self.hwnd != 0 && unsafe { IsWindowVisible(self.hwnd()).as_bool() }
+    }
+
+    /// Returns the current `GWLP_HWNDPARENT` owner handle (or `0` if unowned).
+    pub fn owner_hwnd_raw(&self) -> isize {
+        if self.hwnd == 0 {
+            return 0;
+        }
+        unsafe { GetWindowLongPtrW(self.hwnd(), GWLP_HWNDPARENT) }
+    }
+
+    /// Releases any cached GDI DIBSection and memory DC immediately.
+    pub fn release_dib_cache(&self) {
+        if let Ok(mut cache) = self.dib_cache.try_borrow_mut() {
+            *cache = None;
+        }
+    }
+
+    /// Returns the dimensions of the currently cached GDI DIBSection, if allocated.
+    pub fn cached_dib_size(&self) -> Option<(u32, u32)> {
+        self.dib_cache
+            .try_borrow()
+            .ok()
+            .and_then(|c| c.as_ref().map(|d| d.dib_size))
     }
 
     /// Registers a Win32 window class with the provided `wnd_proc`.
@@ -175,6 +308,7 @@ impl LayeredWindow {
 
         Ok(Self {
             hwnd: hwnd.0 as isize,
+            dib_cache: RefCell::new(None),
         })
     }
 
@@ -214,6 +348,7 @@ impl LayeredWindow {
 
         Ok(Self {
             hwnd: hwnd.0 as isize,
+            dib_cache: RefCell::new(None),
         })
     }
 
@@ -252,6 +387,7 @@ impl LayeredWindow {
 
         Ok(Self {
             hwnd: hwnd.0 as isize,
+            dib_cache: RefCell::new(None),
         })
     }
 
@@ -289,11 +425,12 @@ impl LayeredWindow {
 
         Ok(Self {
             hwnd: hwnd.0 as isize,
+            dib_cache: RefCell::new(None),
         })
     }
 
     /// Uploads a premultiplied `BgraSurface` at `(x, y)` physical screen coordinates via
-    /// `CreateDIBSection` (32bpp top-down) + `UpdateLayeredWindow` (`ULW_ALPHA`, `AC_SRC_ALPHA`).
+    /// a cached reusable 32bpp top-down `DIBSection` + `UpdateLayeredWindow` (`ULW_ALPHA`, `AC_SRC_ALPHA`).
     pub fn present(&self, surface: &BgraSurface, screen_pos: (i32, i32)) -> AppResult<()> {
         if self.hwnd == 0 || surface.width == 0 || surface.height == 0 {
             return Ok(());
@@ -315,55 +452,32 @@ impl LayeredWindow {
             if screen_dc.is_invalid() {
                 return Err(AppError::Win32("GetDC(NULL) failed".into()));
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_invalid() {
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(AppError::Win32("CreateCompatibleDC failed".into()));
+
+            let mut cache = self
+                .dib_cache
+                .try_borrow_mut()
+                .map_err(|_| AppError::Win32("re-entrant present() on LayeredWindow".into()))?;
+
+            let needs_realloc = cache
+                .as_ref()
+                .is_none_or(|c| c.dib_size != (surface.width, surface.height));
+            if needs_realloc {
+                *cache = None;
+                match CachedDib::create(screen_dc, surface.width, surface.height) {
+                    Ok(dib) => *cache = Some(dib),
+                    Err(err) => {
+                        let _ = ReleaseDC(None, screen_dc);
+                        return Err(err);
+                    }
+                }
             }
 
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: surface.width as i32,
-                    // Negative height selects a top-down DIB matching BgraSurface row order.
-                    biHeight: -(surface.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-            let hbitmap = match CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                None,
-                0,
-            ) {
-                Ok(bmp) if !bmp.is_invalid() && !bits_ptr.is_null() => bmp,
-                Ok(_) => {
-                    let _ = DeleteDC(mem_dc);
-                    let _ = ReleaseDC(None, screen_dc);
-                    return Err(AppError::Win32("CreateDIBSection returned null bits".into()));
-                }
-                Err(e) => {
-                    let _ = DeleteDC(mem_dc);
-                    let _ = ReleaseDC(None, screen_dc);
-                    return Err(AppError::Win32(format!("CreateDIBSection failed: {e}")));
-                }
-            };
-
+            let cached = cache.as_ref().expect("cached DIB just allocated");
             std::ptr::copy_nonoverlapping(
                 surface.pixels.as_ptr(),
-                bits_ptr.cast::<u8>(),
+                cached.dib_bits,
                 expected_bytes,
             );
-
-            let old_obj = SelectObject(mem_dc, hbitmap);
 
             let dst_pt = POINT {
                 x: screen_pos.0,
@@ -386,16 +500,13 @@ impl LayeredWindow {
                 screen_dc,
                 Some(&dst_pt),
                 Some(&size),
-                mem_dc,
+                cached.mem_dc,
                 Some(&src_pt),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
             );
 
-            let _ = SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbitmap);
-            let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
             res.map_err(|e| AppError::Win32(format!("UpdateLayeredWindow failed: {e}")))?;
@@ -470,13 +581,17 @@ impl LayeredWindow {
 
     /// Attaches a dock bar window's `GWLP_HWNDPARENT` owner to the desktop host (`Progman`/`WorkerW`)
     /// so it survives Win+D while staying behind normal/maximized windows via `HWND_BOTTOM`.
+    /// Never detaches from an existing desktop owner when `owner_hwnd` is transiently `None`/`0`.
     pub fn attach_to_desktop_owner(&self, owner_hwnd: Option<isize>) {
         if self.hwnd == 0 {
             return;
         }
+        let Some(owner) = owner_hwnd.filter(|&h| h != 0) else {
+            return;
+        };
         let hwnd = self.hwnd();
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner_hwnd.unwrap_or(0));
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_BOTTOM,
@@ -489,8 +604,9 @@ impl LayeredWindow {
         }
     }
 
-    /// Clears `GWLP_USERDATA` and destroys the underlying Win32 window cleanly.
+    /// Releases cached GDI objects, clears `GWLP_USERDATA`, and destroys the underlying Win32 window cleanly.
     pub fn destroy(&self) {
+        self.release_dib_cache();
         if self.hwnd != 0 {
             let hwnd = self.hwnd();
             unsafe {
@@ -498,6 +614,32 @@ impl LayeredWindow {
                 let _ = DestroyWindow(hwnd);
             }
         }
+    }
+}
+
+/// Returns the `HWND` (as raw `isize`, or `0` if none) directly under physical screen point `(x, y)`.
+pub fn window_from_point(x: i32, y: i32) -> isize {
+    unsafe { WindowFromPoint(POINT { x, y }).0 as isize }
+}
+
+/// Registers `hwnd` to receive `WM_WTSSESSION_CHANGE` notifications for the current session
+/// (lock/unlock/console connect/disconnect).
+pub fn register_session_notification(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        WTSRegisterSessionNotification(HWND(hwnd as *mut c_void), NOTIFY_FOR_THIS_SESSION).is_ok()
+    }
+}
+
+/// Unregisters `hwnd` from `WM_WTSSESSION_CHANGE` notifications cleanly on shutdown.
+pub fn unregister_session_notification(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = WTSUnRegisterSessionNotification(HWND(hwnd as *mut c_void));
     }
 }
 
@@ -803,5 +945,63 @@ pub fn pick_folder(owner: isize) -> Option<PathBuf> {
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         pwstr_to_pathbuf_and_free(pwstr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_dib_allocates_reuses_and_reallocates_cleanly() {
+        unsafe {
+            let screen_dc = GetDC(None);
+            assert!(!screen_dc.is_invalid(), "GetDC(NULL) must succeed");
+
+            let win = LayeredWindow::from_raw(0);
+            assert_eq!(win.cached_dib_size(), None);
+
+            // First allocation at 64x32
+            {
+                let mut cache = win.dib_cache.borrow_mut();
+                *cache = Some(CachedDib::create(screen_dc, 64, 32).expect("create 64x32 DIB"));
+            }
+            assert_eq!(win.cached_dib_size(), Some((64, 32)));
+            let (dc1, bmp1, bits1) = {
+                let c = win.dib_cache.borrow();
+                let d = c.as_ref().unwrap();
+                assert!(!d.dib_bits.is_null());
+                (d.mem_dc.0 as isize, d.dib_bmp.0 as isize, d.dib_bits as usize)
+            };
+
+            // Same size check: should NOT reallocate
+            let needs_realloc_same = win
+                .dib_cache
+                .borrow()
+                .as_ref()
+                .is_none_or(|c| c.dib_size != (64, 32));
+            assert!(!needs_realloc_same);
+            {
+                let c = win.dib_cache.borrow();
+                let d = c.as_ref().unwrap();
+                assert_eq!(d.mem_dc.0 as isize, dc1);
+                assert_eq!(d.dib_bmp.0 as isize, bmp1);
+                assert_eq!(d.dib_bits as usize, bits1);
+            }
+
+            // Resize to 128x48: drops old DIB and allocates fresh one
+            {
+                let mut cache = win.dib_cache.borrow_mut();
+                *cache = None;
+                *cache = Some(CachedDib::create(screen_dc, 128, 48).expect("create 128x48 DIB"));
+            }
+            assert_eq!(win.cached_dib_size(), Some((128, 48)));
+
+            // Explicit release clears cache cleanly
+            win.release_dib_cache();
+            assert_eq!(win.cached_dib_size(), None);
+
+            let _ = ReleaseDC(None, screen_dc);
+        }
     }
 }

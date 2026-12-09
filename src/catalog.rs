@@ -195,7 +195,10 @@ fn strip_known_suffix<'a>(name: &'a str, suffixes: &[&str]) -> &'a str {
     let lower = name.to_ascii_lowercase();
     for suffix in suffixes {
         if lower.ends_with(suffix) && name.len() > suffix.len() {
-            return &name[..name.len() - suffix.len()];
+            let split = name.len() - suffix.len();
+            if let Some(prefix) = name.get(..split) {
+                return prefix;
+            }
         }
     }
     name
@@ -210,12 +213,11 @@ pub fn infer_label(path: &Path) -> String {
     {
         return "Recycle Bin".to_string();
     }
-    if let Some(rest) = raw
-        .strip_prefix("shell:")
-        .or_else(|| raw.strip_prefix("SHELL:"))
-    {
-        if !rest.is_empty() {
-            return rest.to_string();
+    if lower.starts_with("shell:") {
+        if let Some(rest) = raw.get("shell:".len()..) {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
         }
     }
 
@@ -260,7 +262,7 @@ pub fn add_bar(
     let raw_name = name.into();
     let trimmed = raw_name.trim();
     let final_name = if trimmed.is_empty() {
-        format!("Bar {}", cfg.bars.len() + 1)
+        format!("Bar {}", cfg.bars.len().saturating_add(1))
     } else {
         trimmed.to_string()
     };
@@ -383,11 +385,10 @@ pub fn move_category_step_in_bar(
     if cat_idx >= len {
         return None;
     }
-    let target = cat_idx as isize + delta;
-    if target < 0 || target >= len as isize {
+    let to_idx = cat_idx.checked_add_signed(delta)?;
+    if to_idx >= len {
         return None;
     }
-    let to_idx = target as usize;
     if reorder_category_in_bar(cfg, bar_idx, cat_idx, to_idx) {
         Some(to_idx)
     } else {
@@ -518,11 +519,10 @@ pub fn move_item_step_in_bar(
     if item_idx >= len {
         return None;
     }
-    let target = item_idx as isize + delta;
-    if target < 0 || target >= len as isize {
+    let to_idx = item_idx.checked_add_signed(delta)?;
+    if to_idx >= len {
         return None;
     }
-    let to_idx = target as usize;
     if reorder_item_in_bar(cfg, bar_idx, cat_idx, item_idx, to_idx) {
         Some(to_idx)
     } else {
@@ -1159,6 +1159,26 @@ mod tests {
                 user_desktop.join("Shared Tool.lnk"),
             ]
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn step_moves_and_label_inference_handle_extreme_deltas_and_unicode_safely() {
+        let tmp = make_temp_dir("edge");
+        let mut cfg = sample_config(&tmp);
+
+        // Extreme isize deltas must never overflow or panic.
+        assert_eq!(move_category_step_in_bar(&mut cfg, 0, 1, isize::MAX), None);
+        assert_eq!(move_category_step_in_bar(&mut cfg, 0, 1, isize::MIN), None);
+        assert_eq!(move_item_step_in_bar(&mut cfg, 0, 0, 1, isize::MAX), None);
+        assert_eq!(move_item_step_in_bar(&mut cfg, 0, 0, 1, isize::MIN), None);
+
+        // Mixed-case shell prefix and multibyte UTF-8 filenames never panic.
+        assert_eq!(infer_label(Path::new("Shell:AppsFolder")), "AppsFolder");
+        assert_eq!(infer_label(Path::new("日本語_テスト.lnk")), "日本語_テスト");
+        assert_eq!(infer_label(Path::new("Café 🚀.bat.lnk")), "Café 🚀");
+        assert_eq!(infer_label(Path::new(".lnk")), ".lnk");
 
         let _ = fs::remove_dir_all(&tmp);
     }

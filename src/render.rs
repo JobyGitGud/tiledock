@@ -22,6 +22,41 @@ use crate::types::{
     MonitorInfo, PanelHit, Rect, RgbaImage, TileItem, UiState,
 };
 
+/// Maximum physical surface dimension (width or height) allocated in a single CPU pixmap.
+const MAX_SURFACE_DIM: u32 = 8192;
+
+fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
+    if dpi_scale.is_finite() {
+        dpi_scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
+
+fn safe_surface_dim(logical: f32, scale: f32) -> u32 {
+    if !logical.is_finite() || !scale.is_finite() || logical <= 0.0 || scale <= 0.0 {
+        return 1;
+    }
+    let px = (logical * scale).round();
+    if !px.is_finite() || px < 1.0 {
+        1
+    } else {
+        (px as u32).clamp(1, MAX_SURFACE_DIM)
+    }
+}
+
+fn sanitize_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn rect_is_drawable(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.w > 0.0 && r.h > 0.0
+}
+
 /// Stateless-per-frame 2D renderer holding theme colors and loaded fonts.
 pub struct Renderer {
     pub theme: Theme,
@@ -30,6 +65,10 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(theme: Theme) -> Self {
         Self { theme }
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
     }
 
     /// Renders one horizontal or vertical dock bar with zero-spillover pagination chevrons,
@@ -43,11 +82,11 @@ impl Renderer {
         icons: &dyn IconProvider,
         dpi_scale: f32,
     ) -> BgraSurface {
-        let scale = dpi_scale.max(0.5);
-        let w = (layout.width * scale).round().max(1.0) as u32;
-        let h = (layout.height * scale).round().max(1.0) as u32;
+        let scale = sanitize_dpi_scale(dpi_scale);
+        let w = safe_surface_dim(layout.width, scale);
+        let h = safe_surface_dim(layout.height, scale);
         let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return BgraSurface::empty(w, h);
+            return BgraSurface::empty(1, 1);
         };
 
         let container_px = scale_rect(layout.container_rect, scale);
@@ -449,11 +488,11 @@ impl Renderer {
             }
         }
 
-        let scale = dpi_scale.max(0.5);
-        let w = (layout.width * scale).round().max(1.0) as u32;
-        let h = (layout.height * scale).round().max(1.0) as u32;
+        let scale = sanitize_dpi_scale(dpi_scale);
+        let w = safe_surface_dim(layout.width, scale);
+        let h = safe_surface_dim(layout.height, scale);
         let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return BgraSurface::empty(w, h);
+            return BgraSurface::empty(1, 1);
         };
 
         let container_px = scale_rect(layout.container_rect, scale);
@@ -887,11 +926,11 @@ impl Renderer {
         media_frame: Option<&MediaFrame>,
         dpi_scale: f32,
     ) -> BgraSurface {
-        let scale = dpi_scale.max(0.5);
-        let w = (layout.width * scale).round().max(1.0) as u32;
-        let h = (layout.height * scale).round().max(1.0) as u32;
+        let scale = sanitize_dpi_scale(dpi_scale);
+        let w = safe_surface_dim(layout.width, scale);
+        let h = safe_surface_dim(layout.height, scale);
         let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return BgraSurface::empty(w, h);
+            return BgraSurface::empty(1, 1);
         };
 
         let container_px = scale_rect(layout.container_rect, scale);
@@ -1293,11 +1332,11 @@ impl Renderer {
         frame: Option<&MediaFrame>,
         layout: &PreviewLayout,
     ) -> BgraSurface {
-        let scale = layout.dpi_scale.max(0.5);
-        let w = layout.window_width.max(1);
-        let h = layout.window_height.max(1);
+        let scale = sanitize_dpi_scale(layout.dpi_scale);
+        let w = layout.window_width.clamp(1, MAX_SURFACE_DIM);
+        let h = layout.window_height.clamp(1, MAX_SURFACE_DIM);
         let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return BgraSurface::empty(w, h);
+            return BgraSurface::empty(1, 1);
         };
 
         let card_px = scale_rect(layout.card_rect, scale);
@@ -1371,8 +1410,9 @@ impl Renderer {
             let tw = self.theme.measure_text(badge_text, fsz, true);
             let th = self.theme.line_height(fsz, true);
             let icon_space = if glyph.is_some() { 15.0 * scale } else { 0.0 };
-            let bw = (tw + icon_space + 16.0 * scale).min(media_px.w - 12.0 * scale);
+            let bw = (tw + icon_space + 16.0 * scale).min((media_px.w - 12.0 * scale).max(0.0));
             let bh = 22.0 * scale;
+            if bw > 4.0 * scale {
             let badge_r = Rect::new(
                 media_px.right() - bw - 8.0 * scale,
                 media_px.bottom() - bh - 8.0 * scale,
@@ -1416,6 +1456,7 @@ impl Renderer {
                 fg,
                 Some(badge_r),
             );
+            }
         }
 
         // Bottom caption bar: filename on left, source dimensions/type pill on right
@@ -1501,11 +1542,11 @@ impl Renderer {
         icons: &dyn IconProvider,
         dpi_scale: f32,
     ) -> BgraSurface {
-        let scale = dpi_scale.max(0.5);
-        let w = (layout.width * scale).round().max(1.0) as u32;
-        let h = (layout.height * scale).round().max(1.0) as u32;
+        let scale = sanitize_dpi_scale(dpi_scale);
+        let w = safe_surface_dim(layout.width, scale);
+        let h = safe_surface_dim(layout.height, scale);
         let Some(mut pixmap) = Pixmap::new(w, h) else {
-            return BgraSurface::empty(w, h);
+            return BgraSurface::empty(1, 1);
         };
 
         let container_px = scale_rect(layout.container_rect, scale);
@@ -2044,9 +2085,9 @@ impl Renderer {
         media_frame: Option<&MediaFrame>,
         hover_frame: Option<&MediaFrame>,
     ) -> BgraSurface {
-        let width = monitor.bounds.width().max(1) as u32;
-        let height = monitor.bounds.height().max(1) as u32;
-        let scale = monitor.dpi_scale();
+        let width = monitor.bounds.width().clamp(1, MAX_SURFACE_DIM as i32) as u32;
+        let height = monitor.bounds.height().clamp(1, MAX_SURFACE_DIM as i32) as u32;
+        let scale = sanitize_dpi_scale(monitor.dpi_scale());
 
         let mut backdrop = render_desktop_backdrop(monitor);
 
@@ -2077,8 +2118,8 @@ impl Renderer {
             composite_bgra_over(
                 &mut backdrop,
                 &dock_surf,
-                dock_layout.screen_rect.left - monitor.bounds.left,
-                dock_layout.screen_rect.top - monitor.bounds.top,
+                dock_layout.screen_rect.left.saturating_sub(monitor.bounds.left),
+                dock_layout.screen_rect.top.saturating_sub(monitor.bounds.top),
             );
             layouts.push((bar_idx, dock_layout));
         }
@@ -2129,8 +2170,8 @@ impl Renderer {
                         composite_bgra_over(
                             &mut backdrop,
                             &panel_surf,
-                            panel_layout.screen_rect.left - monitor.bounds.left,
-                            panel_layout.screen_rect.top - monitor.bounds.top,
+                            panel_layout.screen_rect.left.saturating_sub(monitor.bounds.left),
+                            panel_layout.screen_rect.top.saturating_sub(monitor.bounds.top),
                         );
 
                         // Optional floating dark-glass hover preview beside the panel
@@ -2160,8 +2201,14 @@ impl Renderer {
                             composite_bgra_over(
                                 &mut backdrop,
                                 &prev_surf,
-                                preview_layout.screen_rect.left - monitor.bounds.left,
-                                preview_layout.screen_rect.top - monitor.bounds.top,
+                                preview_layout
+                                    .screen_rect
+                                    .left
+                                    .saturating_sub(monitor.bounds.left),
+                                preview_layout
+                                    .screen_rect
+                                    .top
+                                    .saturating_sub(monitor.bounds.top),
                             );
                         }
                     }
@@ -2400,7 +2447,10 @@ impl Renderer {
         let fsz = 11.0 * scale;
         let tw = self.theme.measure_text(text, fsz, true);
         let th = self.theme.line_height(fsz, true);
-        let bw = (tw + 22.0 * scale).min(stage_px.w - 24.0 * scale);
+        let bw = (tw + 22.0 * scale).min((stage_px.w - 24.0 * scale).max(0.0));
+        if bw <= 4.0 * scale {
+            return;
+        }
         let bh = 26.0 * scale;
         let rect = Rect::new(
             stage_px.center().x - bw * 0.5,
@@ -2854,7 +2904,12 @@ impl Renderer {
                         dst,
                         thumb_radius,
                         (1.0 * scale).max(1.0),
-                        [255, 255, 255, (56.0 * opacity).round() as u8],
+                        [
+                            255,
+                            255,
+                            255,
+                            (56.0 * sanitize_opacity(opacity)).round().clamp(0.0, 255.0) as u8,
+                        ],
                         clip_mask,
                     );
                 } else {
@@ -2895,6 +2950,11 @@ impl Renderer {
         clip_mask: Option<&Mask>,
         clip_rect: Option<Rect>,
     ) {
+        if !rect_is_drawable(dst) {
+            return;
+        }
+        let scale = sanitize_dpi_scale(scale);
+        let opacity = sanitize_opacity(opacity);
         let a = |v: u8| -> u8 { ((v as f32) * opacity).round().clamp(0.0, 255.0) as u8 };
 
         match kind {
@@ -3076,7 +3136,8 @@ impl Renderer {
         }
 
         if is_missing {
-            let dot_sz = (dst.w * 0.24).clamp(6.0, 10.0 * scale);
+            let max_dot = (10.0 * scale).max(6.0);
+            let dot_sz = (dst.w * 0.24).clamp(6.0, max_dot);
             let dot = Rect::new(
                 dst.right() - dot_sz * 0.85,
                 dst.y - dot_sz * 0.15,
@@ -3202,26 +3263,41 @@ impl Renderer {
         color: Color,
         clip_rect: Option<Rect>,
     ) {
+        if !x.is_finite() || !y.is_finite() || !size_px.is_finite() || size_px <= 0.0 {
+            return;
+        }
         let (_, _, glyphs) = self.theme.rasterize_line(text, size_px, semibold);
         if glyphs.is_empty() {
             return;
         }
 
-        let pm_w = pixmap.width() as i32;
-        let pm_h = pixmap.height() as i32;
-        let (clip_min_x, clip_min_y, clip_max_x, clip_max_y) = match clip_rect {
-            Some(c) => (
-                (c.x.floor() as i32).max(0),
-                (c.y.floor() as i32).max(0),
-                (c.right().ceil() as i32).min(pm_w),
-                (c.bottom().ceil() as i32).min(pm_h),
-            ),
-            None => (0, 0, pm_w, pm_h),
+        let Ok(pm_w) = i32::try_from(pixmap.width()) else {
+            return;
         };
-
-        if !x.is_finite() || !y.is_finite() {
+        let Ok(pm_h) = i32::try_from(pixmap.height()) else {
+            return;
+        };
+        if pm_w <= 0 || pm_h <= 0 {
             return;
         }
+        let (clip_min_x, clip_min_y, clip_max_x, clip_max_y) = match clip_rect {
+            Some(c) => {
+                if !c.x.is_finite() || !c.y.is_finite() || !c.w.is_finite() || !c.h.is_finite() {
+                    return;
+                }
+                (
+                    (c.x.floor() as i32).max(0),
+                    (c.y.floor() as i32).max(0),
+                    (c.right().ceil() as i32).min(pm_w),
+                    (c.bottom().ceil() as i32).min(pm_h),
+                )
+            }
+            None => (0, 0, pm_w, pm_h),
+        };
+        if clip_min_x >= clip_max_x || clip_min_y >= clip_max_y {
+            return;
+        }
+
         let origin_x = x.round() as i32;
         let origin_y = y.round() as i32;
         let data = pixmap.data_mut();
@@ -3235,17 +3311,28 @@ impl Renderer {
             let base_x = origin_x.saturating_add(g.x);
             let base_y = origin_y.saturating_add(g.y);
             for gy in 0..g.height {
-                let py = base_y.saturating_add(gy as i32);
+                let Ok(gy_i32) = i32::try_from(gy) else {
+                    break;
+                };
+                let py = base_y.saturating_add(gy_i32);
                 if py < clip_min_y || py >= clip_max_y {
                     continue;
                 }
-                let row_off = gy * g.width;
+                let Some(row_off) = gy.checked_mul(g.width) else {
+                    continue;
+                };
                 for gx in 0..g.width {
-                    let px = base_x.saturating_add(gx as i32);
+                    let Ok(gx_i32) = i32::try_from(gx) else {
+                        break;
+                    };
+                    let px = base_x.saturating_add(gx_i32);
                     if px < clip_min_x || px >= clip_max_x {
                         continue;
                     }
-                    let Some(&cov_u8) = g.bitmap.get(row_off + gx) else {
+                    let Some(bit_idx) = row_off.checked_add(gx) else {
+                        continue;
+                    };
+                    let Some(&cov_u8) = g.bitmap.get(bit_idx) else {
                         continue;
                     };
                     let cov = cov_u8 as u32;
@@ -3262,6 +3349,9 @@ impl Renderer {
                     let inv_a = 255 - eff_a;
 
                     let idx = ((py as usize) * (pm_w as usize) + (px as usize)) * 4;
+                    if idx + 4 > data.len() {
+                        continue;
+                    }
                     let dr = data[idx] as u32;
                     let dg = data[idx + 1] as u32;
                     let db = data[idx + 2] as u32;
@@ -3318,31 +3408,52 @@ pub fn pixmap_to_bgra(pixmap: &Pixmap) -> BgraSurface {
 
 /// Alpha-composites premultiplied BGRA `src` over premultiplied BGRA `dst` at `(dst_x, dst_y)`.
 pub fn composite_bgra_over(dst: &mut BgraSurface, src: &BgraSurface, dst_x: i32, dst_y: i32) {
-    let dw = dst.width as i32;
-    let dh = dst.height as i32;
-    let sw = src.width as i32;
-    let sh = src.height as i32;
+    let (Ok(dw), Ok(dh), Ok(sw), Ok(sh)) = (
+        i32::try_from(dst.width),
+        i32::try_from(dst.height),
+        i32::try_from(src.width),
+        i32::try_from(src.height),
+    ) else {
+        return;
+    };
+    if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
+        return;
+    }
 
     for sy in 0..sh {
-        let dy = dst_y + sy;
+        let Some(dy) = dst_y.checked_add(sy) else {
+            continue;
+        };
         if dy < 0 || dy >= dh {
             continue;
         }
+        let Some(s_row) = (sy as usize).checked_mul(sw as usize) else {
+            continue;
+        };
+        let Some(d_row) = (dy as usize).checked_mul(dw as usize) else {
+            continue;
+        };
         for sx in 0..sw {
-            let dx = dst_x + sx;
+            let Some(dx) = dst_x.checked_add(sx) else {
+                continue;
+            };
             if dx < 0 || dx >= dw {
                 continue;
             }
-            let s_idx = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
-            if s_idx + 4 > src.pixels.len() {
+            let Some(s_idx) = s_row.checked_add(sx as usize).and_then(|n| n.checked_mul(4)) else {
+                continue;
+            };
+            if s_idx.checked_add(4).is_none_or(|end| end > src.pixels.len()) {
                 continue;
             }
             let sa = src.pixels[s_idx + 3] as u32;
             if sa == 0 {
                 continue;
             }
-            let d_idx = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
-            if d_idx + 4 > dst.pixels.len() {
+            let Some(d_idx) = d_row.checked_add(dx as usize).and_then(|n| n.checked_mul(4)) else {
+                continue;
+            };
+            if d_idx.checked_add(4).is_none_or(|end| end > dst.pixels.len()) {
                 continue;
             }
             if sa == 255 {
@@ -3363,8 +3474,10 @@ fn rgba_image_to_pixmap(img: &RgbaImage) -> Option<Pixmap> {
     if img.width == 0 || img.height == 0 {
         return None;
     }
-    let expected = (img.width as usize) * (img.height as usize) * 4;
-    if img.pixels.len() < expected {
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    if expected == 0 || img.pixels.len() < expected {
         return None;
     }
     let mut pm = Pixmap::new(img.width, img.height)?;
@@ -3397,17 +3510,20 @@ fn draw_aspect_fit_pixmap(
 ) {
     let sw = src_pm.width() as f32;
     let sh = src_pm.height() as f32;
-    if sw <= 0.0 || sh <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 {
+    if sw <= 0.0 || sh <= 0.0 || !rect_is_drawable(dst) {
         return;
     }
     let s = (dst.w / sw).min(dst.h / sh);
+    if !s.is_finite() || s <= 0.0 {
+        return;
+    }
     let draw_w = sw * s;
     let draw_h = sh * s;
     let ox = dst.x + (dst.w - draw_w) * 0.5;
     let oy = dst.y + (dst.h - draw_h) * 0.5;
 
     let paint = PixmapPaint {
-        opacity: opacity.clamp(0.0, 1.0),
+        opacity: sanitize_opacity(opacity),
         blend_mode: BlendMode::SourceOver,
         quality: FilterQuality::Bilinear,
     };
@@ -3426,10 +3542,13 @@ fn draw_aspect_fit_rounded_pixmap(
 ) {
     let sw = src_pm.width() as f32;
     let sh = src_pm.height() as f32;
-    if sw <= 0.0 || sh <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 {
+    if sw <= 0.0 || sh <= 0.0 || !rect_is_drawable(dst) {
         return;
     }
     let s = (dst.w / sw).min(dst.h / sh);
+    if !s.is_finite() || s <= 0.0 {
+        return;
+    }
     let draw_w = (sw * s).max(1.0);
     let draw_h = (sh * s).max(1.0);
     let fitted = Rect::new(
@@ -3450,8 +3569,11 @@ fn draw_rounded_image(
     opacity: f32,
     clip_mask: Option<&Mask>,
 ) {
-    let tw = dst.w.round().max(1.0) as u32;
-    let th = dst.h.round().max(1.0) as u32;
+    if !rect_is_drawable(dst) {
+        return;
+    }
+    let tw = (dst.w.round().max(1.0) as u32).clamp(1, MAX_SURFACE_DIM);
+    let th = (dst.h.round().max(1.0) as u32).clamp(1, MAX_SURFACE_DIM);
     let Some(mut temp) = Pixmap::new(tw, th) else {
         return;
     };
@@ -3465,6 +3587,9 @@ fn draw_rounded_image(
     }
 
     let s = (fw / sw).max(fh / sh);
+    if !s.is_finite() || s <= 0.0 {
+        return;
+    }
     let ox = (fw - sw * s) * 0.5;
     let oy = (fh - sh * s) * 0.5;
 
@@ -3497,7 +3622,7 @@ fn draw_rounded_image(
     }
 
     let final_paint = PixmapPaint {
-        opacity: opacity.clamp(0.0, 1.0),
+        opacity: sanitize_opacity(opacity),
         blend_mode: BlendMode::SourceOver,
         quality: FilterQuality::Bilinear,
     };
@@ -3512,9 +3637,10 @@ fn draw_rounded_image(
 }
 
 fn rounded_rect_path(rect: Rect, radius: f32) -> Option<SkiaPath> {
-    if rect.w <= 0.0 || rect.h <= 0.0 {
+    if !rect_is_drawable(rect) {
         return None;
     }
+    let radius = if radius.is_finite() { radius } else { 0.0 };
     let r = radius.max(0.0).min(rect.w * 0.5).min(rect.h * 0.5);
     if r <= 0.01 {
         let sr = SkiaRect::from_xywh(rect.x, rect.y, rect.w, rect.h)?;
@@ -3565,6 +3691,9 @@ fn stroke_rounded_rect(
     color: Color,
     mask: Option<&Mask>,
 ) {
+    if !width.is_finite() || width <= 0.0 {
+        return;
+    }
     let inset = width * 0.5;
     let inner = Rect::new(
         rect.x + inset,
@@ -3605,6 +3734,10 @@ fn stroke_dashed_rounded_rect_masked(
     scale: f32,
     mask: Option<&Mask>,
 ) {
+    if !width.is_finite() || width <= 0.0 {
+        return;
+    }
+    let scale = sanitize_dpi_scale(scale);
     let inset = width * 0.5;
     let inner = Rect::new(
         rect.x + inset,
@@ -3850,7 +3983,13 @@ fn draw_mini_video_cue(
     scale: f32,
     clip_mask: Option<&Mask>,
 ) {
-    let sz = (slot.w * 0.42).clamp(10.0 * scale, 13.0 * scale);
+    if !rect_is_drawable(slot) {
+        return;
+    }
+    let scale = sanitize_dpi_scale(scale);
+    let lo = 10.0 * scale;
+    let hi = (13.0 * scale).max(lo);
+    let sz = (slot.w * 0.42).clamp(lo, hi);
     let badge = Rect::new(
         slot.right() - sz - 1.5 * scale,
         slot.bottom() - sz - 1.5 * scale,
@@ -3998,6 +4137,9 @@ fn draw_play_triangle(
     color: Color,
     mask: Option<&Mask>,
 ) {
+    if !cx.is_finite() || !cy.is_finite() || !size.is_finite() || size <= 0.0 {
+        return;
+    }
     let mut pb = PathBuilder::new();
     pb.move_to(cx - size * 0.65, cy - size * 0.9);
     pb.line_to(cx + size * 0.95, cy);
@@ -4133,6 +4275,9 @@ fn stroke_simple_path(
     color: Color,
     mask: Option<&Mask>,
 ) {
+    if !width.is_finite() || width <= 0.0 {
+        return;
+    }
     let Some(path) = pb.finish() else {
         return;
     };
@@ -4173,6 +4318,15 @@ fn format_file_size(bytes: u64) -> String {
 }
 
 fn build_rect_mask(width: u32, height: u32, rect: Rect) -> Option<Mask> {
+    if width == 0
+        || height == 0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+    {
+        return None;
+    }
     let mut mask = Mask::new(width, height)?;
     let sr = SkiaRect::from_xywh(rect.x, rect.y, rect.w.max(1.0), rect.h.max(1.0))?;
     let path = PathBuilder::from_rect(sr);
@@ -4183,10 +4337,10 @@ fn build_rect_mask(width: u32, height: u32, rect: Rect) -> Option<Mask> {
 /// Renders a sleek Windows-11-style dark midnight wallpaper gradient + subtle taskbar strip
 /// for deterministic `--snapshot` composite previews.
 fn render_desktop_backdrop(monitor: &MonitorInfo) -> BgraSurface {
-    let w = monitor.bounds.width().max(1) as u32;
-    let h = monitor.bounds.height().max(1) as u32;
+    let w = monitor.bounds.width().clamp(1, MAX_SURFACE_DIM as i32) as u32;
+    let h = monitor.bounds.height().clamp(1, MAX_SURFACE_DIM as i32) as u32;
     let Some(mut pm) = Pixmap::new(w, h) else {
-        return BgraSurface::empty(w, h);
+        return BgraSurface::empty(1, 1);
     };
 
     let fw = w as f32;
@@ -4217,7 +4371,11 @@ fn render_desktop_backdrop(monitor: &MonitorInfo) -> BgraSurface {
     let bloom2 = Rect::new(fw * 0.28, fh * 0.34, fw * 0.44, fh * 0.36);
     fill_rounded_rect(&mut pm, bloom2, fh * 0.18, [110, 92, 214, 20], None);
 
-    let taskbar_y = (monitor.work_area.bottom - monitor.bounds.top).clamp(0, h as i32) as f32;
+    let taskbar_y = monitor
+        .work_area
+        .bottom
+        .saturating_sub(monitor.bounds.top)
+        .clamp(0, (h as i32).max(0)) as f32;
     let taskbar_h = (fh - taskbar_y).max(0.0);
     if taskbar_h >= 2.0 {
         let tb = Rect::new(0.0, taskbar_y, fw, taskbar_h);
@@ -4638,5 +4796,122 @@ mod tests {
         let dock = compute_dock_layout(&bar, &mon, 0.0, None);
         let surf = renderer.render_dock(&bar, &dock, &UiState::default(), 0, &SyntheticIconProvider, 1.0);
         assert_valid_premultiplied_bgra(&surf);
+    }
+
+    #[test]
+    fn render_handles_zero_and_one_by_one_and_nan_inputs_without_panic() {
+        let renderer = Renderer::new(Theme::without_fonts());
+        let cfg = test_config();
+        let zero_mon = MonitorInfo {
+            name: "\\\\.\\DISPLAY_ZERO".into(),
+            bounds: ScreenRect::new(0, 0, 0, 0),
+            work_area: ScreenRect::new(0, 0, 0, 0),
+            dpi: 0,
+            is_primary: true,
+        };
+
+        // 0x0 and 1x1 degenerate layouts with NaN/Inf DPI scales & missing items at scale=0.5
+        let bar = &cfg.bars[0];
+        let mut dock_zero = compute_dock_layout(bar, &zero_mon, f32::NAN, None);
+        dock_zero.width = 0.0;
+        dock_zero.height = 0.0;
+        for bad_scale in [0.0, 0.5, f32::NAN, f32::INFINITY, -3.0] {
+            let s = renderer.render_dock(bar, &dock_zero, &UiState::default(), 0, &NoopIconProvider, bad_scale);
+            assert!(s.width >= 1 && s.height >= 1);
+        }
+
+        let mut dock_one = compute_dock_layout(bar, &zero_mon, 0.0, None);
+        dock_one.width = 1.0;
+        dock_one.height = 1.0;
+        let s1 = renderer.render_dock(bar, &dock_one, &UiState::default(), 0, &NoopIconProvider, 0.5);
+        assert!(s1.width >= 1 && s1.height >= 1);
+
+        // Panel with missing items rendered at scale=0.5 (regression test for draw_fallback_badge clamp)
+        let mut panel = compute_panel_layout(
+            &bar.categories[0],
+            &dock_one,
+            0,
+            DockEdge::Top,
+            &zero_mon,
+            f32::NAN,
+        );
+        let s_panel_half = renderer.render_panel(
+            &bar.categories[0],
+            &panel,
+            &UiState {
+                scroll_offset: f32::NAN,
+                ..UiState::default()
+            },
+            &NoopIconProvider,
+            None,
+            0.5,
+        );
+        assert!(s_panel_half.width >= 1 && s_panel_half.height >= 1);
+
+        panel.width = 0.0;
+        panel.height = f32::NAN;
+        let s_panel_zero = renderer.render_panel(
+            &bar.categories[0],
+            &panel,
+            &UiState::default(),
+            &NoopIconProvider,
+            None,
+            f32::NAN,
+        );
+        assert!(s_panel_zero.width >= 1 && s_panel_zero.height >= 1);
+
+        // Hover preview on 0x0 and 1x1 dimensions + overflow-sized RgbaImage
+        let hp = HoverPreviewState {
+            path: PathBuf::from("C:\\Demo\\clip.mp4"),
+            label: "clip.mp4".into(),
+            kind: ItemKind::Video,
+            item_screen_rect: Rect::new(f32::NAN, 0.0, 0.0, 0.0),
+            muted: true,
+        };
+        let huge_bad_frame = MediaFrame {
+            image: Arc::new(RgbaImage {
+                width: u32::MAX,
+                height: u32::MAX,
+                pixels: Vec::new(),
+            }),
+            source_dims: (0, 0),
+            is_video: true,
+            is_animated: true,
+            muted: true,
+            paused: false,
+            ffmpeg_available: true,
+        };
+        let mut pl_zero = PreviewLayout {
+            window_width: 0,
+            window_height: 0,
+            screen_rect: ScreenRect::new(0, 0, 0, 0),
+            card_rect: Rect::new(f32::NAN, 0.0, 0.0, 0.0),
+            media_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            dpi_scale: f32::NAN,
+        };
+        let sp0 = renderer.render_hover_preview(&hp, Some(&huge_bad_frame), &pl_zero);
+        assert!(sp0.width >= 1 && sp0.height >= 1);
+
+        pl_zero.window_width = 1;
+        pl_zero.window_height = 1;
+        pl_zero.dpi_scale = 0.5;
+        let sp1 = renderer.render_hover_preview(&hp, Some(&huge_bad_frame), &pl_zero);
+        assert!(sp1.width >= 1 && sp1.height >= 1);
+
+        // Composite on 0x0 monitor and extreme offsets
+        let comp = renderer.render_composite_preview(
+            &cfg,
+            &zero_mon,
+            &UiState::default(),
+            &NoopIconProvider,
+            None,
+            None,
+        );
+        assert!(comp.width >= 1 && comp.height >= 1);
+
+        let mut dst = BgraSurface::empty(4, 4);
+        let src = BgraSurface::empty(4, 4);
+        composite_bgra_over(&mut dst, &src, i32::MAX, i32::MIN);
+        composite_bgra_over(&mut dst, &src, i32::MIN, i32::MAX);
     }
 }

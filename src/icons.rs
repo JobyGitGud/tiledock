@@ -5,12 +5,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
-use image::{GenericImageView, ImageReader};
+use image::{GenericImageView, ImageReader, Limits};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, SIZE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::{
@@ -40,6 +43,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::types::{AppConfig, ExplorerEntry, IconProvider, ItemKind, RgbaImage};
 
+/// Maximum number of cached icon/thumbnail entries retained in memory (LRU-evicted).
+pub const MAX_CACHE_ENTRIES: usize = 512;
+
+/// Maximum image file size (32 MiB) allowed for thumbnail decoding before falling back to Shell icon.
+const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum image width/height allowed by `image::Limits` during thumbnail decoding.
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+/// Maximum decoder allocation (64 MiB) allowed by `image::Limits` to prevent OOM aborts.
+const MAX_IMAGE_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+/// Maximum HBITMAP dimension accepted from Windows Shell before rejecting as oversized.
+const MAX_SHELL_BITMAP_DIM: u32 = 4096;
+/// Coalescing interval for async `on_ready` UI repaint notifications during batch decodes.
+const NOTIFY_COALESCE_INTERVAL: Duration = Duration::from_millis(30);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
     path_lower: String,
@@ -63,9 +80,65 @@ enum CacheEntry {
     Failed,
 }
 
+struct CacheRecord {
+    entry: CacheEntry,
+    last_used: u64,
+}
+
 struct CacheState {
     generation: u64,
-    entries: HashMap<CacheKey, CacheEntry>,
+    access_seq: u64,
+    max_entries: usize,
+    entries: HashMap<CacheKey, CacheRecord>,
+}
+
+impl CacheState {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            generation: 0,
+            access_seq: 0,
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    fn insert_and_evict(&mut self, key: CacheKey, entry: CacheEntry) {
+        let stamp = self.next_stamp();
+        self.entries.insert(
+            key,
+            CacheRecord {
+                entry,
+                last_used: stamp,
+            },
+        );
+        self.evict_if_needed();
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > self.max_entries {
+            // Prefer evicting the least-recently-used settled entry (`Ready`/`Failed`) so in-flight
+            // `Pending` requests remain tracked when possible; fall back to oldest `Pending` if full.
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, rec)| !matches!(rec.entry, CacheEntry::Pending))
+                .min_by_key(|(_, rec)| rec.last_used)
+                .or_else(|| self.entries.iter().min_by_key(|(_, rec)| rec.last_used))
+                .map(|(k, _)| k.clone());
+
+            match victim {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
 }
 
 struct WorkItem {
@@ -112,64 +185,163 @@ impl Drop for ComGuard {
 /// - Invokes `on_ready` whenever an async background decode completes so the UI thread repaints.
 pub struct IconCache {
     state: Arc<Mutex<CacheState>>,
+    notify_pending: Arc<AtomicBool>,
     worker_tx: Option<mpsc::Sender<WorkItem>>,
 }
 
 impl IconCache {
-    /// Creates an async icon cache that invokes `on_ready` when newly decoded icons become available.
+    /// Creates an async icon cache that invokes `on_ready` when newly decoded icons become available
+    /// (coalesced to at most ~1 notification per 30ms during batch decodes).
     pub fn new(on_ready: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let state = Arc::new(Mutex::new(CacheState {
-            generation: 0,
-            entries: HashMap::new(),
-        }));
+        Self::new_with_capacity(on_ready, MAX_CACHE_ENTRIES)
+    }
+
+    fn new_with_capacity(on_ready: Arc<dyn Fn() + Send + Sync>, max_entries: usize) -> Self {
+        let state = Arc::new(Mutex::new(CacheState::new(max_entries)));
+        let notify_pending = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<WorkItem>();
         let worker_state = Arc::clone(&state);
+        let worker_notify = Arc::clone(&notify_pending);
 
         let _ = thread::Builder::new()
             .name("tiledock-icons".to_string())
             .spawn(move || {
                 let _com = ComGuard::init_sta();
-                while let Ok(job) = rx.recv() {
-                    let extracted = extract_icon_or_thumbnail(&job.path, job.kind, job.size_px)
-                        .map(Arc::new);
+                let mut last_notify: Option<Instant> = None;
+                let mut batch_started: Option<Instant> = None;
+                let mut queued_job: Option<WorkItem> = None;
 
-                    let should_notify = {
+                loop {
+                    let job = if let Some(next) = queued_job.take() {
+                        next
+                    } else if worker_notify.load(Ordering::Acquire) {
+                        let now = Instant::now();
+                        let remaining = match last_notify {
+                            Some(t) => NOTIFY_COALESCE_INTERVAL.saturating_sub(now.saturating_duration_since(t)),
+                            None => Duration::ZERO,
+                        };
+                        if remaining.is_zero() {
+                            if worker_notify.swap(false, Ordering::AcqRel) {
+                                (on_ready)();
+                                last_notify = Some(Instant::now());
+                            }
+                            batch_started = None;
+                            continue;
+                        }
+                        match rx.recv_timeout(remaining) {
+                            Ok(j) => j,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if worker_notify.swap(false, Ordering::AcqRel) {
+                                    (on_ready)();
+                                    last_notify = Some(Instant::now());
+                                }
+                                batch_started = None;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        }
+                    };
+
+                    // Skip stale work items from a previous `clear()` generation before touching disk/COM.
+                    let is_stale = {
+                        let guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.generation != job.generation
+                    };
+                    if is_stale {
+                        continue;
+                    }
+
+                    let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        extract_icon_or_thumbnail(&job.path, job.kind, job.size_px)
+                    }))
+                    .ok()
+                    .flatten()
+                    .map(Arc::new);
+
+                    let decoded_ready = {
                         let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.generation != job.generation {
                             false
                         } else {
                             match extracted {
                                 Some(img) => {
-                                    guard.entries.insert(job.key, CacheEntry::Ready(img));
+                                    guard.insert_and_evict(job.key, CacheEntry::Ready(img));
                                     true
                                 }
                                 None => {
-                                    guard.entries.insert(job.key, CacheEntry::Failed);
+                                    guard.insert_and_evict(job.key, CacheEntry::Failed);
                                     false
                                 }
                             }
                         }
                     };
 
-                    if should_notify {
-                        (on_ready)();
+                    if decoded_ready {
+                        worker_notify.store(true, Ordering::Release);
+                        let now = Instant::now();
+                        if batch_started.is_none() {
+                            batch_started = Some(now);
+                        }
+
+                        // Peek without blocking: if another item is already queued, keep draining
+                        // until the coalescing window elapses so a burst of 40 icons coalesces cleanly.
+                        match rx.try_recv() {
+                            Ok(next) => {
+                                queued_job = Some(next);
+                                let ref_instant = last_notify.or(batch_started).unwrap_or(now);
+                                if now.saturating_duration_since(ref_instant) >= NOTIFY_COALESCE_INTERVAL
+                                    && worker_notify.swap(false, Ordering::AcqRel)
+                                {
+                                    (on_ready)();
+                                    last_notify = Some(Instant::now());
+                                    batch_started = None;
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                // Queue drained: notify immediately if cooldown has elapsed (0ms latency
+                                // for single icons or bursts that took >= 30ms), otherwise let the
+                                // recv_timeout branch above fire the trailing notification cleanly.
+                                let cooldown_ok = last_notify
+                                    .map(|t| now.saturating_duration_since(t) >= NOTIFY_COALESCE_INTERVAL)
+                                    .unwrap_or(true);
+                                if cooldown_ok && worker_notify.swap(false, Ordering::AcqRel) {
+                                    (on_ready)();
+                                    last_notify = Some(Instant::now());
+                                    batch_started = None;
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                if worker_notify.swap(false, Ordering::AcqRel) {
+                                    (on_ready)();
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             });
 
         Self {
             state,
+            notify_pending,
             worker_tx: Some(tx),
         }
     }
 
     /// Creates a cache suitable for deterministic synchronous `--snapshot` rendering.
     pub fn new_sync() -> Self {
+        Self::new_sync_with_capacity(MAX_CACHE_ENTRIES)
+    }
+
+    fn new_sync_with_capacity(max_entries: usize) -> Self {
         Self {
-            state: Arc::new(Mutex::new(CacheState {
-                generation: 0,
-                entries: HashMap::new(),
-            })),
+            state: Arc::new(Mutex::new(CacheState::new(max_entries))),
+            notify_pending: Arc::new(AtomicBool::new(false)),
             worker_tx: None,
         }
     }
@@ -247,9 +419,13 @@ impl IconCache {
         let key = CacheKey::new(path, kind, size_px);
 
         {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(CacheEntry::Ready(img)) = guard.entries.get(&key) {
-                return Some(Arc::clone(img));
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let stamp = guard.next_stamp();
+            if let Some(rec) = guard.entries.get_mut(&key) {
+                if let CacheEntry::Ready(img) = &rec.entry {
+                    rec.last_used = stamp;
+                    return Some(Arc::clone(img));
+                }
             }
         }
 
@@ -259,12 +435,10 @@ impl IconCache {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match &extracted {
             Some(img) => {
-                guard
-                    .entries
-                    .insert(key, CacheEntry::Ready(Arc::clone(img)));
+                guard.insert_and_evict(key, CacheEntry::Ready(Arc::clone(img)));
             }
             None => {
-                guard.entries.insert(key, CacheEntry::Failed);
+                guard.insert_and_evict(key, CacheEntry::Failed);
             }
         }
         extracted
@@ -272,8 +446,10 @@ impl IconCache {
 
     /// Clears cached entries (e.g. on config reload or DPI change).
     pub fn clear(&self) {
+        self.notify_pending.store(false, Ordering::Release);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.generation = guard.generation.wrapping_add(1);
+        guard.access_seq = 0;
         guard.entries.clear();
     }
 }
@@ -285,23 +461,25 @@ impl IconProvider for IconCache {
 
         let job = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.entries.get(&key) {
-                Some(CacheEntry::Ready(img)) => return Some(Arc::clone(img)),
-                Some(CacheEntry::Pending) | Some(CacheEntry::Failed) => return None,
-                None => {
-                    if self.worker_tx.is_none() {
-                        return None;
-                    }
-                    let generation = guard.generation;
-                    guard.entries.insert(key.clone(), CacheEntry::Pending);
-                    WorkItem {
-                        generation,
-                        key,
-                        path: path.to_path_buf(),
-                        kind,
-                        size_px,
-                    }
-                }
+            let stamp = guard.next_stamp();
+            if let Some(rec) = guard.entries.get_mut(&key) {
+                rec.last_used = stamp;
+                return match &rec.entry {
+                    CacheEntry::Ready(img) => Some(Arc::clone(img)),
+                    CacheEntry::Pending | CacheEntry::Failed => None,
+                };
+            }
+            if self.worker_tx.is_none() {
+                return None;
+            }
+            let generation = guard.generation;
+            guard.insert_and_evict(key.clone(), CacheEntry::Pending);
+            WorkItem {
+                generation,
+                key,
+                path: path.to_path_buf(),
+                kind,
+                size_px,
             }
         };
 
@@ -332,11 +510,27 @@ fn extract_icon_or_thumbnail(path: &Path, kind: ItemKind, size_px: u32) -> Optio
 
 /// Decodes an image file (including first frame of animated `.gif`), center-crops to square,
 /// and resizes smoothly to `size_px × size_px` RGBA.
+///
+/// Enforces a 32 MiB file size cap and strict `image::Limits` (`16384×16384` max dimensions,
+/// `64 MiB` max decode allocation) so malformed or huge images return `None` cleanly instead
+/// of risking a Rust OOM abort.
 fn decode_image_thumbnail(path: &Path, size_px: u32) -> Option<RgbaImage> {
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let size_px = size_px.clamp(1, 2048);
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
+
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+    reader.limits(limits);
+
     let dyn_img = reader.decode().ok()?;
     let (w, h) = dyn_img.dimensions();
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
         return None;
     }
 
@@ -386,7 +580,18 @@ fn crop_square_and_resize_rgba(img: RgbaImage, target_px: u32) -> RgbaImage {
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    s.encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn path_to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// Resizes a straight-RGBA buffer to `target_px × target_px` smoothly if dimensions differ.
@@ -498,6 +703,11 @@ unsafe fn read_hbitmap_bgra(hbitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
 
     let w = bm.bmWidth as u32;
     let h = bm.bmHeight.unsigned_abs();
+    if w == 0 || h == 0 || w > MAX_SHELL_BITMAP_DIM || h > MAX_SHELL_BITMAP_DIM {
+        return None;
+    }
+
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
 
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader = BITMAPINFOHEADER {
@@ -510,7 +720,7 @@ unsafe fn read_hbitmap_bgra(hbitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         ..Default::default()
     };
 
-    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut buf = vec![0u8; byte_len];
     let screen_dc = GetDC(HWND(std::ptr::null_mut()));
     if screen_dc.0.is_null() {
         return None;
@@ -654,7 +864,7 @@ unsafe fn hicon_to_rgba(hicon: HICON, size_px: u32) -> Option<RgbaImage> {
     }
 
     // Fallback: DrawIconEx into a fresh 32bpp DIB section.
-    let draw_sz = size_px.max(32);
+    let draw_sz = size_px.clamp(32, 2048);
     let screen_dc = GetDC(HWND(std::ptr::null_mut()));
     if screen_dc.0.is_null() {
         return None;
@@ -736,7 +946,7 @@ unsafe fn hicon_to_rgba(hicon: HICON, size_px: u32) -> Option<RgbaImage> {
 
 /// Fallback extractor via `SHGetFileInfoW(SHGFI_ICON | SHGFI_LARGEICON)`.
 fn extract_via_shgetfileinfo(path: &Path, size_px: u32, use_file_attributes: bool) -> Option<RgbaImage> {
-    let wide = to_wide_null(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
     let mut flags = SHGFI_ICON | SHGFI_LARGEICON;
     if use_file_attributes {
         flags |= SHGFI_USEFILEATTRIBUTES;
@@ -770,7 +980,7 @@ fn extract_windows_video_thumbnail(path: &Path, size_px: u32) -> Option<RgbaImag
         return None;
     }
     let _shell_guard = SHELL_ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let wide = to_wide_null(&path.to_string_lossy());
+    let wide = path_to_wide_null(path);
     // Request a slightly larger thumbnail so widescreen aspect-fill center crop remains sharp.
     let req = size_px.max(96) as i32;
 
@@ -1124,5 +1334,193 @@ mod tests {
 
         cache.clear();
         assert!(cache.get(target, ItemKind::App, 48).is_none());
+    }
+
+    fn dummy_rgba(tag: u8) -> Arc<RgbaImage> {
+        Arc::new(RgbaImage {
+            width: 2,
+            height: 2,
+            pixels: vec![tag; 16],
+        })
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn write_png_header_with_dimensions(path: &Path, width: u32, height: u32) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, standard filter, non-interlaced
+        let crc = crc32_ieee(&ihdr);
+        bytes.extend_from_slice(&(13u32).to_be_bytes());
+        bytes.extend_from_slice(&ihdr);
+        bytes.extend_from_slice(&crc.to_be_bytes());
+        // Minimal IEND chunk
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(b"IEND");
+        bytes.extend_from_slice(&crc32_ieee(b"IEND").to_be_bytes());
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn bounded_lru_cache_evicts_least_recently_used_and_caps_at_512() {
+        // 1. Verify exact LRU eviction order with a small 3-entry capacity.
+        let small = IconCache::new_sync_with_capacity(3);
+        let p_a = PathBuf::from(r"C:\Virtual\a.png");
+        let p_b = PathBuf::from(r"C:\Virtual\b.png");
+        let p_c = PathBuf::from(r"C:\Virtual\c.png");
+        let p_d = PathBuf::from(r"C:\Virtual\d.png");
+
+        {
+            let mut st = small.state.lock().unwrap();
+            st.insert_and_evict(
+                CacheKey::new(&p_a, ItemKind::Image, 48),
+                CacheEntry::Ready(dummy_rgba(1)),
+            );
+            st.insert_and_evict(
+                CacheKey::new(&p_b, ItemKind::Image, 48),
+                CacheEntry::Ready(dummy_rgba(2)),
+            );
+            st.insert_and_evict(
+                CacheKey::new(&p_c, ItemKind::Image, 48),
+                CacheEntry::Ready(dummy_rgba(3)),
+            );
+        }
+
+        // Touch A via `get` so B becomes the least-recently-used entry.
+        assert_eq!(small.get(&p_a, ItemKind::Image, 48).unwrap().pixels[0], 1);
+
+        {
+            let mut st = small.state.lock().unwrap();
+            st.insert_and_evict(
+                CacheKey::new(&p_d, ItemKind::Image, 48),
+                CacheEntry::Ready(dummy_rgba(4)),
+            );
+            assert_eq!(st.entries.len(), 3);
+        }
+
+        assert!(small.get(&p_a, ItemKind::Image, 48).is_some(), "recently touched A must stay");
+        assert!(small.get(&p_b, ItemKind::Image, 48).is_none(), "oldest B must be evicted");
+        assert!(small.get(&p_c, ItemKind::Image, 48).is_some(), "C must stay");
+        assert!(small.get(&p_d, ItemKind::Image, 48).is_some(), "newly inserted D must stay");
+
+        // 2. Verify default `MAX_CACHE_ENTRIES` (512) hard cap across 650 unique paths.
+        let bounded = IconCache::new_sync();
+        {
+            let mut st = bounded.state.lock().unwrap();
+            for i in 0..650usize {
+                let p = PathBuf::from(format!(r"C:\Virtual\img_{i:04}.png"));
+                st.insert_and_evict(
+                    CacheKey::new(&p, ItemKind::Image, 48),
+                    CacheEntry::Ready(dummy_rgba((i % 251) as u8)),
+                );
+            }
+            assert_eq!(st.entries.len(), MAX_CACHE_ENTRIES);
+        }
+        // Oldest entry (0) must have been evicted; newest entry (649) must remain.
+        assert!(bounded
+            .get(Path::new(r"C:\Virtual\img_0000.png"), ItemKind::Image, 48)
+            .is_none());
+        assert!(bounded
+            .get(Path::new(r"C:\Virtual\img_0649.png"), ItemKind::Image, 48)
+            .is_some());
+    }
+
+    #[test]
+    fn decode_image_thumbnail_rejects_oversized_huge_dimension_and_malformed_files() {
+        let tmp = make_temp_dir("limits");
+
+        // 1. Malformed / garbage PNG bytes
+        let corrupt_png = tmp.join("corrupt.png");
+        fs::write(&corrupt_png, b"\x89PNG\r\n\x1a\nnot-valid-chunks-at-all").unwrap();
+        assert!(decode_image_thumbnail(&corrupt_png, 48).is_none());
+
+        // 2. Empty 0-byte file
+        let empty_png = tmp.join("empty.png");
+        fs::write(&empty_png, b"").unwrap();
+        assert!(decode_image_thumbnail(&empty_png, 48).is_none());
+
+        // 3. Oversized file (> 32 MiB cap)
+        let huge_file = tmp.join("huge_33mib.png");
+        let f = fs::File::create(&huge_file).unwrap();
+        f.set_len(MAX_IMAGE_FILE_BYTES + 1024 * 1024).unwrap();
+        drop(f);
+        assert!(decode_image_thumbnail(&huge_file, 48).is_none());
+
+        // 4. Dimension bomb PNG header (20000x20000 > 16384 limit and > 64 MiB alloc limit)
+        let bomb_png = tmp.join("bomb_20k.png");
+        write_png_header_with_dimensions(&bomb_png, 20_000, 20_000);
+        assert!(decode_image_thumbnail(&bomb_png, 48).is_none());
+
+        // 5. Within 16384x16384 dimension limit (10000x10000 RGBA = 400 MiB) > 64 MiB alloc limit
+        let alloc_bomb_png = tmp.join("bomb_10k.png");
+        write_png_header_with_dimensions(&alloc_bomb_png, 10_000, 10_000);
+        assert!(decode_image_thumbnail(&alloc_bomb_png, 48).is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn async_batch_coalesces_on_ready_notifications() {
+        let tmp = make_temp_dir("coalesce");
+        let mut entries = Vec::new();
+        for i in 0..24usize {
+            let p = tmp.join(format!("tile_{i:02}.png"));
+            write_test_image(&p, ImageFormat::Png, 16, 16);
+            entries.push(ExplorerEntry {
+                name: format!("tile_{i:02}.png"),
+                path: p,
+                kind: ItemKind::Image,
+                is_dir: false,
+                size_bytes: None,
+            });
+        }
+
+        let ready_count = Arc::new(AtomicUsize::new(0));
+        let ready_clone = Arc::clone(&ready_count);
+        let cache = IconCache::new(Arc::new(move || {
+            ready_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        cache.prefetch_entries(&entries, 32);
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if entries
+                .iter()
+                .all(|e| cache.get(&e.path, e.kind, 32).is_some())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        // Allow any trailing coalesced notification to flush.
+        thread::sleep(Duration::from_millis(60));
+
+        assert!(entries
+            .iter()
+            .all(|e| cache.get(&e.path, e.kind, 32).is_some()));
+        let notifications = ready_count.load(Ordering::SeqCst);
+        assert!(
+            notifications >= 1 && notifications < entries.len(),
+            "expected coalesced notifications in 1..{}, got {}",
+            entries.len(),
+            notifications
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

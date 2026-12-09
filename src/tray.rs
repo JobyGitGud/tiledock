@@ -260,10 +260,22 @@ fn create_folder_grid_hicon() -> AppResult<HICON> {
             0,
         ) {
             Ok(bmp) if !bmp.is_invalid() && !bits_ptr.is_null() => bmp,
-            _ => {
+            Ok(bmp) => {
+                if !bmp.is_invalid() {
+                    let _ = DeleteObject(bmp);
+                }
                 let _ = DeleteDC(mem_dc);
                 let _ = ReleaseDC(None, screen_dc);
-                return Err(AppError::Win32("CreateDIBSection failed for tray icon".into()));
+                return Err(AppError::Win32(
+                    "CreateDIBSection returned null bits for tray icon".into(),
+                ));
+            }
+            Err(e) => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(AppError::Win32(format!(
+                    "CreateDIBSection failed for tray icon: {e}"
+                )));
             }
         };
 
