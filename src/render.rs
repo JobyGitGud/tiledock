@@ -2067,7 +2067,9 @@ impl Renderer {
 
         let mut layouts: Vec<(usize, DockLayout)> = Vec::with_capacity(target_bars.len());
         for bar_idx in target_bars {
-            let bar = &config.bars[bar_idx];
+            let Some(bar) = config.bars.get(bar_idx) else {
+                continue;
+            };
             let drag = state.dragging_bar.as_ref().filter(|d| d.bar_idx == bar_idx);
             let dock_layout =
                 compute_dock_layout(bar, monitor, state.bar_scroll_offset(bar_idx), drag);
@@ -3217,6 +3219,9 @@ impl Renderer {
             None => (0, 0, pm_w, pm_h),
         };
 
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let origin_x = x.round() as i32;
         let origin_y = y.round() as i32;
         let data = pixmap.data_mut();
@@ -3227,20 +3232,23 @@ impl Renderer {
         let ca = color[3] as u32;
 
         for g in glyphs {
-            let base_x = origin_x + g.x;
-            let base_y = origin_y + g.y;
+            let base_x = origin_x.saturating_add(g.x);
+            let base_y = origin_y.saturating_add(g.y);
             for gy in 0..g.height {
-                let py = base_y + gy as i32;
+                let py = base_y.saturating_add(gy as i32);
                 if py < clip_min_y || py >= clip_max_y {
                     continue;
                 }
                 let row_off = gy * g.width;
                 for gx in 0..g.width {
-                    let px = base_x + gx as i32;
+                    let px = base_x.saturating_add(gx as i32);
                     if px < clip_min_x || px >= clip_max_x {
                         continue;
                     }
-                    let cov = g.bitmap[row_off + gx] as u32;
+                    let Some(&cov_u8) = g.bitmap.get(row_off + gx) else {
+                        continue;
+                    };
+                    let cov = cov_u8 as u32;
                     if cov == 0 {
                         continue;
                     }
@@ -3326,11 +3334,17 @@ pub fn composite_bgra_over(dst: &mut BgraSurface, src: &BgraSurface, dst_x: i32,
                 continue;
             }
             let s_idx = ((sy as usize) * (sw as usize) + (sx as usize)) * 4;
+            if s_idx + 4 > src.pixels.len() {
+                continue;
+            }
             let sa = src.pixels[s_idx + 3] as u32;
             if sa == 0 {
                 continue;
             }
             let d_idx = ((dy as usize) * (dw as usize) + (dx as usize)) * 4;
+            if d_idx + 4 > dst.pixels.len() {
+                continue;
+            }
             if sa == 255 {
                 dst.pixels[d_idx..d_idx + 4].copy_from_slice(&src.pixels[s_idx..s_idx + 4]);
                 continue;
@@ -4597,5 +4611,32 @@ mod tests {
         assert_eq!(comp.width, 1920);
         assert_eq!(comp.height, 1080);
         assert_valid_premultiplied_bgra(&comp);
+    }
+
+    #[test]
+    fn render_handles_truncated_composite_buffers_and_empty_vertical_bar_without_panic() {
+        // Truncated pixel buffers in composite_bgra_over must not panic on OOB indexing.
+        let mut dst = BgraSurface {
+            width: 16,
+            height: 16,
+            pixels: vec![0u8; 8],
+        };
+        let src = BgraSurface {
+            width: 16,
+            height: 16,
+            pixels: vec![255u8; 16],
+        };
+        composite_bgra_over(&mut dst, &src, 0, 0);
+
+        // Rendering an empty vertical dock bar produces a valid non-empty BGRA surface.
+        let renderer = Renderer::new(Theme::without_fonts());
+        let mon = MonitorInfo::fallback_primary();
+        let mut bar = DockBarConfig::default();
+        bar.orientation = crate::types::BarOrientation::Vertical;
+        bar.dock_edge = DockEdge::Left;
+        bar.categories.clear();
+        let dock = compute_dock_layout(&bar, &mon, 0.0, None);
+        let surf = renderer.render_dock(&bar, &dock, &UiState::default(), 0, &SyntheticIconProvider, 1.0);
+        assert_valid_premultiplied_bgra(&surf);
     }
 }

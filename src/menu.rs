@@ -7,8 +7,10 @@
 //!
 //! Owned by Builder C (`media-and-menu`).
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tiny_skia::{
@@ -30,7 +32,9 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus,
@@ -160,18 +164,18 @@ pub fn show_popup_menu(
         return None;
     }
 
-    let mut session = Box::new(PopupMenuSession::new(theme, monitor.clone()));
-    let session_ptr: *mut PopupMenuSession = &mut *session;
+    let session = Box::new(RefCell::new(PopupMenuSession::new(theme, monitor.clone())));
+    let session_ptr: *const RefCell<PopupMenuSession<'_>> = &*session;
 
-    if !session.open_root_level(session_ptr, anchor_screen, items.to_vec()) {
-        // Drop of `session` guarantees all created HWNDs are destroyed.
+    if !open_popup_root_level(&session, session_ptr, anchor_screen, items.to_vec()) {
+        destroy_all_popup_levels(&session);
         return None;
     }
 
-    run_popup_modal_loop(&mut session);
-    let result = session.result;
+    run_popup_modal_loop(&session);
+    let result = session.borrow().result;
     // Explicit cleanup + Drop safety net ensure ZERO leaked root or submenu HWNDs.
-    session.destroy_all_levels();
+    destroy_all_popup_levels(&session);
     result
 }
 
@@ -200,7 +204,7 @@ pub fn show_input_dialog(
     };
 
     let layout = compute_input_dialog_layout(monitor);
-    let mut state = Box::new(InputDialogSession {
+    let state = Box::new(RefCell::new(InputDialogSession {
         theme,
         monitor: monitor.clone(),
         layout,
@@ -217,18 +221,21 @@ pub fn show_input_dialog(
         hwnd: 0,
         done: false,
         result: None,
-    });
+    }));
 
-    let state_ptr: *mut InputDialogSession = &mut *state;
+    let state_ptr: *const RefCell<InputDialogSession<'_>> = &*state;
     let hwnd = create_layered_popup(
         DIALOG_CLASS_NAME,
         "TileDock Dialog",
         false,
         state_ptr as isize,
     )?;
-    state.hwnd = hwnd.0 as isize;
-    state.ensure_caret_visible();
-    state.present();
+    {
+        let mut st = state.borrow_mut();
+        st.hwnd = hwnd.0 as isize;
+        st.ensure_caret_visible();
+        st.present();
+    }
 
     unsafe {
         let _ = SetWindowPos(
@@ -247,17 +254,17 @@ pub fn show_input_dialog(
         let _ = SetTimer(hwnd, TIMER_CARET_BLINK, CARET_BLINK_MS, None);
     }
 
-    run_dialog_modal_loop(&mut state);
-    let result = state.result.clone();
+    run_dialog_modal_loop(&state);
+    let result = state.borrow().result.clone();
     // Explicit cleanup + Drop safety net ensure ZERO leaked dialog HWNDs.
-    state.destroy_window();
+    destroy_dialog_session_window(&state);
     result
 }
 
-fn run_popup_modal_loop(session: &mut PopupMenuSession<'_>) {
+fn run_popup_modal_loop(session: &RefCell<PopupMenuSession<'_>>) {
     let mut msg = MSG::default();
     unsafe {
-        while !session.done {
+        while !session.borrow().done {
             let ret = GetMessageW(&mut msg, None, 0, 0);
             if ret.0 <= 0 {
                 if ret.0 == 0 {
@@ -266,7 +273,8 @@ fn run_popup_modal_loop(session: &mut PopupMenuSession<'_>) {
                 }
                 break;
             }
-            if !session.owns_hwnd(msg.hwnd) {
+            let owns = session.borrow().owns_hwnd(msg.hwnd);
+            if !owns {
                 match msg.message {
                     WM_LBUTTONDOWN
                     | WM_RBUTTONDOWN
@@ -276,7 +284,8 @@ fn run_popup_modal_loop(session: &mut PopupMenuSession<'_>) {
                     | WM_NCMBUTTONDOWN => {
                         // Click landed on another TileDock window (dock bar / panel / preview):
                         // dismiss the popup menu cleanly and swallow the click so nothing underneath fires.
-                        session.dismiss();
+                        let action = session.borrow_mut().dismiss();
+                        execute_popup_action(session, session as *const _, action);
                         continue;
                     }
                     WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL => {
@@ -292,10 +301,10 @@ fn run_popup_modal_loop(session: &mut PopupMenuSession<'_>) {
     }
 }
 
-fn run_dialog_modal_loop(state: &mut InputDialogSession<'_>) {
+fn run_dialog_modal_loop(state: &RefCell<InputDialogSession<'_>>) {
     let mut msg = MSG::default();
     unsafe {
-        while !state.done {
+        while !state.borrow().done {
             let ret = GetMessageW(&mut msg, None, 0, 0);
             if ret.0 <= 0 {
                 if ret.0 == 0 {
@@ -303,7 +312,11 @@ fn run_dialog_modal_loop(state: &mut InputDialogSession<'_>) {
                 }
                 break;
             }
-            if !state.owns_hwnd(msg.hwnd) {
+            let (owns, dlg_hwnd) = {
+                let st = state.borrow();
+                (st.owns_hwnd(msg.hwnd), st.hwnd)
+            };
+            if !owns {
                 match msg.message {
                     WM_LBUTTONDOWN
                     | WM_RBUTTONDOWN
@@ -311,8 +324,8 @@ fn run_dialog_modal_loop(state: &mut InputDialogSession<'_>) {
                     | WM_NCLBUTTONDOWN
                     | WM_NCRBUTTONDOWN
                     | WM_NCMBUTTONDOWN => {
-                        if state.hwnd != 0 {
-                            let dlg = HWND(state.hwnd as *mut c_void);
+                        if dlg_hwnd != 0 {
+                            let dlg = HWND(dlg_hwnd as *mut c_void);
                             let _ = SetForegroundWindow(dlg);
                             let _ = SetFocus(dlg);
                         }
@@ -859,8 +872,29 @@ pub fn render_popup_menu_surface(
 // ── Popup Menu Win32 Session & Cascade Manager ──────────────────────────────
 
 struct MenuWindowBinding {
-    session: *mut c_void,
+    session: *const c_void,
     level: usize,
+}
+
+/// Deferred Win32 window-lifecycle side effect executed strictly outside any `RefCell` borrow
+/// so synchronous Win32 re-entrancy (`ShowWindow`, `DestroyWindow`, `CreateWindowExW`, etc.)
+/// can never alias `&mut PopupMenuSession`.
+#[derive(Debug, Default)]
+enum PopupAction {
+    #[default]
+    None,
+    HideAndWake {
+        hwnds: Vec<isize>,
+        root_hwnd: Option<isize>,
+    },
+    OpenSubmenu {
+        parent_level: usize,
+        row_idx: usize,
+        select_first: bool,
+    },
+    CloseLevelsAfter {
+        keep_level: usize,
+    },
 }
 
 struct MenuLevel {
@@ -962,217 +996,24 @@ impl<'a> PopupMenuSession<'a> {
         }
     }
 
-    fn open_root_level(
-        &mut self,
-        session_ptr: *mut PopupMenuSession<'a>,
-        anchor_screen: (i32, i32),
-        items: Vec<MenuEntry>,
-    ) -> bool {
-        let layout = PopupMenuLayout::compute_root(self.theme, &items, anchor_screen, &self.monitor);
-        let mut binding = Box::new(MenuWindowBinding {
-            session: session_ptr.cast(),
-            level: 0,
-        });
-        let binding_ptr: *mut MenuWindowBinding = &mut *binding;
-
-        let Some(hwnd) = create_layered_popup(
-            POPUP_CLASS_NAME,
-            "TileDock Menu",
-            false,
-            binding_ptr as isize,
-        ) else {
-            return false;
-        };
-
-        let level = MenuLevel {
-            hwnd: hwnd.0 as isize,
-            binding,
-            items,
-            layout,
-            hovered_idx: None,
-            open_submenu_idx: None,
-            pressed_idx: None,
-            scroll_offset: 0.0,
-            tracking_mouse: false,
-        };
-        level.present(self.theme);
-        self.levels.push(level);
-        self.active_level = 0;
-
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetActiveWindow(hwnd);
-            let _ = SetFocus(hwnd);
-            let _ = SetTimer(hwnd, TIMER_OUTSIDE_CLICK, OUTSIDE_CLICK_POLL_MS, None);
-        }
-        self.prev_mouse_buttons_down = async_mouse_buttons_mask();
-        self.ever_foreground = unsafe { self.owns_hwnd(GetForegroundWindow()) };
-        self.ready_for_deactivate = true;
-        true
-    }
-
-    fn hide_all_levels(&self) {
-        for lvl in &self.levels {
-            if lvl.hwnd != 0 {
-                unsafe {
-                    let _ = ShowWindow(HWND(lvl.hwnd as *mut c_void), SW_HIDE);
-                }
-            }
-        }
-    }
-
-    fn wake_modal_loop(&self) {
-        if let Some(root) = self.levels.first() {
-            if root.hwnd != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(root.hwnd as *mut c_void),
-                        WM_NULL,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-        }
-    }
-
-    fn finish(&mut self, result: Option<u32>) {
+    fn finish(&mut self, result: Option<u32>) -> PopupAction {
         if self.done {
-            return;
+            return PopupAction::None;
         }
         self.result = result;
         self.done = true;
-        self.hide_all_levels();
-        self.wake_modal_loop();
+        let hwnds: Vec<isize> = self
+            .levels
+            .iter()
+            .map(|l| l.hwnd)
+            .filter(|&h| h != 0)
+            .collect();
+        let root_hwnd = self.levels.first().map(|l| l.hwnd).filter(|&h| h != 0);
+        PopupAction::HideAndWake { hwnds, root_hwnd }
     }
 
-    fn dismiss(&mut self) {
-        self.finish(None);
-    }
-
-    fn open_submenu_for_row(
-        &mut self,
-        session_ptr: *mut PopupMenuSession<'a>,
-        parent_level: usize,
-        row_idx: usize,
-        select_first: bool,
-    ) {
-        if self.done {
-            return;
-        }
-        if self.levels.get(parent_level).and_then(|l| l.open_submenu_idx) == Some(row_idx)
-            && self.levels.len() > parent_level + 1
-        {
-            if select_first {
-                self.active_level = parent_level + 1;
-                if let Some(child) = self.levels.get_mut(parent_level + 1) {
-                    if child.hovered_idx.is_none() {
-                        child.hovered_idx = first_enabled_index(&child.items);
-                        child.present(self.theme);
-                    }
-                }
-            }
-            return;
-        }
-
-        self.close_levels_after(parent_level);
-
-        let (sub_items, parent_card, row_top_y) = {
-            let Some(parent) = self.levels.get_mut(parent_level) else {
-                return;
-            };
-            let Some(MenuEntry::Submenu {
-                enabled: true,
-                items,
-                ..
-            }) = parent.items.get(row_idx)
-            else {
-                return;
-            };
-            if items.is_empty() {
-                return;
-            }
-            parent.open_submenu_idx = Some(row_idx);
-            let card = parent.layout.card_screen_rect;
-            let row_y = parent.layout.row_screen_top(row_idx, parent.scroll_offset);
-            (items.clone(), card, row_y)
-        };
-
-        if let Some(parent) = self.levels.get(parent_level) {
-            parent.present(self.theme);
-        }
-
-        let child_idx = parent_level + 1;
-        let layout = PopupMenuLayout::compute_submenu(
-            self.theme,
-            &sub_items,
-            parent_card,
-            row_top_y,
-            &self.monitor,
-        );
-
-        let mut binding = Box::new(MenuWindowBinding {
-            session: session_ptr.cast(),
-            level: child_idx,
-        });
-        let binding_ptr: *mut MenuWindowBinding = &mut *binding;
-
-        // Child submenus use WS_EX_NOACTIVATE so root retains keyboard focus without triggering WA_INACTIVE.
-        let Some(hwnd) = create_layered_popup(
-            POPUP_CLASS_NAME,
-            "TileDock Submenu",
-            true,
-            binding_ptr as isize,
-        ) else {
-            return;
-        };
-
-        let initial_hover = if select_first {
-            first_enabled_index(&sub_items)
-        } else {
-            None
-        };
-
-        let child = MenuLevel {
-            hwnd: hwnd.0 as isize,
-            binding,
-            items: sub_items,
-            layout,
-            hovered_idx: initial_hover,
-            open_submenu_idx: None,
-            pressed_idx: None,
-            scroll_offset: 0.0,
-            tracking_mouse: false,
-        };
-        child.present(self.theme);
-        self.levels.push(child);
-
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
-
-        if select_first {
-            self.active_level = child_idx;
-        }
+    fn dismiss(&mut self) -> PopupAction {
+        self.finish(None)
     }
 
     fn destroy_level(lvl: MenuLevel) {
@@ -1188,10 +1029,11 @@ impl<'a> PopupMenuSession<'a> {
         drop(lvl.binding);
     }
 
-    fn close_levels_after(&mut self, keep_level: usize) {
+    fn take_levels_after(&mut self, keep_level: usize) -> Vec<MenuLevel> {
+        let mut removed = Vec::new();
         while self.levels.len() > keep_level + 1 {
             if let Some(lvl) = self.levels.pop() {
-                Self::destroy_level(lvl);
+                removed.push(lvl);
             }
         }
         if let Some(lvl) = self.levels.get_mut(keep_level) {
@@ -1203,6 +1045,7 @@ impl<'a> PopupMenuSession<'a> {
         if self.active_level > keep_level {
             self.active_level = keep_level;
         }
+        removed
     }
 
     fn destroy_all_levels(&mut self) {
@@ -1254,16 +1097,15 @@ impl<'a> PopupMenuSession<'a> {
         None
     }
 
-    fn handle_outside_click_watchdog(&mut self) {
+    fn handle_outside_click_watchdog(&mut self) -> PopupAction {
         if self.done || !self.ready_for_deactivate {
-            return;
+            return PopupAction::None;
         }
         let fg = unsafe { GetForegroundWindow() };
         if self.owns_hwnd(fg) {
             self.ever_foreground = true;
         } else if self.ever_foreground && !fg.0.is_null() {
-            self.dismiss();
-            return;
+            return self.dismiss();
         }
 
         let cur_mask = async_mouse_buttons_mask();
@@ -1277,21 +1119,21 @@ impl<'a> PopupMenuSession<'a> {
             {
                 let under = unsafe { WindowFromPoint(cursor) };
                 if !self.owns_hwnd(under) {
-                    self.dismiss();
+                    return self.dismiss();
                 }
             }
         }
+        PopupAction::None
     }
 
     fn handle_mouse_move(
         &mut self,
-        session_ptr: *mut PopupMenuSession<'a>,
         level_idx: usize,
         client_x: i32,
         client_y: i32,
-    ) {
+    ) -> PopupAction {
         if self.done {
-            return;
+            return PopupAction::None;
         }
         if let Some(src) = self.levels.get_mut(level_idx) {
             if !src.tracking_mouse {
@@ -1299,7 +1141,7 @@ impl<'a> PopupMenuSession<'a> {
                 arm_mouse_leave(src.hwnd);
             }
         } else {
-            return;
+            return PopupAction::None;
         }
 
         let Some((target_idx, pt)) = self.resolve_card_target(level_idx, client_x, client_y) else {
@@ -1310,15 +1152,15 @@ impl<'a> PopupMenuSession<'a> {
                     lvl.present(self.theme);
                 }
             }
-            return;
+            return PopupAction::None;
         };
 
         let hoverable = {
             let Some(lvl) = self.levels.get_mut(target_idx) else {
-                return;
+                return PopupAction::None;
             };
             let hit = lvl.layout.hit_test_row(pt, lvl.scroll_offset);
-            let h = hit.filter(|&i| is_entry_selectable(&lvl.items[i]));
+            let h = hit.filter(|&i| lvl.items.get(i).is_some_and(is_entry_selectable));
             self.active_level = target_idx;
             if lvl.hovered_idx != h {
                 lvl.hovered_idx = h;
@@ -1328,17 +1170,24 @@ impl<'a> PopupMenuSession<'a> {
         };
 
         if let Some(row_idx) = hoverable {
-            match &self.levels[target_idx].items[row_idx] {
-                MenuEntry::Submenu { enabled: true, .. } => {
-                    self.open_submenu_for_row(session_ptr, target_idx, row_idx, false);
+            match self.levels.get(target_idx).and_then(|l| l.items.get(row_idx)) {
+                Some(MenuEntry::Submenu { enabled: true, .. }) => {
+                    return PopupAction::OpenSubmenu {
+                        parent_level: target_idx,
+                        row_idx,
+                        select_first: false,
+                    };
                 }
                 _ => {
                     if self.levels.len() > target_idx + 1 {
-                        self.close_levels_after(target_idx);
+                        return PopupAction::CloseLevelsAfter {
+                            keep_level: target_idx,
+                        };
                     }
                 }
             }
         }
+        PopupAction::None
     }
 
     fn handle_mouse_leave(&mut self, level_idx: usize) {
@@ -1358,17 +1207,15 @@ impl<'a> PopupMenuSession<'a> {
 
     fn handle_mouse_down(
         &mut self,
-        session_ptr: *mut PopupMenuSession<'a>,
         level_idx: usize,
         client_x: i32,
         client_y: i32,
-    ) {
+    ) -> PopupAction {
         if self.done {
-            return;
+            return PopupAction::None;
         }
         let Some((target_idx, pt)) = self.resolve_card_target(level_idx, client_x, client_y) else {
-            self.dismiss();
-            return;
+            return self.dismiss();
         };
 
         self.saw_button_down = true;
@@ -1376,12 +1223,12 @@ impl<'a> PopupMenuSession<'a> {
 
         let hit = {
             let Some(lvl) = self.levels.get_mut(target_idx) else {
-                return;
+                return PopupAction::None;
             };
             let h = lvl
                 .layout
                 .hit_test_row(pt, lvl.scroll_offset)
-                .filter(|&i| is_entry_selectable(&lvl.items[i]));
+                .filter(|&i| lvl.items.get(i).is_some_and(is_entry_selectable));
             lvl.pressed_idx = h;
             if lvl.hovered_idx != h {
                 lvl.hovered_idx = h;
@@ -1392,23 +1239,27 @@ impl<'a> PopupMenuSession<'a> {
 
         if let Some(row_idx) = hit {
             if matches!(
-                self.levels[target_idx].items.get(row_idx),
+                self.levels.get(target_idx).and_then(|l| l.items.get(row_idx)),
                 Some(MenuEntry::Submenu { enabled: true, .. })
             ) {
-                self.open_submenu_for_row(session_ptr, target_idx, row_idx, false);
+                return PopupAction::OpenSubmenu {
+                    parent_level: target_idx,
+                    row_idx,
+                    select_first: false,
+                };
             }
         }
+        PopupAction::None
     }
 
     fn handle_mouse_up(
         &mut self,
-        session_ptr: *mut PopupMenuSession<'a>,
         level_idx: usize,
         client_x: i32,
         client_y: i32,
-    ) {
+    ) -> PopupAction {
         if self.done {
-            return;
+            return PopupAction::None;
         }
         let had_down = self.saw_button_down;
         self.saw_button_down = false;
@@ -1417,21 +1268,22 @@ impl<'a> PopupMenuSession<'a> {
         }
         if !had_down {
             // Ignore stray button-up from the click that opened the menu (e.g. panel `+ Add` button).
-            return;
+            return PopupAction::None;
         }
 
         let Some((target_idx, pt)) = self.resolve_card_target(level_idx, client_x, client_y) else {
-            return;
+            return PopupAction::None;
         };
         let hit = self.levels.get(target_idx).and_then(|lvl| {
             lvl.layout
                 .hit_test_row(pt, lvl.scroll_offset)
-                .filter(|&i| is_entry_selectable(&lvl.items[i]))
+                .filter(|&i| lvl.items.get(i).is_some_and(is_entry_selectable))
         });
 
         if let Some(row_idx) = hit {
-            self.activate_row(session_ptr, target_idx, row_idx);
+            return self.activate_row(target_idx, row_idx);
         }
+        PopupAction::None
     }
 
     fn handle_mouse_wheel(&mut self, delta: i16) {
@@ -1464,15 +1316,13 @@ impl<'a> PopupMenuSession<'a> {
         }
     }
 
-    fn handle_key_down(&mut self, session_ptr: *mut PopupMenuSession<'a>, vk: u16) {
+    fn handle_key_down(&mut self, vk: u16) -> PopupAction {
         if self.done {
-            return;
+            return PopupAction::None;
         }
         let lvl_idx = self.active_level.min(self.levels.len().saturating_sub(1));
         match vk {
-            x if x == VK_ESCAPE.0 => {
-                self.dismiss();
-            }
+            x if x == VK_ESCAPE.0 => self.dismiss(),
             x if x == VK_DOWN.0 => {
                 if let Some(lvl) = self.levels.get_mut(lvl_idx) {
                     if let Some(next) = step_enabled_index(&lvl.items, lvl.hovered_idx, 1) {
@@ -1482,7 +1332,11 @@ impl<'a> PopupMenuSession<'a> {
                     }
                 }
                 if self.levels.len() > lvl_idx + 1 {
-                    self.close_levels_after(lvl_idx);
+                    PopupAction::CloseLevelsAfter {
+                        keep_level: lvl_idx,
+                    }
+                } else {
+                    PopupAction::None
                 }
             }
             x if x == VK_UP.0 => {
@@ -1494,58 +1348,335 @@ impl<'a> PopupMenuSession<'a> {
                     }
                 }
                 if self.levels.len() > lvl_idx + 1 {
-                    self.close_levels_after(lvl_idx);
+                    PopupAction::CloseLevelsAfter {
+                        keep_level: lvl_idx,
+                    }
+                } else {
+                    PopupAction::None
                 }
             }
             x if x == VK_RIGHT.0 => {
                 if let Some(row_idx) = self.levels.get(lvl_idx).and_then(|l| l.hovered_idx) {
                     if matches!(
-                        self.levels[lvl_idx].items.get(row_idx),
+                        self.levels.get(lvl_idx).and_then(|l| l.items.get(row_idx)),
                         Some(MenuEntry::Submenu { enabled: true, .. })
                     ) {
-                        self.open_submenu_for_row(session_ptr, lvl_idx, row_idx, true);
+                        return PopupAction::OpenSubmenu {
+                            parent_level: lvl_idx,
+                            row_idx,
+                            select_first: true,
+                        };
                     }
                 }
+                PopupAction::None
             }
             x if x == VK_LEFT.0 => {
                 if lvl_idx > 0 {
-                    self.close_levels_after(lvl_idx - 1);
+                    PopupAction::CloseLevelsAfter {
+                        keep_level: lvl_idx - 1,
+                    }
+                } else {
+                    PopupAction::None
                 }
             }
             x if x == VK_RETURN.0 || x == VK_SPACE.0 => {
                 if let Some(row_idx) = self.levels.get(lvl_idx).and_then(|l| l.hovered_idx) {
-                    self.activate_row(session_ptr, lvl_idx, row_idx);
+                    self.activate_row(lvl_idx, row_idx)
+                } else {
+                    PopupAction::None
                 }
             }
-            _ => {}
+            _ => PopupAction::None,
         }
     }
 
-    fn activate_row(
-        &mut self,
-        session_ptr: *mut PopupMenuSession<'a>,
-        level_idx: usize,
-        row_idx: usize,
-    ) {
+    fn activate_row(&mut self, level_idx: usize, row_idx: usize) -> PopupAction {
         let Some(entry) = self
             .levels
             .get(level_idx)
             .and_then(|l| l.items.get(row_idx))
             .cloned()
         else {
-            return;
+            return PopupAction::None;
         };
 
         match entry {
             MenuEntry::Action {
                 id, enabled: true, ..
-            } => {
-                self.finish(Some(id));
+            } => self.finish(Some(id)),
+            MenuEntry::Submenu { enabled: true, .. } => PopupAction::OpenSubmenu {
+                parent_level: level_idx,
+                row_idx,
+                select_first: true,
+            },
+            _ => PopupAction::None,
+        }
+    }
+}
+
+fn open_popup_root_level<'a>(
+    session_cell: &RefCell<PopupMenuSession<'a>>,
+    session_ptr: *const RefCell<PopupMenuSession<'a>>,
+    anchor_screen: (i32, i32),
+    items: Vec<MenuEntry>,
+) -> bool {
+    let layout = {
+        let s = session_cell.borrow();
+        PopupMenuLayout::compute_root(s.theme, &items, anchor_screen, &s.monitor)
+    };
+    let mut binding = Box::new(MenuWindowBinding {
+        session: session_ptr.cast(),
+        level: 0,
+    });
+    let binding_ptr: *mut MenuWindowBinding = &mut *binding;
+
+    let Some(hwnd) = create_layered_popup(
+        POPUP_CLASS_NAME,
+        "TileDock Menu",
+        false,
+        binding_ptr as isize,
+    ) else {
+        return false;
+    };
+
+    {
+        let mut s = session_cell.borrow_mut();
+        let level = MenuLevel {
+            hwnd: hwnd.0 as isize,
+            binding,
+            items,
+            layout,
+            hovered_idx: None,
+            open_submenu_idx: None,
+            pressed_idx: None,
+            scroll_offset: 0.0,
+            tracking_mouse: false,
+        };
+        level.present(s.theme);
+        s.levels.push(level);
+        s.active_level = 0;
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        let _ = SetTimer(hwnd, TIMER_OUTSIDE_CLICK, OUTSIDE_CLICK_POLL_MS, None);
+    }
+
+    if let Ok(mut s) = session_cell.try_borrow_mut() {
+        s.prev_mouse_buttons_down = async_mouse_buttons_mask();
+        s.ever_foreground = unsafe { s.owns_hwnd(GetForegroundWindow()) };
+        s.ready_for_deactivate = true;
+    }
+    true
+}
+
+fn destroy_all_popup_levels(session_cell: &RefCell<PopupMenuSession<'_>>) {
+    let levels: Vec<MenuLevel> = {
+        let Ok(mut s) = session_cell.try_borrow_mut() else {
+            return;
+        };
+        s.levels.drain(..).collect()
+    };
+    for lvl in levels.into_iter().rev() {
+        PopupMenuSession::destroy_level(lvl);
+    }
+}
+
+fn close_popup_levels_after(session_cell: &RefCell<PopupMenuSession<'_>>, keep_level: usize) {
+    let removed = {
+        let Ok(mut s) = session_cell.try_borrow_mut() else {
+            return;
+        };
+        s.take_levels_after(keep_level)
+    };
+    for lvl in removed {
+        PopupMenuSession::destroy_level(lvl);
+    }
+}
+
+fn open_popup_submenu<'a>(
+    session_cell: &RefCell<PopupMenuSession<'a>>,
+    session_ptr: *const RefCell<PopupMenuSession<'a>>,
+    parent_level: usize,
+    row_idx: usize,
+    select_first: bool,
+) {
+    // Fast path: submenu for this exact row is already open.
+    {
+        let Ok(mut s) = session_cell.try_borrow_mut() else {
+            return;
+        };
+        if s.done {
+            return;
+        }
+        if s.levels.get(parent_level).and_then(|l| l.open_submenu_idx) == Some(row_idx)
+            && s.levels.len() > parent_level + 1
+        {
+            if select_first {
+                s.active_level = parent_level + 1;
+                let theme = s.theme;
+                if let Some(child) = s.levels.get_mut(parent_level + 1) {
+                    if child.hovered_idx.is_none() {
+                        child.hovered_idx = first_enabled_index(&child.items);
+                        child.present(theme);
+                    }
+                }
             }
-            MenuEntry::Submenu { enabled: true, .. } => {
-                self.open_submenu_for_row(session_ptr, level_idx, row_idx, true);
+            return;
+        }
+    }
+
+    close_popup_levels_after(session_cell, parent_level);
+
+    let prep = {
+        let Ok(mut s) = session_cell.try_borrow_mut() else {
+            return;
+        };
+        if s.done {
+            return;
+        }
+        let Some(parent) = s.levels.get_mut(parent_level) else {
+            return;
+        };
+        let Some(MenuEntry::Submenu {
+            enabled: true,
+            items,
+            ..
+        }) = parent.items.get(row_idx)
+        else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        parent.open_submenu_idx = Some(row_idx);
+        let card = parent.layout.card_screen_rect;
+        let row_y = parent.layout.row_screen_top(row_idx, parent.scroll_offset);
+        let sub_items = items.clone();
+        let theme = s.theme;
+        if let Some(p) = s.levels.get(parent_level) {
+            p.present(theme);
+        }
+        let layout = PopupMenuLayout::compute_submenu(theme, &sub_items, card, row_y, &s.monitor);
+        Some((sub_items, layout))
+    };
+
+    let Some((sub_items, layout)) = prep else {
+        return;
+    };
+
+    let child_idx = parent_level + 1;
+    let mut binding = Box::new(MenuWindowBinding {
+        session: session_ptr.cast(),
+        level: child_idx,
+    });
+    let binding_ptr: *mut MenuWindowBinding = &mut *binding;
+
+    // Child submenus use WS_EX_NOACTIVATE so root retains keyboard focus without triggering WA_INACTIVE.
+    let Some(hwnd) = create_layered_popup(
+        POPUP_CLASS_NAME,
+        "TileDock Submenu",
+        true,
+        binding_ptr as isize,
+    ) else {
+        return;
+    };
+
+    let initial_hover = if select_first {
+        first_enabled_index(&sub_items)
+    } else {
+        None
+    };
+
+    let show_child = {
+        match session_cell.try_borrow_mut() {
+            Ok(mut s) if !s.done => {
+                let child = MenuLevel {
+                    hwnd: hwnd.0 as isize,
+                    binding,
+                    items: sub_items,
+                    layout,
+                    hovered_idx: initial_hover,
+                    open_submenu_idx: None,
+                    pressed_idx: None,
+                    scroll_offset: 0.0,
+                    tracking_mouse: false,
+                };
+                child.present(s.theme);
+                s.levels.push(child);
+                if select_first {
+                    s.active_level = child_idx;
+                }
+                true
             }
-            _ => {}
+            _ => {
+                // Clear GWLP_USERDATA and destroy hwnd BEFORE `binding` drops.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
+                drop(binding);
+                false
+            }
+        }
+    };
+
+    if show_child {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+fn execute_popup_action<'a>(
+    session_cell: &RefCell<PopupMenuSession<'a>>,
+    session_ptr: *const RefCell<PopupMenuSession<'a>>,
+    action: PopupAction,
+) {
+    match action {
+        PopupAction::None => {}
+        PopupAction::HideAndWake { hwnds, root_hwnd } => {
+            for h in hwnds {
+                unsafe {
+                    let _ = ShowWindow(HWND(h as *mut c_void), SW_HIDE);
+                }
+            }
+            if let Some(root) = root_hwnd {
+                unsafe {
+                    let _ = PostMessageW(HWND(root as *mut c_void), WM_NULL, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        PopupAction::OpenSubmenu {
+            parent_level,
+            row_idx,
+            select_first,
+        } => {
+            open_popup_submenu(session_cell, session_ptr, parent_level, row_idx, select_first);
+        }
+        PopupAction::CloseLevelsAfter { keep_level } => {
+            close_popup_levels_after(session_cell, keep_level);
         }
     }
 }
@@ -1591,13 +1722,21 @@ unsafe extern "system" fn popup_menu_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let binding_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut MenuWindowBinding;
-    if !binding_ptr.is_null() {
-        let binding = &*binding_ptr;
-        let session_ptr = binding.session as *mut PopupMenuSession<'_>;
-        let level_idx = binding.level;
-        if !session_ptr.is_null() {
-            let session = &mut *session_ptr;
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let binding_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const MenuWindowBinding;
+        if binding_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let session_ptr = (*binding_ptr).session as *const RefCell<PopupMenuSession<'_>>;
+        let level_idx = (*binding_ptr).level;
+        if session_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let session_cell = &*session_ptr;
+        let mut action = PopupAction::None;
+        let mut handled: Option<LRESULT> = None;
+
+        if let Ok(mut session) = session_cell.try_borrow_mut() {
             if session.done {
                 return match msg {
                     WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -1610,7 +1749,7 @@ unsafe extern "system" fn popup_menu_wnd_proc(
             match msg {
                 WM_MOUSEACTIVATE => {
                     if level_idx > 0 {
-                        return LRESULT(MA_NOACTIVATE as isize);
+                        handled = Some(LRESULT(MA_NOACTIVATE as isize));
                     }
                 }
                 WM_ACTIVATE => {
@@ -1618,55 +1757,64 @@ unsafe extern "system" fn popup_menu_wnd_proc(
                     if active_state == WA_INACTIVE && session.ready_for_deactivate {
                         let other_hwnd = HWND(lparam.0 as *mut c_void);
                         if !session.owns_hwnd(other_hwnd) {
-                            session.dismiss();
+                            action = session.dismiss();
                         }
                     } else if active_state != WA_INACTIVE {
                         session.ever_foreground = true;
                     }
-                    return LRESULT(0);
+                    handled = Some(LRESULT(0));
                 }
                 WM_TIMER if wparam.0 == TIMER_OUTSIDE_CLICK => {
-                    session.handle_outside_click_watchdog();
-                    return LRESULT(0);
+                    action = session.handle_outside_click_watchdog();
+                    handled = Some(LRESULT(0));
                 }
                 WM_CANCELMODE | WM_CLOSE => {
-                    session.dismiss();
-                    return LRESULT(0);
+                    action = session.dismiss();
+                    handled = Some(LRESULT(0));
                 }
                 WM_MOUSEMOVE => {
                     let (x, y) = unpack_lparam_xy(lparam);
-                    session.handle_mouse_move(session_ptr, level_idx, x, y);
-                    return LRESULT(0);
+                    action = session.handle_mouse_move(level_idx, x, y);
+                    handled = Some(LRESULT(0));
                 }
                 WM_MOUSELEAVE => {
                     session.handle_mouse_leave(level_idx);
-                    return LRESULT(0);
+                    handled = Some(LRESULT(0));
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                     let (x, y) = unpack_lparam_xy(lparam);
-                    session.handle_mouse_down(session_ptr, level_idx, x, y);
-                    return LRESULT(0);
+                    action = session.handle_mouse_down(level_idx, x, y);
+                    handled = Some(LRESULT(0));
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP => {
                     let (x, y) = unpack_lparam_xy(lparam);
-                    session.handle_mouse_up(session_ptr, level_idx, x, y);
-                    return LRESULT(0);
+                    action = session.handle_mouse_up(level_idx, x, y);
+                    handled = Some(LRESULT(0));
                 }
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                     session.handle_mouse_wheel(delta);
-                    return LRESULT(0);
+                    handled = Some(LRESULT(0));
                 }
                 WM_KEYDOWN => {
                     let vk = (wparam.0 & 0xFFFF) as u16;
-                    session.handle_key_down(session_ptr, vk);
-                    return LRESULT(0);
+                    action = session.handle_key_down(vk);
+                    handled = Some(LRESULT(0));
                 }
                 _ => {}
             }
         }
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        // Execute Win32 window-lifecycle side effects strictly after releasing the RefCell borrow.
+        execute_popup_action(session_cell, session_ptr, action);
+
+        if let Some(res) = handled {
+            res
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 // ── Pure Text Editing State Machine (Unit-Tested) ───────────────────────────
@@ -1986,6 +2134,79 @@ pub fn compute_input_dialog_layout(monitor: &MonitorInfo) -> InputDialogLayout {
     }
 }
 
+/// Deferred Win32 side effect for `InputDialogSession` executed strictly outside any `RefCell` borrow.
+#[derive(Debug, Default)]
+enum DialogAction {
+    #[default]
+    None,
+    SetCapture(isize),
+    ReleaseCapture,
+    HideAndWake {
+        hwnd: isize,
+        release_capture: bool,
+    },
+}
+
+fn execute_dialog_action(action: DialogAction) {
+    match action {
+        DialogAction::None => {}
+        DialogAction::SetCapture(h) => {
+            if h != 0 {
+                unsafe {
+                    let _ = SetCapture(HWND(h as *mut c_void));
+                }
+            }
+        }
+        DialogAction::ReleaseCapture => unsafe {
+            let _ = ReleaseCapture();
+        },
+        DialogAction::HideAndWake {
+            hwnd,
+            release_capture,
+        } => {
+            if release_capture {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            if hwnd != 0 {
+                let h = HWND(hwnd as *mut c_void);
+                unsafe {
+                    let _ = ShowWindow(h, SW_HIDE);
+                    let _ = PostMessageW(h, WM_NULL, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+fn destroy_dialog_session_window(state_cell: &RefCell<InputDialogSession<'_>>) {
+    let (hwnd_raw, release_cap) = {
+        let Ok(mut st) = state_cell.try_borrow_mut() else {
+            return;
+        };
+        let cap = st.selecting_with_mouse;
+        st.selecting_with_mouse = false;
+        let h = st.hwnd;
+        st.hwnd = 0;
+        (h, cap)
+    };
+    if release_cap {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+    if hwnd_raw != 0 {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
 struct InputDialogSession<'a> {
     theme: &'a Theme,
     monitor: MonitorInfo,
@@ -2080,24 +2301,17 @@ impl<'a> InputDialogSession<'a> {
         raw != 0 && self.hwnd == raw
     }
 
-    fn finish(&mut self, result: Option<String>) {
+    fn finish(&mut self, result: Option<String>) -> DialogAction {
         if self.done {
-            return;
+            return DialogAction::None;
         }
         self.result = result;
         self.done = true;
-        if self.selecting_with_mouse {
-            self.selecting_with_mouse = false;
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-        }
-        if self.hwnd != 0 {
-            let hwnd = HWND(self.hwnd as *mut c_void);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            }
+        let release_capture = self.selecting_with_mouse;
+        self.selecting_with_mouse = false;
+        DialogAction::HideAndWake {
+            hwnd: self.hwnd,
+            release_capture,
         }
     }
 
@@ -2120,14 +2334,16 @@ impl<'a> InputDialogSession<'a> {
         }
     }
 
-    fn try_confirm(&mut self) {
+    fn try_confirm(&mut self) -> DialogAction {
         if let Some(val) = self.edit.confirmed_trimmed() {
-            self.finish(Some(val));
+            self.finish(Some(val))
+        } else {
+            DialogAction::None
         }
     }
 
-    fn cancel(&mut self) {
-        self.finish(None);
+    fn cancel(&mut self) -> DialogAction {
+        self.finish(None)
     }
 
     fn present(&self) {
@@ -2349,7 +2565,7 @@ impl<'a> InputDialogSession<'a> {
         pixmap_to_bgra(&pixmap)
     }
 
-    fn handle_key_down(&mut self, vk: u16) {
+    fn handle_key_down(&mut self, vk: u16) -> DialogAction {
         let ctrl = is_key_down(VK_CONTROL.0 as i32);
         let shift = is_key_down(VK_SHIFT.0 as i32);
 
@@ -2361,14 +2577,14 @@ impl<'a> InputDialogSession<'a> {
                     self.ensure_caret_visible();
                     self.reset_caret_blink();
                     self.present();
-                    return;
+                    return DialogAction::None;
                 }
                 // Ctrl+C
                 0x43 => {
                     if let Some(sel) = self.edit.copy() {
                         write_clipboard_text(HWND(self.hwnd as *mut c_void), &sel);
                     }
-                    return;
+                    return DialogAction::None;
                 }
                 // Ctrl+X
                 0x58 => {
@@ -2378,7 +2594,7 @@ impl<'a> InputDialogSession<'a> {
                         self.reset_caret_blink();
                         self.present();
                     }
-                    return;
+                    return DialogAction::None;
                 }
                 // Ctrl+V
                 0x56 => {
@@ -2388,15 +2604,15 @@ impl<'a> InputDialogSession<'a> {
                         self.reset_caret_blink();
                         self.present();
                     }
-                    return;
+                    return DialogAction::None;
                 }
                 _ => {}
             }
         }
 
         match vk {
-            x if x == VK_RETURN.0 => self.try_confirm(),
-            x if x == VK_ESCAPE.0 => self.cancel(),
+            x if x == VK_RETURN.0 => return self.try_confirm(),
+            x if x == VK_ESCAPE.0 => return self.cancel(),
             x if x == VK_LEFT.0 => {
                 self.edit.move_left(shift, ctrl);
                 self.ensure_caret_visible();
@@ -2435,6 +2651,7 @@ impl<'a> InputDialogSession<'a> {
             }
             _ => {}
         }
+        DialogAction::None
     }
 
     fn handle_char(&mut self, code_unit: u16) {
@@ -2486,127 +2703,160 @@ unsafe extern "system" fn input_dialog_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InputDialogSession;
-    if !state_ptr.is_null() {
-        let state = &mut *state_ptr;
-        if state.done {
-            return match msg {
-                WM_CLOSE | WM_TIMER | WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_LBUTTONDBLCLK
-                | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => LRESULT(0),
-                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-            };
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<InputDialogSession>;
+        if state_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        match msg {
-            WM_CLOSE => {
-                state.cancel();
-                return LRESULT(0);
-            }
-            WM_CAPTURECHANGED => {
-                state.selecting_with_mouse = false;
-                state.pressed_btn = DialogButton::None;
-                return LRESULT(0);
-            }
-            WM_TIMER => {
-                if wparam.0 == TIMER_CARET_BLINK {
-                    state.caret_visible = !state.caret_visible;
-                    state.present();
-                }
-                return LRESULT(0);
-            }
-            WM_KEYDOWN => {
-                let vk = (wparam.0 & 0xFFFF) as u16;
-                state.handle_key_down(vk);
-                return LRESULT(0);
-            }
-            WM_CHAR => {
-                let unit = (wparam.0 & 0xFFFF) as u16;
-                state.handle_char(unit);
-                return LRESULT(0);
-            }
-            WM_SETCURSOR => {
-                let cursor_id = if state.hovered_btn == DialogButton::Input {
-                    IDC_IBEAM
-                } else {
-                    IDC_ARROW
+        let state_cell = &*state_ptr;
+        let mut action = DialogAction::None;
+        let mut handled: Option<LRESULT> = None;
+
+        if let Ok(mut state) = state_cell.try_borrow_mut() {
+            if state.done {
+                return match msg {
+                    WM_CLOSE | WM_TIMER | WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_LBUTTONDBLCLK
+                    | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => LRESULT(0),
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
                 };
-                if let Ok(hcur) = LoadCursorW(None, cursor_id) {
-                    windows::Win32::UI::WindowsAndMessaging::SetCursor(hcur);
-                }
-                return LRESULT(1);
             }
-            WM_MOUSEMOVE => {
-                let (x, y) = unpack_lparam_xy(lparam);
-                let scale = state.layout.dpi_scale.max(0.5);
-                let pt = Point::new(x as f32 / scale, y as f32 / scale);
-                if state.selecting_with_mouse {
-                    let idx = state.char_index_at_logical_x(pt.x);
-                    state.edit.set_cursor(idx, true);
-                    state.ensure_caret_visible();
-                    state.reset_caret_blink();
-                    state.present();
-                    return LRESULT(0);
+            match msg {
+                WM_CLOSE => {
+                    action = state.cancel();
+                    handled = Some(LRESULT(0));
                 }
-                let hit = state.hit_test(pt);
-                if state.hovered_btn != hit {
-                    state.hovered_btn = hit;
-                    state.present();
-                }
-                return LRESULT(0);
-            }
-            WM_LBUTTONDBLCLK => {
-                let (x, y) = unpack_lparam_xy(lparam);
-                let scale = state.layout.dpi_scale.max(0.5);
-                let pt = Point::new(x as f32 / scale, y as f32 / scale);
-                if state.hit_test(pt) == DialogButton::Input {
-                    state.edit.select_all();
-                    state.ensure_caret_visible();
-                    state.reset_caret_blink();
-                    state.present();
-                }
-                return LRESULT(0);
-            }
-            WM_LBUTTONDOWN => {
-                let (x, y) = unpack_lparam_xy(lparam);
-                let scale = state.layout.dpi_scale.max(0.5);
-                let pt = Point::new(x as f32 / scale, y as f32 / scale);
-                let hit = state.hit_test(pt);
-                state.pressed_btn = hit;
-                if hit == DialogButton::Input {
-                    let shift = is_key_down(VK_SHIFT.0 as i32);
-                    let idx = state.char_index_at_logical_x(pt.x);
-                    state.edit.set_cursor(idx, shift);
-                    state.selecting_with_mouse = true;
-                    let _ = SetCapture(hwnd);
-                    state.ensure_caret_visible();
-                    state.reset_caret_blink();
-                    state.present();
-                }
-                return LRESULT(0);
-            }
-            WM_LBUTTONUP => {
-                if state.selecting_with_mouse {
+                WM_CAPTURECHANGED => {
                     state.selecting_with_mouse = false;
-                    let _ = ReleaseCapture();
+                    state.pressed_btn = DialogButton::None;
+                    handled = Some(LRESULT(0));
                 }
-                let (x, y) = unpack_lparam_xy(lparam);
-                let scale = state.layout.dpi_scale.max(0.5);
-                let pt = Point::new(x as f32 / scale, y as f32 / scale);
-                let hit = state.hit_test(pt);
-                let pressed = state.pressed_btn;
-                state.pressed_btn = DialogButton::None;
-                if hit == pressed {
-                    match hit {
-                        DialogButton::Cancel => state.cancel(),
-                        DialogButton::Confirm => state.try_confirm(),
-                        _ => {}
+                WM_TIMER => {
+                    if wparam.0 == TIMER_CARET_BLINK {
+                        state.caret_visible = !state.caret_visible;
+                        state.present();
+                    }
+                    handled = Some(LRESULT(0));
+                }
+                WM_KEYDOWN => {
+                    let vk = (wparam.0 & 0xFFFF) as u16;
+                    action = state.handle_key_down(vk);
+                    handled = Some(LRESULT(0));
+                }
+                WM_CHAR => {
+                    let unit = (wparam.0 & 0xFFFF) as u16;
+                    state.handle_char(unit);
+                    handled = Some(LRESULT(0));
+                }
+                WM_SETCURSOR => {
+                    let cursor_id = if state.hovered_btn == DialogButton::Input {
+                        IDC_IBEAM
+                    } else {
+                        IDC_ARROW
+                    };
+                    if let Ok(hcur) = LoadCursorW(None, cursor_id) {
+                        windows::Win32::UI::WindowsAndMessaging::SetCursor(hcur);
+                    }
+                    handled = Some(LRESULT(1));
+                }
+                WM_MOUSEMOVE => {
+                    let (x, y) = unpack_lparam_xy(lparam);
+                    let scale = state.layout.dpi_scale.max(0.5);
+                    let pt = Point::new(x as f32 / scale, y as f32 / scale);
+                    if state.selecting_with_mouse {
+                        let idx = state.char_index_at_logical_x(pt.x);
+                        state.edit.set_cursor(idx, true);
+                        state.ensure_caret_visible();
+                        state.reset_caret_blink();
+                        state.present();
+                        handled = Some(LRESULT(0));
+                    } else {
+                        let hit = state.hit_test(pt);
+                        if state.hovered_btn != hit {
+                            state.hovered_btn = hit;
+                            state.present();
+                        }
+                        handled = Some(LRESULT(0));
                     }
                 }
-                return LRESULT(0);
+                WM_LBUTTONDBLCLK => {
+                    let (x, y) = unpack_lparam_xy(lparam);
+                    let scale = state.layout.dpi_scale.max(0.5);
+                    let pt = Point::new(x as f32 / scale, y as f32 / scale);
+                    if state.hit_test(pt) == DialogButton::Input {
+                        state.edit.select_all();
+                        state.ensure_caret_visible();
+                        state.reset_caret_blink();
+                        state.present();
+                    }
+                    handled = Some(LRESULT(0));
+                }
+                WM_LBUTTONDOWN => {
+                    let (x, y) = unpack_lparam_xy(lparam);
+                    let scale = state.layout.dpi_scale.max(0.5);
+                    let pt = Point::new(x as f32 / scale, y as f32 / scale);
+                    let hit = state.hit_test(pt);
+                    state.pressed_btn = hit;
+                    if hit == DialogButton::Input {
+                        let shift = is_key_down(VK_SHIFT.0 as i32);
+                        let idx = state.char_index_at_logical_x(pt.x);
+                        state.edit.set_cursor(idx, shift);
+                        state.selecting_with_mouse = true;
+                        action = DialogAction::SetCapture(hwnd.0 as isize);
+                        state.ensure_caret_visible();
+                        state.reset_caret_blink();
+                        state.present();
+                    }
+                    handled = Some(LRESULT(0));
+                }
+                WM_LBUTTONUP => {
+                    let had_cap = state.selecting_with_mouse;
+                    state.selecting_with_mouse = false;
+                    let (x, y) = unpack_lparam_xy(lparam);
+                    let scale = state.layout.dpi_scale.max(0.5);
+                    let pt = Point::new(x as f32 / scale, y as f32 / scale);
+                    let hit = state.hit_test(pt);
+                    let pressed = state.pressed_btn;
+                    state.pressed_btn = DialogButton::None;
+                    if hit == pressed {
+                        action = match hit {
+                            DialogButton::Cancel => state.cancel(),
+                            DialogButton::Confirm => state.try_confirm(),
+                            _ => {
+                                if had_cap {
+                                    DialogAction::ReleaseCapture
+                                } else {
+                                    DialogAction::None
+                                }
+                            }
+                        };
+                        if had_cap {
+                            if let DialogAction::HideAndWake {
+                                ref mut release_capture,
+                                ..
+                            } = action
+                            {
+                                *release_capture = true;
+                            }
+                        }
+                    } else if had_cap {
+                        action = DialogAction::ReleaseCapture;
+                    }
+                    handled = Some(LRESULT(0));
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        // Execute SetCapture / ReleaseCapture / ShowWindow strictly after dropping RefCell borrow.
+        execute_dialog_action(action);
+
+        if let Some(res) = handled {
+            res
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 // ── Win32 Clipboard Helpers ─────────────────────────────────────────────────
@@ -2616,17 +2866,20 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
         OpenClipboard(hwnd).ok()?;
         let data = GetClipboardData(CF_UNICODETEXT).ok();
         let text = data.and_then(|handle| {
-            let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+            let hglobal = HGLOBAL(handle.0);
+            let byte_size = GlobalSize(hglobal);
+            let max_units = (byte_size / size_of::<u16>()).min(65_536);
+            if max_units == 0 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u16;
             if ptr.is_null() {
                 return None;
             }
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 65_536 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let s = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(HGLOBAL(handle.0));
+            let raw_slice = std::slice::from_raw_parts(ptr, max_units);
+            let len = raw_slice.iter().position(|&c| c == 0).unwrap_or(max_units);
+            let s = String::from_utf16_lossy(&raw_slice[..len]);
+            let _ = GlobalUnlock(hglobal);
             Some(s)
         });
         let _ = CloseClipboard();
@@ -3098,6 +3351,9 @@ fn draw_text_line(
         None => (0, 0, pm_w, pm_h),
     };
 
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
     let origin_x = x.round() as i32;
     let origin_y = y.round() as i32;
     let data = pixmap.data_mut();
@@ -3108,20 +3364,23 @@ fn draw_text_line(
     let ca = color[3] as u32;
 
     for g in glyphs {
-        let base_x = origin_x + g.x;
-        let base_y = origin_y + g.y;
+        let base_x = origin_x.saturating_add(g.x);
+        let base_y = origin_y.saturating_add(g.y);
         for gy in 0..g.height {
-            let py = base_y + gy as i32;
+            let py = base_y.saturating_add(gy as i32);
             if py < clip_min_y || py >= clip_max_y {
                 continue;
             }
             let row_off = gy * g.width;
             for gx in 0..g.width {
-                let px = base_x + gx as i32;
+                let px = base_x.saturating_add(gx as i32);
                 if px < clip_min_x || px >= clip_max_x {
                     continue;
                 }
-                let cov = g.bitmap[row_off + gx] as u32;
+                let Some(&cov_u8) = g.bitmap.get(row_off + gx) else {
+                    continue;
+                };
+                let cov = cov_u8 as u32;
                 if cov == 0 {
                     continue;
                 }
@@ -3308,7 +3567,7 @@ mod tests {
         MenuLevel {
             hwnd: 0,
             binding: Box::new(MenuWindowBinding {
-                session: std::ptr::null_mut(),
+                session: std::ptr::null(),
                 level,
             }),
             items,
@@ -3452,9 +3711,8 @@ mod tests {
             session
                 .levels
                 .push(make_headless_level(root_items.clone(), root_layout.clone(), 0));
-            let sptr: *mut PopupMenuSession = &mut session;
             let (cx, cy) = row_center_client(&root_layout, 0);
-            session.handle_mouse_up(sptr, 0, cx, cy);
+            let _ = session.handle_mouse_up(0, cx, cy);
             assert!(!session.done);
             assert_eq!(session.result, None);
         }
@@ -3465,11 +3723,10 @@ mod tests {
             session
                 .levels
                 .push(make_headless_level(root_items.clone(), root_layout.clone(), 0));
-            let sptr: *mut PopupMenuSession = &mut session;
             for row_idx in [2usize, 3usize] {
                 let (cx, cy) = row_center_client(&root_layout, row_idx);
-                session.handle_mouse_down(sptr, 0, cx, cy);
-                session.handle_mouse_up(sptr, 0, cx, cy);
+                let _ = session.handle_mouse_down(0, cx, cy);
+                let _ = session.handle_mouse_up(0, cx, cy);
                 assert!(!session.done);
                 assert_eq!(session.result, None);
             }
@@ -3481,10 +3738,9 @@ mod tests {
             session
                 .levels
                 .push(make_headless_level(root_items.clone(), root_layout.clone(), 0));
-            let sptr: *mut PopupMenuSession = &mut session;
             let (cx, cy) = row_center_client(&root_layout, 0);
-            session.handle_mouse_down(sptr, 0, cx, cy);
-            session.handle_mouse_up(sptr, 0, cx, cy);
+            let _ = session.handle_mouse_down(0, cx, cy);
+            let _ = session.handle_mouse_up(0, cx, cy);
             assert!(session.done);
             assert_eq!(session.result, Some(1501));
         }
@@ -3498,10 +3754,9 @@ mod tests {
             session
                 .levels
                 .push(make_headless_level(sub_items.clone(), sub_layout.clone(), 1));
-            let sptr: *mut PopupMenuSession = &mut session;
             let (cx, cy) = row_center_client(&sub_layout, 0);
-            session.handle_mouse_down(sptr, 1, cx, cy);
-            session.handle_mouse_up(sptr, 1, cx, cy);
+            let _ = session.handle_mouse_down(1, cx, cy);
+            let _ = session.handle_mouse_up(1, cx, cy);
             assert!(session.done);
             assert_eq!(session.result, Some(1502));
         }
@@ -3512,8 +3767,7 @@ mod tests {
             session
                 .levels
                 .push(make_headless_level(root_items, root_layout, 0));
-            let sptr: *mut PopupMenuSession = &mut session;
-            session.handle_mouse_down(sptr, 0, 1, 1);
+            let _ = session.handle_mouse_down(0, 1, 1);
             assert!(session.done);
             assert_eq!(session.result, None);
         }
@@ -3542,5 +3796,75 @@ mod tests {
         assert!(!is_modal_active());
         assert!(ModalUiGuard::acquire().is_some());
         assert!(!is_modal_active());
+    }
+
+    #[test]
+    fn popup_and_dialog_refcell_actions_defer_win32_reentrancy_cleanly() {
+        let theme = Theme::without_fonts();
+        let monitor = MonitorInfo::fallback_primary();
+        let items = sample_entries();
+        let root_layout = PopupMenuLayout::compute_root(&theme, &items, (100, 100), &monitor);
+        let scale = monitor.dpi_scale();
+
+        let session_cell = RefCell::new(PopupMenuSession::new(&theme, monitor.clone()));
+        session_cell
+            .borrow_mut()
+            .levels
+            .push(make_headless_level(items, root_layout.clone(), 0));
+
+        // Hovering submenu row returns PopupAction::OpenSubmenu instead of mutating Win32 windows
+        // while RefCell is borrowed (preventing aliased &mut UB on synchronous Win32 re-entrancy).
+        let sub_row = root_layout.row_rects[1];
+        let cx = ((root_layout.viewport_rect.x + sub_row.w * 0.5) * scale).round() as i32;
+        let cy = ((root_layout.viewport_rect.y + sub_row.y + sub_row.h * 0.5) * scale).round() as i32;
+        let action = session_cell.borrow_mut().handle_mouse_move(0, cx, cy);
+        assert!(matches!(
+            action,
+            PopupAction::OpenSubmenu {
+                parent_level: 0,
+                row_idx: 1,
+                select_first: false
+            }
+        ));
+
+        // Clicking an enabled action returns PopupAction::HideAndWake after dropping the borrow.
+        let act_row = root_layout.row_rects[0];
+        let ax = ((root_layout.viewport_rect.x + act_row.w * 0.5) * scale).round() as i32;
+        let ay = ((root_layout.viewport_rect.y + act_row.y + act_row.h * 0.5) * scale).round() as i32;
+        let _ = session_cell.borrow_mut().handle_mouse_down(0, ax, ay);
+        let up_action = session_cell.borrow_mut().handle_mouse_up(0, ax, ay);
+        assert!(matches!(up_action, PopupAction::HideAndWake { .. }));
+        assert!(session_cell.borrow().done);
+        assert_eq!(session_cell.borrow().result, Some(1));
+
+        // InputDialogSession inside RefCell likewise returns DialogAction::HideAndWake cleanly.
+        let dlg_cell = RefCell::new(InputDialogSession {
+            theme: &theme,
+            monitor: monitor.clone(),
+            layout: compute_input_dialog_layout(&monitor),
+            title: "New Category".into(),
+            prompt: "Name:".into(),
+            confirm_label: "Create".into(),
+            edit: TextEditState::new("Utilities"),
+            text_scroll_x: 0.0,
+            caret_visible: true,
+            selecting_with_mouse: true,
+            hovered_btn: DialogButton::None,
+            pressed_btn: DialogButton::None,
+            pending_high_surrogate: None,
+            hwnd: 0,
+            done: false,
+            result: None,
+        });
+        let dlg_action = dlg_cell.borrow_mut().try_confirm();
+        assert!(matches!(
+            dlg_action,
+            DialogAction::HideAndWake {
+                hwnd: 0,
+                release_capture: true
+            }
+        ));
+        assert!(dlg_cell.borrow().done);
+        assert_eq!(dlg_cell.borrow().result.as_deref(), Some("Utilities"));
     }
 }

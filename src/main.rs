@@ -31,6 +31,8 @@ fn parse_cli() -> CliCommand {
 }
 
 fn main() {
+    app::install_crash_hook();
+
     let res = match parse_cli() {
         CliCommand::Run => app::run_app(),
         CliCommand::Snapshot { out_dir } => app::run_snapshot(&out_dir),
@@ -39,6 +41,7 @@ fn main() {
     };
 
     if let Err(err) = res {
+        app::log_crash_message(&format!("fatal error in main: {err}"));
         eprintln!("tiledock error: {err}");
         std::process::exit(1);
     }

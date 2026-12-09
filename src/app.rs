@@ -6,13 +6,17 @@
 //!
 //! Owned by Builder 4 (`win-host-v3`).
 
+use std::backtrace::Backtrace;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Once};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use image::ImageReader;
 use windows::Win32::Foundation::{
@@ -27,9 +31,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, MA_NOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DROPFILES, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER,
+    WM_XBUTTONDOWN,
 };
 
 use crate::catalog;
@@ -3391,6 +3396,16 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                         }
                         Some(CTX_BAR_DELETE) => {
                             if catalog::delete_bar(&mut rt.config, bar_idx).is_some() {
+                                rt.controller.ui.dragging_bar = None;
+                                rt.controller.ui.dragging_tile = None;
+                                rt.controller.ui.dragging_item = None;
+                                rt.controller.ui.drop_target_tile = None;
+                                rt.controller.ui.hovered_bar_idx = None;
+                                rt.controller.ui.hovered_dock_hit = None;
+                                rt.controller.ui.hovered_tile = None;
+                                if bar_idx < rt.controller.ui.bar_scroll_offsets.len() {
+                                    rt.controller.ui.bar_scroll_offsets.remove(bar_idx);
+                                }
                                 let actions = rt.controller.close_panel();
                                 rt.execute_actions(actions);
                                 rt.save_config_silent();
@@ -3873,106 +3888,126 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let Some(shared) = runtime_from_hwnd(hwnd) else {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    };
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        if msg == WM_CLOSE {
+            // Never allow stray WM_CLOSE to silently destroy the hidden host window & exit.
+            return LRESULT(0);
+        }
+        if msg == WM_QUERYENDSESSION {
+            return LRESULT(1);
+        }
 
-    let mut pending_modal: Option<PendingModalMenu> = None;
+        let Some(shared) = runtime_from_hwnd(hwnd) else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
 
-    if let Ok(mut guard) = shared.try_borrow_mut() {
-        if let Some(rt) = guard.as_mut() {
-            if msg == rt.taskbar_created_msg && rt.taskbar_created_msg != 0 {
-                rt.handle_display_or_shell_change(true);
-                return LRESULT(0);
-            }
+        let mut pending_modal: Option<PendingModalMenu> = None;
 
-            match msg {
-                WM_TIMER if wparam.0 == TIMER_HOVER_POLL => {
-                    if rt.is_modal_open() {
+        if let Ok(mut guard) = shared.try_borrow_mut() {
+            if let Some(rt) = guard.as_mut() {
+                if msg == rt.taskbar_created_msg && rt.taskbar_created_msg != 0 {
+                    rt.handle_display_or_shell_change(true);
+                    return LRESULT(0);
+                }
+
+                match msg {
+                    WM_ENDSESSION => {
+                        if wparam.0 != 0 {
+                            rt.media.stop_all();
+                            if rt.icon_manager.is_stashed() {
+                                let _ = rt.icon_manager.restore_main_monitor_icons();
+                            }
+                        }
                         return LRESULT(0);
                     }
-                    let cursor = window::get_cursor_screen_pos()
-                        .map(|(x, y)| Point::new(x as f32, y as f32));
-                    let now = rt.now_ms();
-                    let docks = rt.dock_layouts_snapshot();
-                    let preview_rect = rt.preview_layout.as_ref().map(|p| p.screen_rect.to_rect());
-                    let modal_open = rt.is_modal_open();
-                    let actions = rt.controller.tick(
-                        cursor,
-                        &docks,
-                        rt.panel_layout.as_ref(),
-                        preview_rect,
-                        now,
-                        modal_open,
-                    );
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_TIMER if wparam.0 == TIMER_ICON_MASK_POLL => {
-                    if rt.any_bar_hides_icons() && !rt.is_modal_open() {
-                        rt.refresh_icon_mask(false);
-                    }
-                    return LRESULT(0);
-                }
-                WM_APP_ICON_READY => {
-                    rt.repaint_all_bars();
-                    if rt.controller.ui.mode.is_open() {
-                        rt.repaint_panel();
-                    }
-                    return LRESULT(0);
-                }
-                WM_APP_MEDIA_FRAME => {
-                    let slot = wparam.0;
-                    if slot == MEDIA_SLOT_PREVIEW {
-                        if !rt.is_modal_open() && rt.controller.ui.hover_preview.is_some() {
-                            rt.repaint_hover_preview();
+                    WM_TIMER if wparam.0 == TIMER_HOVER_POLL => {
+                        if rt.is_modal_open() {
+                            return LRESULT(0);
                         }
-                    } else if slot == MEDIA_SLOT_VIEWER {
-                        if rt.controller.ui.media_viewer.is_some()
-                            && rt.controller.ui.mode.is_open()
-                        {
+                        let cursor = window::get_cursor_screen_pos()
+                            .map(|(x, y)| Point::new(x as f32, y as f32));
+                        let now = rt.now_ms();
+                        let docks = rt.dock_layouts_snapshot();
+                        let preview_rect = rt.preview_layout.as_ref().map(|p| p.screen_rect.to_rect());
+                        let modal_open = rt.is_modal_open();
+                        let actions = rt.controller.tick(
+                            cursor,
+                            &docks,
+                            rt.panel_layout.as_ref(),
+                            preview_rect,
+                            now,
+                            modal_open,
+                        );
+                        rt.execute_actions(actions);
+                        return LRESULT(0);
+                    }
+                    WM_TIMER if wparam.0 == TIMER_ICON_MASK_POLL => {
+                        if rt.any_bar_hides_icons() && !rt.is_modal_open() {
+                            rt.refresh_icon_mask(false);
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_APP_ICON_READY => {
+                        rt.repaint_all_bars();
+                        if rt.controller.ui.mode.is_open() {
                             rt.repaint_panel();
                         }
-                    }
-                    return LRESULT(0);
-                }
-                WM_APP_TRAY_ICON => {
-                    if rt.is_modal_open() {
                         return LRESULT(0);
                     }
-                    let event = (lparam.0 & 0xFFFF) as u32;
-                    if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                        rt.prepare_for_dock_or_tray_menu();
-                        pending_modal = Some(PendingModalMenu::Tray {
-                            monitors: rt.monitors.clone(),
-                            hide_icons: rt.any_bar_hides_icons(),
-                            edit_mode: rt.controller.ui.edit_mode,
-                            autostart: config::is_autostart_enabled(),
-                        });
+                    WM_APP_MEDIA_FRAME => {
+                        let slot = wparam.0;
+                        if slot == MEDIA_SLOT_PREVIEW {
+                            if !rt.is_modal_open() && rt.controller.ui.hover_preview.is_some() {
+                                rt.repaint_hover_preview();
+                            }
+                        } else if slot == MEDIA_SLOT_VIEWER {
+                            if rt.controller.ui.media_viewer.is_some()
+                                && rt.controller.ui.mode.is_open()
+                            {
+                                rt.repaint_panel();
+                            }
+                        }
+                        return LRESULT(0);
                     }
+                    WM_APP_TRAY_ICON => {
+                        if rt.is_modal_open() {
+                            return LRESULT(0);
+                        }
+                        let event = (lparam.0 & 0xFFFF) as u32;
+                        if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                            rt.prepare_for_dock_or_tray_menu();
+                            pending_modal = Some(PendingModalMenu::Tray {
+                                monitors: rt.monitors.clone(),
+                                hide_icons: rt.any_bar_hides_icons(),
+                                edit_mode: rt.controller.ui.edit_mode,
+                                autostart: config::is_autostart_enabled(),
+                            });
+                        }
+                    }
+                    WM_DISPLAYCHANGE => {
+                        rt.handle_display_or_shell_change(false);
+                        return LRESULT(0);
+                    }
+                    WM_DESTROY => {
+                        rt.media.stop_all();
+                        rt.set_poll_timer(false);
+                        window::kill_timer(hwnd.0 as isize, TIMER_ICON_MASK_POLL);
+                        window::post_quit();
+                        return LRESULT(0);
+                    }
+                    _ => {}
                 }
-                WM_DISPLAYCHANGE => {
-                    rt.handle_display_or_shell_change(false);
-                    return LRESULT(0);
-                }
-                WM_DESTROY => {
-                    rt.media.stop_all();
-                    rt.set_poll_timer(false);
-                    window::kill_timer(hwnd.0 as isize, TIMER_ICON_MASK_POLL);
-                    window::post_quit();
-                    return LRESULT(0);
-                }
-                _ => {}
             }
         }
-    }
 
-    if let Some(modal) = pending_modal {
-        dispatch_modal_menu(&shared, modal);
-        return LRESULT(0);
-    }
+        if let Some(modal) = pending_modal {
+            dispatch_modal_menu(&shared, modal);
+            return LRESULT(0);
+        }
 
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 unsafe extern "system" fn dock_wnd_proc(
@@ -3981,325 +4016,361 @@ unsafe extern "system" fn dock_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if let Some(res) = window::handle_dock_zorder_message(hwnd, msg, wparam, lparam) {
-        return res;
-    }
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        if msg == WM_CLOSE {
+            return LRESULT(0);
+        }
+        if let Some(res) = window::handle_dock_zorder_message(hwnd, msg, wparam, lparam) {
+            return res;
+        }
 
-    let Some(shared) = runtime_from_hwnd(hwnd) else {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    };
+        let Some(shared) = runtime_from_hwnd(hwnd) else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
 
-    let mut pending_modal: Option<PendingModalMenu> = None;
+        let mut pending_modal: Option<PendingModalMenu> = None;
 
-    if let Ok(mut guard) = shared.try_borrow_mut() {
-        if let Some(rt) = guard.as_mut() {
-            let Some(bar_idx) = rt.bar_idx_for_hwnd(hwnd) else {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            };
+        if let Ok(mut guard) = shared.try_borrow_mut() {
+            if let Some(rt) = guard.as_mut() {
+                let Some(bar_idx) = rt.bar_idx_for_hwnd(hwnd) else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                };
+                if bar_idx >= rt.bars.len() || bar_idx >= rt.config.bars.len() {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
 
-            // While ANY modal popup menu or dialog is open, suppress ALL dock hover, click,
-            // drag, wheel, and context-menu triggers so nothing opens behind/over the menu.
-            if rt.is_modal_open() {
+                // While ANY modal popup menu or dialog is open, suppress ALL dock hover, click,
+                // drag, wheel, and context-menu triggers so nothing opens behind/over the menu.
+                if rt.is_modal_open() {
+                    match msg {
+                        WM_MOUSELEAVE => {
+                            if let Some(entry) = rt.bars.get_mut(bar_idx) {
+                                entry.tracking_leave = false;
+                            }
+                            return LRESULT(0);
+                        }
+                        WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONUP
+                        | WM_RBUTTONUP | WM_CAPTURECHANGED => {
+                            return LRESULT(0);
+                        }
+                        WM_DROPFILES => {
+                            let _ = window::extract_drop_files(wparam.0 as isize);
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
+                }
+
                 match msg {
+                    WM_MOUSEMOVE => {
+                        if let Some(entry) = rt.bars.get_mut(bar_idx) {
+                            if !entry.tracking_leave {
+                                window::track_mouse_leave(hwnd.0 as isize);
+                                entry.tracking_leave = true;
+                            }
+                        }
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let Some(bar_entry) = rt.bars.get(bar_idx) else {
+                            return LRESULT(0);
+                        };
+                        let scale = bar_entry.monitor.dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
+                        let screen_pt = Point::new(sx as f32, sy as f32);
+
+                        // Live grid-snapped unlocked bar dragging across ALL connected monitors!
+                        if let Some(drag) = rt.controller.ui.dragging_bar.clone() {
+                            if drag.bar_idx == bar_idx {
+                                let desired_x = (screen_pt.x - drag.grab_offset_px.x).round() as i32;
+                                let desired_y = (screen_pt.y - drag.grab_offset_px.y).round() as i32;
+                                let bar_size = (bar_entry.layout.width, bar_entry.layout.height);
+                                let snap = layout::snap_bar_position(
+                                    (desired_x, desired_y),
+                                    bar_size,
+                                    &rt.monitors,
+                                );
+                                rt.controller.ui.dragging_bar = Some(BarDragState {
+                                    bar_idx,
+                                    grab_offset_px: drag.grab_offset_px,
+                                    target_monitor_name: snap.monitor_name.clone(),
+                                    snapped_rel_pos: snap.rel_pos,
+                                    inferred_edge: snap.inferred_edge,
+                                    snapped_x: snap.snapped_x,
+                                    snapped_y: snap.snapped_y,
+                                    hint_label: snap.hint_label,
+                                });
+                                if let Some(bar_cfg) = rt.config.bar_mut(bar_idx) {
+                                    bar_cfg.monitor_name = Some(snap.monitor_name);
+                                    bar_cfg.position = Some(snap.rel_pos);
+                                    bar_cfg.dock_edge = snap.inferred_edge;
+                                }
+                                rt.repaint_bar(bar_idx);
+                                return LRESULT(0);
+                            }
+                        }
+
+                        if rt.controller.press.is_some() {
+                            let docks = rt.dock_layouts_snapshot();
+                            let actions = rt.controller.on_pointer_drag_move(screen_pt, &docks);
+                            rt.execute_actions(actions);
+                        } else {
+                            let hit = layout::hit_test_dock(&bar_entry.layout, logical);
+                            let now = rt.now_ms();
+                            let cat_count = rt.config.bar(bar_idx).map_or(0, |b| b.categories.len());
+                            let actions = rt.controller.on_dock_hover(bar_idx, hit, cat_count, now);
+                            rt.execute_actions(actions);
+                        }
+                        return LRESULT(0);
+                    }
                     WM_MOUSELEAVE => {
                         if let Some(entry) = rt.bars.get_mut(bar_idx) {
                             entry.tracking_leave = false;
                         }
+                        let actions = rt.controller.on_dock_mouse_leave(bar_idx);
+                        rt.execute_actions(actions);
                         return LRESULT(0);
                     }
-                    WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONUP
-                    | WM_RBUTTONUP | WM_CAPTURECHANGED => {
+                    WM_MOUSEWHEEL => {
+                        let delta = window::unpack_wheel_delta(wparam);
+                        let delta_px = -(delta as f32 / 120.0) * 110.0;
+                        rt.scroll_dock_bar(bar_idx, delta_px);
                         return LRESULT(0);
                     }
-                    WM_DROPFILES => {
-                        let _ = window::extract_drop_files(wparam.0 as isize);
-                        return LRESULT(0);
-                    }
-                    _ => {}
-                }
-            }
+                    WM_LBUTTONDOWN => {
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let Some(bar_entry) = rt.bars.get(bar_idx) else {
+                            return LRESULT(0);
+                        };
+                        let scale = bar_entry.monitor.dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
+                        let hit = layout::hit_test_dock(&bar_entry.layout, logical);
+                        let (bar_locked, cat_count) = rt
+                            .config
+                            .bar(bar_idx)
+                            .map_or((true, 0), |b| (b.locked, b.categories.len()));
 
-            match msg {
-                WM_MOUSEMOVE => {
-                    if let Some(entry) = rt.bars.get_mut(bar_idx) {
-                        if !entry.tracking_leave {
-                            window::track_mouse_leave(hwnd.0 as isize);
-                            entry.tracking_leave = true;
-                        }
-                    }
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    let screen_pt = Point::new(sx as f32, sy as f32);
-
-                    // Live grid-snapped unlocked bar dragging across ALL connected monitors!
-                    if let Some(drag) = rt.controller.ui.dragging_bar.clone() {
-                        if drag.bar_idx == bar_idx {
-                            let desired_x = (screen_pt.x - drag.grab_offset_px.x).round() as i32;
-                            let desired_y = (screen_pt.y - drag.grab_offset_px.y).round() as i32;
-                            let bar_size = (
-                                rt.bars[bar_idx].layout.width,
-                                rt.bars[bar_idx].layout.height,
-                            );
+                        // Unlocked bar drag-to-move on DragHandle or Background.
+                        if !bar_locked && matches!(hit, DockHit::DragHandle | DockHit::Background) {
+                            let close_actions = rt.controller.close_panel();
+                            rt.execute_actions(close_actions);
+                            let Some(bar_entry) = rt.bars.get(bar_idx) else {
+                                return LRESULT(0);
+                            };
+                            let sr = bar_entry.layout.screen_rect;
+                            let grab_offset =
+                                Point::new((sx - sr.left) as f32, (sy - sr.top) as f32);
+                            let bar_size = (bar_entry.layout.width, bar_entry.layout.height);
                             let snap = layout::snap_bar_position(
-                                (desired_x, desired_y),
+                                (sr.left, sr.top),
                                 bar_size,
                                 &rt.monitors,
                             );
                             rt.controller.ui.dragging_bar = Some(BarDragState {
                                 bar_idx,
-                                grab_offset_px: drag.grab_offset_px,
-                                target_monitor_name: snap.monitor_name.clone(),
+                                grab_offset_px: grab_offset,
+                                target_monitor_name: snap.monitor_name,
                                 snapped_rel_pos: snap.rel_pos,
                                 inferred_edge: snap.inferred_edge,
                                 snapped_x: snap.snapped_x,
                                 snapped_y: snap.snapped_y,
                                 hint_label: snap.hint_label,
                             });
-                            if let Some(bar_cfg) = rt.config.bar_mut(bar_idx) {
-                                bar_cfg.monitor_name = Some(snap.monitor_name);
-                                bar_cfg.position = Some(snap.rel_pos);
-                                bar_cfg.dock_edge = snap.inferred_edge;
-                            }
+                            window::set_capture(hwnd.0 as isize);
                             rt.repaint_bar(bar_idx);
                             return LRESULT(0);
                         }
-                    }
 
-                    if rt.controller.press.is_some() {
-                        let docks = rt.dock_layouts_snapshot();
-                        let actions = rt.controller.on_pointer_drag_move(screen_pt, &docks);
-                        rt.execute_actions(actions);
-                    } else {
-                        let hit = layout::hit_test_dock(&rt.bars[bar_idx].layout, logical);
-                        let now = rt.now_ms();
-                        let cat_count = rt.config.bars[bar_idx].categories.len();
-                        let actions = rt.controller.on_dock_hover(bar_idx, hit, cat_count, now);
-                        rt.execute_actions(actions);
-                    }
-                    return LRESULT(0);
-                }
-                WM_MOUSELEAVE => {
-                    if let Some(entry) = rt.bars.get_mut(bar_idx) {
-                        entry.tracking_leave = false;
-                    }
-                    let actions = rt.controller.on_dock_mouse_leave(bar_idx);
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_MOUSEWHEEL => {
-                    let delta = window::unpack_wheel_delta(wparam);
-                    let delta_px = -(delta as f32 / 120.0) * 110.0;
-                    rt.scroll_dock_bar(bar_idx, delta_px);
-                    return LRESULT(0);
-                }
-                WM_LBUTTONDOWN => {
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    let hit = layout::hit_test_dock(&rt.bars[bar_idx].layout, logical);
-                    let bar_locked = rt.config.bars[bar_idx].locked;
-
-                    // Unlocked bar drag-to-move on DragHandle or Background.
-                    if !bar_locked && matches!(hit, DockHit::DragHandle | DockHit::Background) {
-                        let close_actions = rt.controller.close_panel();
-                        rt.execute_actions(close_actions);
-                        let sr = rt.bars[bar_idx].layout.screen_rect;
-                        let grab_offset = Point::new((sx - sr.left) as f32, (sy - sr.top) as f32);
-                        let bar_size = (
-                            rt.bars[bar_idx].layout.width,
-                            rt.bars[bar_idx].layout.height,
-                        );
-                        let snap =
-                            layout::snap_bar_position((sr.left, sr.top), bar_size, &rt.monitors);
-                        rt.controller.ui.dragging_bar = Some(BarDragState {
+                        if rt.controller.ui.edit_mode && matches!(hit, DockHit::Tile(_)) {
+                            window::set_capture(hwnd.0 as isize);
+                        }
+                        let actions = rt.controller.on_dock_left_down(
                             bar_idx,
-                            grab_offset_px: grab_offset,
-                            target_monitor_name: snap.monitor_name,
-                            snapped_rel_pos: snap.rel_pos,
-                            inferred_edge: snap.inferred_edge,
-                            snapped_x: snap.snapped_x,
-                            snapped_y: snap.snapped_y,
-                            hint_label: snap.hint_label,
-                        });
-                        window::set_capture(hwnd.0 as isize);
-                        rt.repaint_bar(bar_idx);
+                            hit,
+                            Point::new(sx as f32, sy as f32),
+                            cat_count,
+                        );
+                        rt.execute_actions(actions);
                         return LRESULT(0);
                     }
-
-                    if rt.controller.ui.edit_mode && matches!(hit, DockHit::Tile(_)) {
-                        window::set_capture(hwnd.0 as isize);
-                    }
-                    let cat_count = rt.config.bars[bar_idx].categories.len();
-                    let actions = rt.controller.on_dock_left_down(
-                        bar_idx,
-                        hit,
-                        Point::new(sx as f32, sy as f32),
-                        cat_count,
-                    );
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_LBUTTONUP => {
-                    window::release_capture();
-                    // Commit unlocked bar drag!
-                    if let Some(drag) = rt.controller.ui.dragging_bar.take() {
-                        if drag.bar_idx == bar_idx {
-                            if let Some(bar_cfg) = rt.config.bar_mut(bar_idx) {
-                                bar_cfg.monitor_name = Some(drag.target_monitor_name);
-                                bar_cfg.position = Some(drag.snapped_rel_pos);
-                                bar_cfg.dock_edge = drag.inferred_edge;
-                            }
-                            rt.save_config_silent();
-                            rt.refresh_icon_mask(true);
-                            rt.repaint_bar(bar_idx);
-                            return LRESULT(0);
-                        }
-                    }
-
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    let hit = layout::hit_test_dock(&rt.bars[bar_idx].layout, logical);
-                    let dock_clone = rt.bars[bar_idx].layout.clone();
-                    let (actions, outcome) = rt.controller.on_dock_left_up(
-                        bar_idx,
-                        hit,
-                        logical,
-                        Point::new(sx as f32, sy as f32),
-                        &dock_clone,
-                        &rt.config,
-                    );
-                    rt.execute_actions(actions);
-
-                    match outcome {
-                        DockUpOutcome::AddCategory(b) => {
-                            let monitor = rt.bars[b].monitor.clone();
-                            rt.prepare_for_dock_or_tray_menu();
-                            pending_modal = Some(PendingModalMenu::NewCategory {
-                                bar_idx: b,
-                                monitor,
-                            });
-                        }
-                        DockUpOutcome::OpenBarMenu(b) => {
-                            let (bar_locked, orientation, hide_monitor_icons) = {
-                                let bar_cfg = &rt.config.bars[b];
-                                (bar_cfg.locked, bar_cfg.orientation, bar_cfg.hide_monitor_icons)
-                            };
-                            let edit_mode = rt.controller.ui.edit_mode;
-                            let can_delete = rt.config.bars.len() > 1;
-                            let monitors = rt.monitors.clone();
-                            let anchor_monitor = rt.bars[b].monitor.clone();
-                            rt.prepare_for_dock_or_tray_menu();
-                            pending_modal = Some(PendingModalMenu::BarMenu {
-                                bar_idx: b,
-                                bar_locked,
-                                orientation,
-                                hide_monitor_icons,
-                                edit_mode,
-                                can_delete,
-                                monitors,
-                                anchor_monitor,
-                            });
-                        }
-                        DockUpOutcome::LockBar(b) => {
-                            if let Some(bar_cfg) = rt.config.bar_mut(b) {
-                                bar_cfg.locked = true;
+                    WM_LBUTTONUP => {
+                        window::release_capture();
+                        // Commit unlocked bar drag!
+                        if let Some(drag) = rt.controller.ui.dragging_bar.take() {
+                            if drag.bar_idx == bar_idx {
+                                if let Some(bar_cfg) = rt.config.bar_mut(bar_idx) {
+                                    bar_cfg.monitor_name = Some(drag.target_monitor_name);
+                                    bar_cfg.position = Some(drag.snapped_rel_pos);
+                                    bar_cfg.dock_edge = drag.inferred_edge;
+                                }
                                 rt.save_config_silent();
-                                rt.repaint_bar(b);
-                            }
-                            return LRESULT(0);
-                        }
-                        DockUpOutcome::ScrollBar {
-                            bar_idx: b,
-                            delta_px,
-                        } => {
-                            rt.scroll_dock_bar(b, delta_px);
-                            return LRESULT(0);
-                        }
-                        DockUpOutcome::None => return LRESULT(0),
-                    }
-                }
-                WM_CAPTURECHANGED => {
-                    let actions = rt.controller.on_capture_changed();
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_RBUTTONUP => {
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.bars[bar_idx].monitor.dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    match layout::hit_test_dock(&rt.bars[bar_idx].layout, logical) {
-                        DockHit::Tile(tile_idx) => {
-                            if let Some(cat) = rt.config.bars[bar_idx].categories.get(tile_idx) {
-                                let cat_count = rt.config.bars[bar_idx].categories.len();
-                                let current_name = cat.name.clone();
-                                let edit_mode = rt.controller.ui.edit_mode;
-                                let monitor = rt.bars[bar_idx].monitor.clone();
-                                rt.prepare_for_dock_or_tray_menu();
-                                pending_modal = Some(PendingModalMenu::DockTile {
-                                    bar_idx,
-                                    tile_idx,
-                                    cat_count,
-                                    current_name,
-                                    edit_mode,
-                                    monitor,
-                                });
+                                rt.refresh_icon_mask(true);
+                                rt.repaint_bar(bar_idx);
+                                return LRESULT(0);
                             }
                         }
-                        DockHit::DragHandle | DockHit::Background | DockHit::LockToggle => {
-                            let (bar_locked, orientation, hide_monitor_icons) = {
-                                let bar_cfg = &rt.config.bars[bar_idx];
-                                (bar_cfg.locked, bar_cfg.orientation, bar_cfg.hide_monitor_icons)
-                            };
-                            let edit_mode = rt.controller.ui.edit_mode;
-                            let can_delete = rt.config.bars.len() > 1;
-                            let monitors = rt.monitors.clone();
-                            let anchor_monitor = rt.bars[bar_idx].monitor.clone();
-                            rt.prepare_for_dock_or_tray_menu();
-                            pending_modal = Some(PendingModalMenu::BarMenu {
-                                bar_idx,
-                                bar_locked,
-                                orientation,
-                                hide_monitor_icons,
-                                edit_mode,
-                                can_delete,
-                                monitors,
-                                anchor_monitor,
-                            });
+
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let Some(bar_entry) = rt.bars.get(bar_idx) else {
+                            return LRESULT(0);
+                        };
+                        let scale = bar_entry.monitor.dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
+                        let hit = layout::hit_test_dock(&bar_entry.layout, logical);
+                        let dock_clone = bar_entry.layout.clone();
+                        let (actions, outcome) = rt.controller.on_dock_left_up(
+                            bar_idx,
+                            hit,
+                            logical,
+                            Point::new(sx as f32, sy as f32),
+                            &dock_clone,
+                            &rt.config,
+                        );
+                        rt.execute_actions(actions);
+
+                        match outcome {
+                            DockUpOutcome::AddCategory(b) => {
+                                if let Some(entry) = rt.bars.get(b) {
+                                    let monitor = entry.monitor.clone();
+                                    rt.prepare_for_dock_or_tray_menu();
+                                    pending_modal = Some(PendingModalMenu::NewCategory {
+                                        bar_idx: b,
+                                        monitor,
+                                    });
+                                }
+                            }
+                            DockUpOutcome::OpenBarMenu(b) => {
+                                if let (Some(bar_cfg), Some(entry)) =
+                                    (rt.config.bar(b), rt.bars.get(b))
+                                {
+                                    let (bar_locked, orientation, hide_monitor_icons) = (
+                                        bar_cfg.locked,
+                                        bar_cfg.orientation,
+                                        bar_cfg.hide_monitor_icons,
+                                    );
+                                    let edit_mode = rt.controller.ui.edit_mode;
+                                    let can_delete = rt.config.bars.len() > 1;
+                                    let monitors = rt.monitors.clone();
+                                    let anchor_monitor = entry.monitor.clone();
+                                    rt.prepare_for_dock_or_tray_menu();
+                                    pending_modal = Some(PendingModalMenu::BarMenu {
+                                        bar_idx: b,
+                                        bar_locked,
+                                        orientation,
+                                        hide_monitor_icons,
+                                        edit_mode,
+                                        can_delete,
+                                        monitors,
+                                        anchor_monitor,
+                                    });
+                                }
+                            }
+                            DockUpOutcome::LockBar(b) => {
+                                if let Some(bar_cfg) = rt.config.bar_mut(b) {
+                                    bar_cfg.locked = true;
+                                    rt.save_config_silent();
+                                    rt.repaint_bar(b);
+                                }
+                                return LRESULT(0);
+                            }
+                            DockUpOutcome::ScrollBar {
+                                bar_idx: b,
+                                delta_px,
+                            } => {
+                                rt.scroll_dock_bar(b, delta_px);
+                                return LRESULT(0);
+                            }
+                            DockUpOutcome::None => return LRESULT(0),
                         }
-                        _ => {}
                     }
+                    WM_CAPTURECHANGED => {
+                        let actions = rt.controller.on_capture_changed();
+                        rt.execute_actions(actions);
+                        return LRESULT(0);
+                    }
+                    WM_RBUTTONUP => {
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let Some(bar_entry) = rt.bars.get(bar_idx) else {
+                            return LRESULT(0);
+                        };
+                        let scale = bar_entry.monitor.dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        match layout::hit_test_dock(&bar_entry.layout, logical) {
+                            DockHit::Tile(tile_idx) => {
+                                if let Some(bar_cfg) = rt.config.bar(bar_idx) {
+                                    if let Some(cat) = bar_cfg.categories.get(tile_idx) {
+                                        let cat_count = bar_cfg.categories.len();
+                                        let current_name = cat.name.clone();
+                                        let edit_mode = rt.controller.ui.edit_mode;
+                                        let monitor = bar_entry.monitor.clone();
+                                        rt.prepare_for_dock_or_tray_menu();
+                                        pending_modal = Some(PendingModalMenu::DockTile {
+                                            bar_idx,
+                                            tile_idx,
+                                            cat_count,
+                                            current_name,
+                                            edit_mode,
+                                            monitor,
+                                        });
+                                    }
+                                }
+                            }
+                            DockHit::DragHandle | DockHit::Background | DockHit::LockToggle => {
+                                if let Some(bar_cfg) = rt.config.bar(bar_idx) {
+                                    let (bar_locked, orientation, hide_monitor_icons) = (
+                                        bar_cfg.locked,
+                                        bar_cfg.orientation,
+                                        bar_cfg.hide_monitor_icons,
+                                    );
+                                    let edit_mode = rt.controller.ui.edit_mode;
+                                    let can_delete = rt.config.bars.len() > 1;
+                                    let monitors = rt.monitors.clone();
+                                    let anchor_monitor = bar_entry.monitor.clone();
+                                    rt.prepare_for_dock_or_tray_menu();
+                                    pending_modal = Some(PendingModalMenu::BarMenu {
+                                        bar_idx,
+                                        bar_locked,
+                                        orientation,
+                                        hide_monitor_icons,
+                                        edit_mode,
+                                        can_delete,
+                                        monitors,
+                                        anchor_monitor,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    WM_DROPFILES => {
+                        let (paths, client_pt) = window::extract_drop_files(wparam.0 as isize);
+                        rt.handle_drop_files_on_dock(bar_idx, paths, client_pt);
+                        return LRESULT(0);
+                    }
+                    WM_DPICHANGED => {
+                        rt.icons.clear();
+                        rt.handle_display_or_shell_change(false);
+                        rt.icons.prefetch_config(
+                            &rt.config,
+                            rt.preview_icon_px(),
+                            rt.panel_icon_px(),
+                        );
+                        return LRESULT(0);
+                    }
+                    _ => {}
                 }
-                WM_DROPFILES => {
-                    let (paths, client_pt) = window::extract_drop_files(wparam.0 as isize);
-                    rt.handle_drop_files_on_dock(bar_idx, paths, client_pt);
-                    return LRESULT(0);
-                }
-                WM_DPICHANGED => {
-                    rt.icons.clear();
-                    rt.handle_display_or_shell_change(false);
-                    rt.icons.prefetch_config(
-                        &rt.config,
-                        rt.preview_icon_px(),
-                        rt.panel_icon_px(),
-                    );
-                    return LRESULT(0);
-                }
-                _ => {}
             }
         }
-    }
 
-    if let Some(modal) = pending_modal {
-        dispatch_modal_menu(&shared, modal);
-        return LRESULT(0);
-    }
+        if let Some(modal) = pending_modal {
+            dispatch_modal_menu(&shared, modal);
+            return LRESULT(0);
+        }
 
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 unsafe extern "system" fn panel_wnd_proc(
@@ -4308,302 +4379,316 @@ unsafe extern "system" fn panel_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let Some(shared) = runtime_from_hwnd(hwnd) else {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    };
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let Some(shared) = runtime_from_hwnd(hwnd) else {
+            if msg == WM_CLOSE {
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
 
-    let mut pending_modal: Option<PendingModalMenu> = None;
+        let mut pending_modal: Option<PendingModalMenu> = None;
 
-    if let Ok(mut guard) = shared.try_borrow_mut() {
-        if let Some(rt) = guard.as_mut() {
-            // While a modal popup menu or dialog is open, suppress ALL panel hover, click,
-            // drag, wheel, and keyboard input so nothing behind the menu can fire or steal focus.
-            if rt.is_modal_open() {
+        if let Ok(mut guard) = shared.try_borrow_mut() {
+            if let Some(rt) = guard.as_mut() {
+                if msg == WM_CLOSE {
+                    // Alt+F4 or WM_CLOSE on the focused panel hides it cleanly instead of destroying the HWND.
+                    let actions = rt.controller.close_panel();
+                    rt.execute_actions(actions);
+                    return LRESULT(0);
+                }
+
+                // While a modal popup menu or dialog is open, suppress ALL panel hover, click,
+                // drag, wheel, and keyboard input so nothing behind the menu can fire or steal focus.
+                if rt.is_modal_open() {
+                    match msg {
+                        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                        WM_MOUSELEAVE => {
+                            rt.panel_tracking_leave = false;
+                            return LRESULT(0);
+                        }
+                        WM_MOUSEMOVE | WM_XBUTTONDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP
+                        | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN
+                        | WM_SYSKEYDOWN => {
+                            return LRESULT(0);
+                        }
+                        WM_DROPFILES => {
+                            let _ = window::extract_drop_files(wparam.0 as isize);
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
+                }
+
                 match msg {
-                    WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-                    WM_MOUSELEAVE => {
-                        rt.panel_tracking_leave = false;
+                    WM_MOUSEACTIVATE => {
+                        if !rt.controller.ui.mode.is_locked() {
+                            return LRESULT(MA_NOACTIVATE as isize);
+                        }
+                    }
+                    WM_MOUSEMOVE => {
+                        if !rt.panel_tracking_leave {
+                            window::track_mouse_leave(hwnd.0 as isize);
+                            rt.panel_tracking_leave = true;
+                        }
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let scale = rt.active_panel_monitor().dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
+                        let screen_pt = Point::new(sx as f32, sy as f32);
+
+                        if matches!(rt.controller.press, Some(PressTarget::PanelItem { .. })) {
+                            let docks = rt.dock_layouts_snapshot();
+                            let actions = rt.controller.on_pointer_drag_move(screen_pt, &docks);
+                            rt.execute_actions(actions);
+                        } else if let Some(pl) = &rt.panel_layout {
+                            let hit = layout::hit_test_panel(pl, logical);
+                            let actions = rt.controller.on_panel_hover(hit);
+                            rt.execute_actions(actions);
+                        }
                         return LRESULT(0);
                     }
-                    WM_MOUSEMOVE | WM_XBUTTONDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP
-                    | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN
-                    | WM_SYSKEYDOWN => {
+                    WM_MOUSELEAVE => {
+                        rt.panel_tracking_leave = false;
+                        // Keep hover preview alive if pointer moved directly into preview_hwnd (e.g. click-to-unmute).
+                        let cursor_in_preview = window::get_cursor_screen_pos()
+                            .zip(rt.preview_layout.as_ref())
+                            .is_some_and(|((cx, cy), pr)| {
+                                pr.screen_rect
+                                    .to_rect()
+                                    .inflate(14.0)
+                                    .contains(Point::new(cx as f32, cy as f32))
+                            });
+                        let actions = rt.controller.on_panel_mouse_leave(cursor_in_preview);
+                        rt.execute_actions(actions);
+                        return LRESULT(0);
+                    }
+                    WM_XBUTTONDOWN => {
+                        let xbtn = window::unpack_xbutton(wparam);
+                        if xbtn == XBUTTON1_ID || xbtn == XBUTTON2_ID {
+                            let actions = rt
+                                .controller
+                                .on_mouse_xbutton(xbtn == XBUTTON1_ID, &rt.config);
+                            rt.execute_actions(actions);
+                            return LRESULT(1);
+                        }
+                    }
+                    WM_LBUTTONDOWN => {
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let scale = rt.active_panel_monitor().dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
+                        if let Some(pl) = &rt.panel_layout {
+                            let hit = layout::hit_test_panel(pl, logical);
+                            if hit == PanelHit::AddItemsButton
+                                && rt.controller.ui.explorer.is_none()
+                                && rt.controller.ui.media_viewer.is_none()
+                            {
+                                if let Some((bar_idx, cat_idx)) =
+                                    rt.controller.ui.mode.active_target()
+                                {
+                                    if !rt.controller.ui.mode.is_locked() {
+                                        let mut lock_actions = Vec::new();
+                                        rt.controller.open_locked(
+                                            bar_idx,
+                                            cat_idx,
+                                            &rt.config,
+                                            &mut lock_actions,
+                                        );
+                                        rt.execute_actions(lock_actions);
+                                    }
+                                    rt.prepare_for_panel_menu();
+                                    let uncategorized =
+                                        catalog::find_uncategorized_desktop_items(&rt.config);
+                                    pending_modal = Some(PendingModalMenu::AddItems {
+                                        owner_hwnd: hwnd.0 as isize,
+                                        bar_idx,
+                                        category_idx: cat_idx,
+                                        uncategorized,
+                                        monitor: rt.active_panel_monitor(),
+                                    });
+                                }
+                            } else {
+                                if matches!(hit, PanelHit::Item(_))
+                                    && rt.controller.ui.explorer.is_none()
+                                    && rt.controller.ui.media_viewer.is_none()
+                                {
+                                    window::set_capture(hwnd.0 as isize);
+                                }
+                                let actions = rt.controller.on_panel_left_down(
+                                    hit,
+                                    Point::new(sx as f32, sy as f32),
+                                    &rt.config,
+                                );
+                                rt.execute_actions(actions);
+                                return LRESULT(0);
+                            }
+                        } else {
+                            return LRESULT(0);
+                        }
+                    }
+                    WM_LBUTTONUP => {
+                        window::release_capture();
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let scale = rt.active_panel_monitor().dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
+                        let hit = rt
+                            .panel_layout
+                            .as_ref()
+                            .map_or(PanelHit::None, |pl| layout::hit_test_panel(pl, logical));
+                        let docks = rt.dock_layouts_snapshot();
+                        let actions = rt.controller.on_panel_left_up(
+                            hit,
+                            logical,
+                            Point::new(sx as f32, sy as f32),
+                            &docks,
+                            rt.panel_layout.as_ref(),
+                            &rt.config,
+                        );
+                        rt.execute_actions(actions);
+                        return LRESULT(0);
+                    }
+                    WM_CAPTURECHANGED => {
+                        let actions = rt.controller.on_capture_changed();
+                        rt.execute_actions(actions);
+                        return LRESULT(0);
+                    }
+                    WM_RBUTTONUP => {
+                        let (cx, cy) = window::unpack_lparam_xy(lparam);
+                        let scale = rt.active_panel_monitor().dpi_scale();
+                        let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
+                        if let (Some((bar_idx, cat_idx)), Some(pl)) =
+                            (rt.controller.ui.mode.active_target(), &rt.panel_layout)
+                        {
+                            match layout::hit_test_panel(pl, logical) {
+                                PanelHit::Item(item_idx)
+                                    if rt.controller.ui.explorer.is_none()
+                                        && rt.controller.ui.media_viewer.is_none() =>
+                                {
+                                    let item_count = rt
+                                        .config
+                                        .bar(bar_idx)
+                                        .and_then(|b| b.categories.get(cat_idx))
+                                        .map_or(0, |c| c.items.len());
+                                    if item_idx < item_count {
+                                        rt.prepare_for_panel_menu();
+                                        let targets = rt.all_category_targets();
+                                        pending_modal = Some(PendingModalMenu::PanelItem {
+                                            bar_idx,
+                                            category_idx: cat_idx,
+                                            item_idx,
+                                            item_count,
+                                            targets,
+                                            monitor: rt.active_panel_monitor(),
+                                        });
+                                    }
+                                }
+                                PanelHit::ExplorerEntry(entry_idx)
+                                    if rt.controller.ui.media_viewer.is_none() =>
+                                {
+                                    if let Some(entry) = rt
+                                        .controller
+                                        .ui
+                                        .explorer
+                                        .as_ref()
+                                        .and_then(|e| e.entries.get(entry_idx))
+                                        .cloned()
+                                    {
+                                        rt.prepare_for_panel_menu();
+                                        let targets = rt.all_category_targets();
+                                        pending_modal = Some(PendingModalMenu::ExplorerEntry {
+                                            entry,
+                                            targets,
+                                            monitor: rt.active_panel_monitor(),
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    WM_MOUSEWHEEL => {
+                        let delta = window::unpack_wheel_delta(wparam);
+                        if let Some(pl) = rt.panel_layout.clone() {
+                            let actions = rt.controller.on_mouse_wheel(delta, &pl);
+                            rt.execute_actions(actions);
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_KEYDOWN | WM_SYSKEYDOWN => {
+                        let vk = wparam.0 as u16;
+                        let alt = window::is_alt_pressed();
+                        let nav = if vk == VK_LEFT.0 {
+                            Some(if alt { KeyNav::AltLeft } else { KeyNav::Left })
+                        } else if vk == VK_RIGHT.0 {
+                            Some(if alt { KeyNav::AltRight } else { KeyNav::Right })
+                        } else if vk == VK_UP.0 {
+                            Some(KeyNav::Up)
+                        } else if vk == VK_DOWN.0 {
+                            Some(KeyNav::Down)
+                        } else if vk == VK_TAB.0 {
+                            if window::is_shift_pressed() {
+                                Some(KeyNav::ShiftTab)
+                            } else {
+                                Some(KeyNav::Tab)
+                            }
+                        } else if vk == VK_RETURN.0 {
+                            Some(KeyNav::Enter)
+                        } else if vk == VK_SPACE.0 {
+                            Some(KeyNav::Space)
+                        } else if vk == VK_BACK.0 {
+                            Some(KeyNav::Backspace)
+                        } else if vk == VK_ESCAPE.0 {
+                            Some(KeyNav::Escape)
+                        } else if vk == VK_M.0 {
+                            Some(KeyNav::ToggleMute)
+                        } else {
+                            None
+                        };
+                        if let Some(key) = nav {
+                            let pl = rt.panel_layout.clone();
+                            let actions = rt.controller.on_key_down(key, &rt.config, pl.as_ref());
+                            rt.execute_actions(actions);
+                            return LRESULT(0);
+                        }
+                    }
+                    WM_ACTIVATE => {
+                        let state = (wparam.0 & 0xFFFF) as u32;
+                        if state == WA_INACTIVE {
+                            let actions = rt.controller.on_panel_deactivated(rt.is_modal_open());
+                            rt.execute_actions(actions);
+                        }
                         return LRESULT(0);
                     }
                     WM_DROPFILES => {
-                        let _ = window::extract_drop_files(wparam.0 as isize);
+                        let (paths, _) = window::extract_drop_files(wparam.0 as isize);
+                        rt.handle_drop_files_on_panel(paths);
+                        return LRESULT(0);
+                    }
+                    WM_DPICHANGED => {
+                        rt.icons.clear();
+                        rt.handle_display_or_shell_change(false);
+                        rt.icons.prefetch_config(
+                            &rt.config,
+                            rt.preview_icon_px(),
+                            rt.panel_icon_px(),
+                        );
                         return LRESULT(0);
                     }
                     _ => {}
                 }
             }
-
-            match msg {
-                WM_MOUSEACTIVATE => {
-                    if !rt.controller.ui.mode.is_locked() {
-                        return LRESULT(MA_NOACTIVATE as isize);
-                    }
-                }
-                WM_MOUSEMOVE => {
-                    if !rt.panel_tracking_leave {
-                        window::track_mouse_leave(hwnd.0 as isize);
-                        rt.panel_tracking_leave = true;
-                    }
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.active_panel_monitor().dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    let screen_pt = Point::new(sx as f32, sy as f32);
-
-                    if matches!(rt.controller.press, Some(PressTarget::PanelItem { .. })) {
-                        let docks = rt.dock_layouts_snapshot();
-                        let actions = rt.controller.on_pointer_drag_move(screen_pt, &docks);
-                        rt.execute_actions(actions);
-                    } else if let Some(pl) = &rt.panel_layout {
-                        let hit = layout::hit_test_panel(pl, logical);
-                        let actions = rt.controller.on_panel_hover(hit);
-                        rt.execute_actions(actions);
-                    }
-                    return LRESULT(0);
-                }
-                WM_MOUSELEAVE => {
-                    rt.panel_tracking_leave = false;
-                    // Keep hover preview alive if pointer moved directly into preview_hwnd (e.g. click-to-unmute).
-                    let cursor_in_preview = window::get_cursor_screen_pos()
-                        .zip(rt.preview_layout.as_ref())
-                        .is_some_and(|((cx, cy), pr)| {
-                            pr.screen_rect
-                                .to_rect()
-                                .inflate(14.0)
-                                .contains(Point::new(cx as f32, cy as f32))
-                        });
-                    let actions = rt.controller.on_panel_mouse_leave(cursor_in_preview);
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_XBUTTONDOWN => {
-                    let xbtn = window::unpack_xbutton(wparam);
-                    if xbtn == XBUTTON1_ID || xbtn == XBUTTON2_ID {
-                        let actions = rt
-                            .controller
-                            .on_mouse_xbutton(xbtn == XBUTTON1_ID, &rt.config);
-                        rt.execute_actions(actions);
-                        return LRESULT(1);
-                    }
-                }
-                WM_LBUTTONDOWN => {
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.active_panel_monitor().dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    if let Some(pl) = &rt.panel_layout {
-                        let hit = layout::hit_test_panel(pl, logical);
-                        if hit == PanelHit::AddItemsButton
-                            && rt.controller.ui.explorer.is_none()
-                            && rt.controller.ui.media_viewer.is_none()
-                        {
-                            if let Some((bar_idx, cat_idx)) = rt.controller.ui.mode.active_target()
-                            {
-                                if !rt.controller.ui.mode.is_locked() {
-                                    let mut lock_actions = Vec::new();
-                                    rt.controller.open_locked(
-                                        bar_idx,
-                                        cat_idx,
-                                        &rt.config,
-                                        &mut lock_actions,
-                                    );
-                                    rt.execute_actions(lock_actions);
-                                }
-                                rt.prepare_for_panel_menu();
-                                let uncategorized =
-                                    catalog::find_uncategorized_desktop_items(&rt.config);
-                                pending_modal = Some(PendingModalMenu::AddItems {
-                                    owner_hwnd: hwnd.0 as isize,
-                                    bar_idx,
-                                    category_idx: cat_idx,
-                                    uncategorized,
-                                    monitor: rt.active_panel_monitor(),
-                                });
-                            }
-                        } else {
-                            if matches!(hit, PanelHit::Item(_))
-                                && rt.controller.ui.explorer.is_none()
-                                && rt.controller.ui.media_viewer.is_none()
-                            {
-                                window::set_capture(hwnd.0 as isize);
-                            }
-                            let actions = rt.controller.on_panel_left_down(
-                                hit,
-                                Point::new(sx as f32, sy as f32),
-                                &rt.config,
-                            );
-                            rt.execute_actions(actions);
-                            return LRESULT(0);
-                        }
-                    } else {
-                        return LRESULT(0);
-                    }
-                }
-                WM_LBUTTONUP => {
-                    window::release_capture();
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.active_panel_monitor().dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    let (sx, sy) = window::client_to_screen(hwnd.0 as isize, cx, cy);
-                    let hit = rt
-                        .panel_layout
-                        .as_ref()
-                        .map_or(PanelHit::None, |pl| layout::hit_test_panel(pl, logical));
-                    let docks = rt.dock_layouts_snapshot();
-                    let actions = rt.controller.on_panel_left_up(
-                        hit,
-                        logical,
-                        Point::new(sx as f32, sy as f32),
-                        &docks,
-                        rt.panel_layout.as_ref(),
-                        &rt.config,
-                    );
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_CAPTURECHANGED => {
-                    let actions = rt.controller.on_capture_changed();
-                    rt.execute_actions(actions);
-                    return LRESULT(0);
-                }
-                WM_RBUTTONUP => {
-                    let (cx, cy) = window::unpack_lparam_xy(lparam);
-                    let scale = rt.active_panel_monitor().dpi_scale();
-                    let logical = Point::new(cx as f32 / scale, cy as f32 / scale);
-                    if let (Some((bar_idx, cat_idx)), Some(pl)) =
-                        (rt.controller.ui.mode.active_target(), &rt.panel_layout)
-                    {
-                        match layout::hit_test_panel(pl, logical) {
-                            PanelHit::Item(item_idx)
-                                if rt.controller.ui.explorer.is_none()
-                                    && rt.controller.ui.media_viewer.is_none() =>
-                            {
-                                let item_count = rt
-                                    .config
-                                    .bar(bar_idx)
-                                    .and_then(|b| b.categories.get(cat_idx))
-                                    .map_or(0, |c| c.items.len());
-                                if item_idx < item_count {
-                                    rt.prepare_for_panel_menu();
-                                    let targets = rt.all_category_targets();
-                                    pending_modal = Some(PendingModalMenu::PanelItem {
-                                        bar_idx,
-                                        category_idx: cat_idx,
-                                        item_idx,
-                                        item_count,
-                                        targets,
-                                        monitor: rt.active_panel_monitor(),
-                                    });
-                                }
-                            }
-                            PanelHit::ExplorerEntry(entry_idx)
-                                if rt.controller.ui.media_viewer.is_none() =>
-                            {
-                                if let Some(entry) = rt
-                                    .controller
-                                    .ui
-                                    .explorer
-                                    .as_ref()
-                                    .and_then(|e| e.entries.get(entry_idx))
-                                    .cloned()
-                                {
-                                    rt.prepare_for_panel_menu();
-                                    let targets = rt.all_category_targets();
-                                    pending_modal = Some(PendingModalMenu::ExplorerEntry {
-                                        entry,
-                                        targets,
-                                        monitor: rt.active_panel_monitor(),
-                                    });
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                WM_MOUSEWHEEL => {
-                    let delta = window::unpack_wheel_delta(wparam);
-                    if let Some(pl) = rt.panel_layout.clone() {
-                        let actions = rt.controller.on_mouse_wheel(delta, &pl);
-                        rt.execute_actions(actions);
-                    }
-                    return LRESULT(0);
-                }
-                WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    let vk = wparam.0 as u16;
-                    let alt = window::is_alt_pressed();
-                    let nav = if vk == VK_LEFT.0 {
-                        Some(if alt { KeyNav::AltLeft } else { KeyNav::Left })
-                    } else if vk == VK_RIGHT.0 {
-                        Some(if alt { KeyNav::AltRight } else { KeyNav::Right })
-                    } else if vk == VK_UP.0 {
-                        Some(KeyNav::Up)
-                    } else if vk == VK_DOWN.0 {
-                        Some(KeyNav::Down)
-                    } else if vk == VK_TAB.0 {
-                        if window::is_shift_pressed() {
-                            Some(KeyNav::ShiftTab)
-                        } else {
-                            Some(KeyNav::Tab)
-                        }
-                    } else if vk == VK_RETURN.0 {
-                        Some(KeyNav::Enter)
-                    } else if vk == VK_SPACE.0 {
-                        Some(KeyNav::Space)
-                    } else if vk == VK_BACK.0 {
-                        Some(KeyNav::Backspace)
-                    } else if vk == VK_ESCAPE.0 {
-                        Some(KeyNav::Escape)
-                    } else if vk == VK_M.0 {
-                        Some(KeyNav::ToggleMute)
-                    } else {
-                        None
-                    };
-                    if let Some(key) = nav {
-                        let pl = rt.panel_layout.clone();
-                        let actions = rt.controller.on_key_down(key, &rt.config, pl.as_ref());
-                        rt.execute_actions(actions);
-                        return LRESULT(0);
-                    }
-                }
-                WM_ACTIVATE => {
-                    let state = (wparam.0 & 0xFFFF) as u32;
-                    if state == WA_INACTIVE {
-                        let actions = rt.controller.on_panel_deactivated(rt.is_modal_open());
-                        rt.execute_actions(actions);
-                    }
-                    return LRESULT(0);
-                }
-                WM_DROPFILES => {
-                    let (paths, _) = window::extract_drop_files(wparam.0 as isize);
-                    rt.handle_drop_files_on_panel(paths);
-                    return LRESULT(0);
-                }
-                WM_DPICHANGED => {
-                    rt.icons.clear();
-                    rt.handle_display_or_shell_change(false);
-                    rt.icons.prefetch_config(
-                        &rt.config,
-                        rt.preview_icon_px(),
-                        rt.panel_icon_px(),
-                    );
-                    return LRESULT(0);
-                }
-                _ => {}
-            }
         }
-    }
 
-    if let Some(modal) = pending_modal {
-        dispatch_modal_menu(&shared, modal);
-        return LRESULT(0);
-    }
+        if let Some(modal) = pending_modal {
+            dispatch_modal_menu(&shared, modal);
+            return LRESULT(0);
+        }
 
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 /// Hover-enlarge / hover-play video preview window procedure.
@@ -4614,72 +4699,170 @@ unsafe extern "system" fn preview_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_MOUSEACTIVATE {
-        return LRESULT(MA_NOACTIVATE as isize);
-    }
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        if msg == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
 
-    let Some(shared) = runtime_from_hwnd(hwnd) else {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    };
+        let Some(shared) = runtime_from_hwnd(hwnd) else {
+            if msg == WM_CLOSE {
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
 
-    if let Ok(mut guard) = shared.try_borrow_mut() {
-        if let Some(rt) = guard.as_mut() {
-            if rt.is_modal_open() {
+        if let Ok(mut guard) = shared.try_borrow_mut() {
+            if let Some(rt) = guard.as_mut() {
+                if msg == WM_CLOSE {
+                    rt.stop_hover_preview();
+                    return LRESULT(0);
+                }
+                if rt.is_modal_open() {
+                    match msg {
+                        WM_MOUSELEAVE => {
+                            rt.preview_tracking_leave = false;
+                            return LRESULT(0);
+                        }
+                        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP => {
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
+                }
+
                 match msg {
-                    WM_MOUSELEAVE => {
-                        rt.preview_tracking_leave = false;
+                    WM_MOUSEMOVE => {
+                        if !rt.preview_tracking_leave {
+                            window::track_mouse_leave(hwnd.0 as isize);
+                            rt.preview_tracking_leave = true;
+                        }
                         return LRESULT(0);
                     }
-                    WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP => {
+                    WM_MOUSELEAVE => {
+                        rt.preview_tracking_leave = false;
+                        // If cursor returned to panel_hwnd, panel's WM_MOUSEMOVE will manage preview.
+                        let cursor_in_panel = window::get_cursor_screen_pos()
+                            .zip(rt.panel_layout.as_ref())
+                            .is_some_and(|((cx, cy), pl)| pl.screen_rect.contains(cx, cy));
+                        if !cursor_in_panel {
+                            rt.stop_hover_preview();
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_LBUTTONDOWN => {
+                        // Click preview card -> toggle video mute immediately so audio plays!
+                        if let Some(hp) = &mut rt.controller.ui.hover_preview {
+                            if hp.kind.is_video() {
+                                hp.muted = !hp.muted;
+                                let next_muted = hp.muted;
+                                rt.media.set_preview_muted(next_muted);
+                                rt.repaint_hover_preview();
+                            }
+                        }
                         return LRESULT(0);
                     }
                     _ => {}
                 }
             }
+        }
 
-            match msg {
-                WM_MOUSEMOVE => {
-                    if !rt.preview_tracking_leave {
-                        window::track_mouse_leave(hwnd.0 as isize);
-                        rt.preview_tracking_leave = true;
-                    }
-                    return LRESULT(0);
-                }
-                WM_MOUSELEAVE => {
-                    rt.preview_tracking_leave = false;
-                    // If cursor returned to panel_hwnd, panel's WM_MOUSEMOVE will manage preview.
-                    let cursor_in_panel = window::get_cursor_screen_pos()
-                        .zip(rt.panel_layout.as_ref())
-                        .is_some_and(|((cx, cy), pl)| {
-                            pl.screen_rect.contains(cx, cy)
-                        });
-                    if !cursor_in_panel {
-                        rt.stop_hover_preview();
-                    }
-                    return LRESULT(0);
-                }
-                WM_LBUTTONDOWN => {
-                    // Click preview card -> toggle video mute immediately so audio plays!
-                    if let Some(hp) = &mut rt.controller.ui.hover_preview {
-                        if hp.kind.is_video() {
-                            hp.muted = !hp.muted;
-                            let next_muted = hp.muted;
-                            rt.media.set_preview_muted(next_muted);
-                            rt.repaint_hover_preview();
-                        }
-                    }
-                    return LRESULT(0);
-                }
-                _ => {}
-            }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+static CRASH_HOOK_INIT: Once = Once::new();
+
+/// Formats a structured crash / panic log entry with epoch timestamp, thread name, message,
+/// optional source location, and captured backtrace.
+pub fn format_crash_entry(
+    thread_name: &str,
+    message: &str,
+    location: Option<&str>,
+    backtrace: &str,
+) -> String {
+    let epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut out = format!(
+        "=== TileDock Crash Report (unix_ts={epoch_secs}, pid={}, thread={thread_name}) ===\n",
+        std::process::id()
+    );
+    if let Some(loc) = location {
+        out.push_str(&format!("location: {loc}\n"));
+    }
+    out.push_str(&format!("message: {message}\n"));
+    if !backtrace.trim().is_empty() {
+        out.push_str("backtrace:\n");
+        out.push_str(backtrace);
+        if !backtrace.ends_with('\n') {
+            out.push('\n');
         }
     }
+    out.push('\n');
+    out
+}
 
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+/// Appends a formatted crash entry to `log_path`, creating parent directories if needed.
+pub fn append_crash_log_to(log_path: &Path, entry: &str) -> std::io::Result<()> {
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    file.write_all(entry.as_bytes())?;
+    file.flush()
+}
+
+/// Appends a diagnostic crash/error message with a forced backtrace to `%APPDATA%\TileDock\crash.log`.
+pub fn log_crash_message(message: &str) {
+    let thread_name = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    let bt = Backtrace::force_capture().to_string();
+    let entry = format_crash_entry(&thread_name, message, None, &bt);
+    if let Ok(app_dir) = config::app_data_dir() {
+        let _ = append_crash_log_to(&app_dir.join("crash.log"), &entry);
+    }
+}
+
+/// Installs a process-wide `std::panic::set_hook` (once) that records every panic's message,
+/// thread name, source location, and forced backtrace into `%APPDATA%\TileDock\crash.log`.
+pub fn install_crash_hook() {
+    CRASH_HOOK_INIT.call_once(|| {
+        let prev_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let bt = Backtrace::force_capture().to_string();
+            let entry = format_crash_entry(&thread_name, &payload, loc.as_deref(), &bt);
+            if let Ok(app_dir) = config::app_data_dir() {
+                let _ = append_crash_log_to(&app_dir.join("crash.log"), &entry);
+            }
+            prev_hook(info);
+        }));
+    });
 }
 
 /// Starts the interactive Windows TileDock v3 application (single-instance mutex, COM, message loop).
 pub fn run_app() -> AppResult<()> {
+    install_crash_hook();
     desktop_icons::set_per_monitor_dpi_awareness();
 
     let Some(_instance_guard) = SingleInstanceGuard::acquire()? else {
@@ -4840,17 +5023,10 @@ pub fn run_app() -> AppResult<()> {
 
     window::run_message_loop();
 
-    // Ensure media processes, tray, & SysListView32 region are restored cleanly on loop exit.
+    // Ensure media processes, tray, windows (GWLP_USERDATA cleared), & SysListView32 region
+    // are torn down cleanly BEFORE `shared` Rc drops so zero live HWNDs hold dangling pointers.
     if let Some(mut rt) = shared.borrow_mut().take() {
-        rt.media.stop_all();
-        if rt.icon_manager.is_stashed() {
-            let _ = rt.icon_manager.restore_main_monitor_icons();
-        }
-        rt.set_poll_timer(false);
-        window::kill_timer(rt.host_window.hwnd_raw(), TIMER_ICON_MASK_POLL);
-        if let Some(tray) = &mut rt.tray {
-            tray.destroy();
-        }
+        rt.shutdown_cleanup();
     }
 
     Ok(())
@@ -5740,5 +5916,73 @@ mod tests {
             &cfg,
         );
         assert_eq!(outcome_after, DockUpOutcome::OpenBarMenu(0));
+    }
+
+    #[test]
+    fn crash_log_formatting_and_append_writes_structured_report() {
+        let entry1 = format_crash_entry(
+            "main",
+            "simulated panic payload",
+            Some("src/app.rs:42:5"),
+            "0: tiledock::test_frame\n",
+        );
+        assert!(entry1.contains("thread=main"));
+        assert!(entry1.contains("location: src/app.rs:42:5"));
+        assert!(entry1.contains("message: simulated panic payload"));
+        assert!(entry1.contains("tiledock::test_frame"));
+
+        let tmp = std::env::temp_dir()
+            .join(format!("tiledock-crash-log-test-{}", std::process::id()))
+            .join("nested")
+            .join("crash.log");
+        if let Some(parent) = tmp.parent().and_then(|p| p.parent()) {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+
+        append_crash_log_to(&tmp, &entry1).expect("first crash log append should succeed");
+        let entry2 = format_crash_entry("worker", "second crash", None, "bt2");
+        append_crash_log_to(&tmp, &entry2).expect("second crash log append should succeed");
+
+        let content = std::fs::read_to_string(&tmp).expect("crash.log should be readable");
+        assert!(content.contains("simulated panic payload"));
+        assert!(content.contains("second crash"));
+
+        if let Some(parent) = tmp.parent().and_then(|p| p.parent()) {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn vertical_bar_user_geometry_and_panel_interactions_never_panic() {
+        let mut cfg = sample_config();
+        let bar = &mut cfg.bars[0];
+        bar.orientation = BarOrientation::Vertical;
+        bar.dock_edge = DockEdge::Left;
+        bar.position = Some((570, 12));
+        bar.locked = true;
+
+        let mon = MonitorInfo {
+            name: "\\\\.\\DISPLAY1".into(),
+            bounds: crate::types::ScreenRect::new(0, 0, 1920, 1080),
+            work_area: crate::types::ScreenRect::new(0, 0, 1920, 1080),
+            dpi: 96,
+            is_primary: true,
+        };
+        let dock = layout::compute_dock_layout(&cfg.bars[0], &mon, 0.0, None);
+        assert!(!dock.is_horizontal);
+        assert!(dock.screen_rect.width() > 0 && dock.screen_rect.height() > 0);
+
+        let mut ctrl = InteractionController::new();
+        let hover_actions = ctrl.on_dock_hover(0, DockHit::Tile(0), cfg.bars[0].categories.len(), 0);
+        assert!(hover_actions.contains(&AppAction::ShowPanelHover));
+        let panel = layout::compute_panel_layout_for_state(
+            &cfg.bars[0].categories[0],
+            &dock,
+            0,
+            cfg.bars[0].dock_edge,
+            &mon,
+            &ctrl.ui,
+        );
+        assert!(panel.screen_rect.width() > 0 && panel.screen_rect.height() > 0);
     }
 }

@@ -79,6 +79,8 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Maximum single PNG chunk size accepted by the stream parser (64 MiB safety cap).
 const MAX_PNG_CHUNK_LEN: usize = 64 * 1024 * 1024;
+/// Maximum internal buffer retained by `PngStreamSplitter` before resyncing (32 MiB safety cap).
+const MAX_SPLITTER_BUF_BYTES: usize = 32 * 1024 * 1024;
 
 /// Rotating PCM audio buffers for Win32 `waveOut`.
 const AUDIO_NUM_BUFFERS: usize = 4;
@@ -233,8 +235,14 @@ impl PngStreamSplitter {
         }
     }
 
-    /// Appends raw stdout bytes received from `ffmpeg`.
+    /// Appends raw stdout bytes received from `ffmpeg`, capping buffer memory against malformed streams.
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.buf.len().saturating_add(bytes.len()) > MAX_SPLITTER_BUF_BYTES {
+            self.buf.clear();
+            if bytes.len() > MAX_SPLITTER_BUF_BYTES {
+                return;
+            }
+        }
         self.buf.extend_from_slice(bytes);
     }
 
@@ -459,41 +467,43 @@ impl PlaybackSlot {
         };
 
         let _ = thread::Builder::new().name(thread_name.into()).spawn(move || {
-            if kind == ItemKind::Video {
-                run_video_worker(
-                    notify_hwnd,
-                    slot_id,
-                    &path_owned,
-                    max_w,
-                    max_h,
-                    cancel,
-                    paused,
-                    muted_flag,
-                    frame_arc,
-                    video_child_arc,
-                );
-            } else if is_gif {
-                run_gif_worker(
-                    notify_hwnd,
-                    slot_id,
-                    &path_owned,
-                    max_w,
-                    max_h,
-                    cancel,
-                    paused,
-                    frame_arc,
-                );
-            } else {
-                run_static_image_worker(
-                    notify_hwnd,
-                    slot_id,
-                    &path_owned,
-                    max_w,
-                    max_h,
-                    cancel,
-                    frame_arc,
-                );
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if kind == ItemKind::Video {
+                    run_video_worker(
+                        notify_hwnd,
+                        slot_id,
+                        &path_owned,
+                        max_w,
+                        max_h,
+                        cancel,
+                        paused,
+                        muted_flag,
+                        frame_arc,
+                        video_child_arc,
+                    );
+                } else if is_gif {
+                    run_gif_worker(
+                        notify_hwnd,
+                        slot_id,
+                        &path_owned,
+                        max_w,
+                        max_h,
+                        cancel,
+                        paused,
+                        frame_arc,
+                    );
+                } else {
+                    run_static_image_worker(
+                        notify_hwnd,
+                        slot_id,
+                        &path_owned,
+                        max_w,
+                        max_h,
+                        cancel,
+                        frame_arc,
+                    );
+                }
+            }));
         });
 
         // Start audio ONLY for videos when explicitly unmuted.
@@ -532,7 +542,9 @@ impl PlaybackSlot {
         };
 
         let _ = thread::Builder::new().name(thread_name.into()).spawn(move || {
-            run_audio_worker(&ffmpeg, &path, slot_cancel, audio_cancel, audio_child);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_audio_worker(&ffmpeg, &path, slot_cancel, audio_cancel, audio_child);
+            }));
         });
     }
 
@@ -1170,6 +1182,14 @@ fn run_video_worker(
 
 // ── FFmpeg + Win32 waveOut Audio Streaming Worker ───────────────────────────
 
+#[inline]
+unsafe fn read_wavehdr_flags_volatile(hdr: &WAVEHDR) -> u32 {
+    // WAVEHDR is #[repr(packed(1))]; reading 4 bytes via `[u8; 4]` (align=1) avoids misaligned
+    // references while preventing LLVM from hoisting driver-mutated `dwFlags` out of wait loops.
+    let ptr = std::ptr::addr_of!(hdr.dwFlags).cast::<[u8; 4]>();
+    u32::from_ne_bytes(std::ptr::read_volatile(ptr))
+}
+
 fn run_audio_worker(
     ffmpeg: &Path,
     path: &Path,
@@ -1299,8 +1319,8 @@ fn run_audio_worker(
             break;
         }
 
-        // Wait until headers[next_idx] is no longer queued.
-        while (headers[next_idx].dwFlags & WHDR_INQUEUE) != 0 {
+        // Wait until headers[next_idx] is no longer queued (volatile read: mutated by audio driver thread).
+        while (unsafe { read_wavehdr_flags_volatile(&headers[next_idx]) } & WHDR_INQUEUE) != 0 {
             if is_cancelled() {
                 break;
             }
@@ -1313,7 +1333,7 @@ fn run_audio_worker(
         }
 
         unsafe {
-            if (headers[next_idx].dwFlags & WHDR_PREPARED) != 0 {
+            if (read_wavehdr_flags_volatile(&headers[next_idx]) & WHDR_PREPARED) != 0 {
                 let _ = waveOutUnprepareHeader(
                     hwo,
                     headers[next_idx].as_mut(),
@@ -1327,11 +1347,20 @@ fn run_audio_worker(
         next_idx = (next_idx + 1) % AUDIO_NUM_BUFFERS;
     }
 
-    // Immediate audio cutoff + clean Win32 waveOut teardown.
+    // Immediate audio cutoff + synchronized Win32 waveOut teardown so zero buffers are dropped
+    // while still referenced by the audio driver.
     unsafe {
         let _ = waveOutReset(hwo);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while headers
+            .iter()
+            .any(|hdr| (read_wavehdr_flags_volatile(hdr) & WHDR_INQUEUE) != 0)
+            && Instant::now() < deadline
+        {
+            let _ = WaitForSingleObject(event_handle, 15);
+        }
         for hdr in &mut headers {
-            if (hdr.dwFlags & WHDR_PREPARED) != 0 {
+            if (read_wavehdr_flags_volatile(hdr) & WHDR_PREPARED) != 0 {
                 let _ = waveOutUnprepareHeader(hwo, hdr.as_mut(), size_of::<WAVEHDR>() as u32);
             }
         }
@@ -1357,7 +1386,9 @@ fn submit_wave_buffer(
     unsafe {
         let hdr_size = size_of::<WAVEHDR>() as u32;
         if waveOutPrepareHeader(hwo, hdr, hdr_size) == 0 {
-            let _ = waveOutWrite(hwo, hdr, hdr_size);
+            if waveOutWrite(hwo, hdr, hdr_size) != 0 {
+                let _ = waveOutUnprepareHeader(hwo, hdr, hdr_size);
+            }
         }
     }
 }
@@ -1752,5 +1783,33 @@ mod tests {
         // Brief pause to let child handle close before deleting temp file on Windows.
         thread::sleep(Duration::from_millis(60));
         let _ = std::fs::remove_file(&vid_path);
+    }
+
+    #[test]
+    fn png_stream_splitter_caps_oversized_malformed_stream_and_recovers() {
+        let mut splitter = PngStreamSplitter::new();
+        let garbage = vec![0xAAu8; 4 * 1024 * 1024];
+        for _ in 0..10 {
+            splitter.push(&garbage);
+        }
+        assert!(
+            splitter.buffered_len() <= MAX_SPLITTER_BUF_BYTES,
+            "splitter buffer must remain bounded under malformed streams"
+        );
+        // After resetting on overflow, a valid PNG frame still parses cleanly.
+        let png = encode_tiny_png(10, 20, 30, 8, 8);
+        splitter.push(&png);
+        let extracted = splitter
+            .next_frame()
+            .expect("valid PNG frame should still parse after malformed overflow");
+        assert_eq!(extracted, png);
+    }
+
+    #[test]
+    fn read_wavehdr_flags_volatile_reads_packed_flags_accurately() {
+        let mut hdr = Box::new(WAVEHDR::default());
+        hdr.dwFlags = WHDR_INQUEUE | WHDR_PREPARED;
+        let flags = unsafe { read_wavehdr_flags_volatile(&hdr) };
+        assert_eq!(flags, WHDR_INQUEUE | WHDR_PREPARED);
     }
 }

@@ -362,6 +362,9 @@ pub fn compute_categorized_icon_cutouts(
             let mon_min_y = (target_mon.bounds.top - lv_window_screen.top).clamp(0, lv_h);
             let mon_max_x = (target_mon.bounds.right - lv_window_screen.left).clamp(0, lv_w);
             let mon_max_y = (target_mon.bounds.bottom - lv_window_screen.top).clamp(0, lv_h);
+            if mon_max_x <= mon_min_x || mon_max_y <= mon_min_y {
+                continue;
+            }
 
             let left = (icon.bounds_lv.left + client_to_win_x).clamp(mon_min_x, mon_max_x);
             let top = (icon.bounds_lv.top + client_to_win_y).clamp(mon_min_y, mon_max_y);
@@ -771,12 +774,19 @@ fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIco
         + 16;
     let text_buf = RemoteBuffer::alloc(hproc.0, text_region_size)?;
 
-    let mut items = Vec::with_capacity(count as usize);
-    for idx in 0..(count as usize) {
-        let (lv_x, lv_y) = read_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, idx)?;
+    let count = (count as usize).min(8192);
+    let mut items = Vec::with_capacity(count);
+    for idx in 0..count {
+        // Desktop icons can be added/removed concurrently by Explorer during enumeration;
+        // skip transient missing indices cleanly instead of failing the entire pass.
+        let Ok((lv_x, lv_y)) = read_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, idx) else {
+            continue;
+        };
         let bounds_lv = read_icon_rect(lv_hwnd, hproc.0, rect_buf.ptr, idx)
             .unwrap_or_else(|_| ScreenRect::new(lv_x - 24, lv_y - 4, lv_x + 56, lv_y + 72));
-        let name = read_icon_text(lv_hwnd, hproc.0, text_buf.ptr, idx)?;
+        let Ok(name) = read_icon_text(lv_hwnd, hproc.0, text_buf.ptr, idx) else {
+            continue;
+        };
 
         let mut screen_pt = POINT { x: lv_x, y: lv_y };
         let mapped = unsafe { ClientToScreen(lv_hwnd, &mut screen_pt).as_bool() };
@@ -1335,5 +1345,26 @@ mod tests {
         );
         assert!(resolve_monitor(&monitors, Some("DISPLAY99")).is_primary);
         assert!(resolve_monitor(&monitors, None).is_primary);
+    }
+
+    #[test]
+    fn per_icon_mask_handles_empty_or_inverted_monitor_bounds_without_panic() {
+        let degenerate_mon = MonitorInfo {
+            name: "\\\\.\\DISPLAY_BAD".into(),
+            bounds: ScreenRect::new(500, 500, 500, 500),
+            work_area: ScreenRect::new(500, 500, 500, 500),
+            dpi: 96,
+            is_primary: true,
+        };
+        let icons = vec![make_icon(0, "Games", 500, 500, 500, 500)];
+        let names: HashSet<String> = ["games".to_string()].into_iter().collect();
+        let plan = compute_categorized_icon_cutouts(
+            &icons,
+            ScreenRect::new(0, 0, 1920, 1080),
+            (0, 0),
+            &[degenerate_mon],
+            &names,
+        );
+        assert!(plan.cutout_rects.is_empty());
     }
 }

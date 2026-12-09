@@ -489,11 +489,13 @@ impl LayeredWindow {
         }
     }
 
-    /// Destroys the underlying Win32 window.
+    /// Clears `GWLP_USERDATA` and destroys the underlying Win32 window cleanly.
     pub fn destroy(&self) {
         if self.hwnd != 0 {
+            let hwnd = self.hwnd();
             unsafe {
-                let _ = DestroyWindow(self.hwnd());
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
             }
         }
     }
@@ -690,11 +692,11 @@ pub fn post_quit() {
     }
 }
 
-/// Runs the standard Win32 message loop until `WM_QUIT`.
+/// Runs the standard Win32 message loop until `WM_QUIT` (or error `-1`).
 pub fn run_message_loop() {
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

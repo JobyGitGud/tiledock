@@ -260,8 +260,12 @@ fn select_target_monitor<'a>(
         let scale = mon.dpi_scale();
         let cx = desired_screen_xy.0 as f64 + (bar_size_logical.0 * 0.5 * scale) as f64;
         let cy = desired_screen_xy.1 as f64 + (bar_size_logical.1 * 0.5 * scale) as f64;
-        let near_x = cx.clamp(mon.work_area.left as f64, mon.work_area.right as f64);
-        let near_y = cy.clamp(mon.work_area.top as f64, mon.work_area.bottom as f64);
+        let min_x = mon.work_area.left as f64;
+        let max_x = (mon.work_area.right as f64).max(min_x);
+        let min_y = mon.work_area.top as f64;
+        let max_y = (mon.work_area.bottom as f64).max(min_y);
+        let near_x = cx.clamp(min_x, max_x);
+        let near_y = cy.clamp(min_y, max_y);
         let dx = cx - near_x;
         let dy = cy - near_y;
         let dist = dx * dx + dy * dy;
@@ -711,7 +715,11 @@ pub fn compute_dock_layout(
             } else {
                 0.0
             };
-            let eff_scroll = tile_scroll_offset.clamp(0.0, max_scroll);
+            let eff_scroll = if tile_scroll_offset.is_finite() {
+                tile_scroll_offset.clamp(0.0, max_scroll)
+            } else {
+                0.0
+            };
 
             // Slightly taller vertically so hovered tile lift & active indicator bar are never clipped.
             let vp = Rect::new(vp_x, cy + pad_y - 4.0, vp_w, TILE_HEIGHT + 8.0);
@@ -831,7 +839,11 @@ pub fn compute_dock_layout(
             } else {
                 0.0
             };
-            let eff_scroll = tile_scroll_offset.clamp(0.0, max_scroll);
+            let eff_scroll = if tile_scroll_offset.is_finite() {
+                tile_scroll_offset.clamp(0.0, max_scroll)
+            } else {
+                0.0
+            };
 
             let vp = Rect::new(cx + pad_x - 4.0, vp_y, TILE_WIDTH + 8.0, vp_h);
 
@@ -1506,8 +1518,13 @@ pub fn compute_preview_layout(
         } else {
             fit
         };
-        let mw = (sw * eff_scale).clamp(64.0, max_media_w);
-        let mh = (sh * eff_scale).clamp(64.0, max_media_h);
+        let eff_scale = if !eff_scale.is_finite() || eff_scale <= 0.0 {
+            1.0
+        } else {
+            eff_scale
+        };
+        let mw = (sw * eff_scale).clamp(64.0, max_media_w.max(64.0));
+        let mh = (sh * eff_scale).clamp(64.0, max_media_h.max(64.0));
         (mw, mh)
     };
 
@@ -2635,5 +2652,30 @@ mod tests {
         let new_scroll = scroll_to_item(&panel, 19, 0.0);
         assert!((new_scroll - panel.max_scroll).abs() < 1.0);
         assert_eq!(scroll_to_item(&panel, 0, new_scroll), 0.0);
+    }
+
+    #[test]
+    fn layout_handles_inverted_monitor_work_area_and_nan_scroll_without_panic() {
+        let inverted_mon = MonitorInfo {
+            name: "\\\\.\\DISPLAY_INV".into(),
+            bounds: ScreenRect::new(100, 100, 50, 50),
+            work_area: ScreenRect::new(100, 100, 50, 50),
+            dpi: 96,
+            is_primary: true,
+        };
+        let snap = snap_bar_position((-500, -500), (400.0, 120.0), &[inverted_mon.clone()]);
+        assert_eq!(snap.monitor_name, "\\\\.\\DISPLAY_INV");
+
+        let bar = sample_bar(DockEdge::Left, 6, 4);
+        let dock = compute_dock_layout(&bar, &MonitorInfo::fallback_primary(), f32::NAN, None);
+        assert!(dock.tile_scroll_offset.is_finite());
+
+        let preview = compute_preview_layout(
+            Rect::new(10.0, 10.0, 80.0, 80.0),
+            ScreenRect::new(0, 0, 200, 200),
+            (u32::MAX, 1),
+            &inverted_mon,
+        );
+        assert!(preview.window_width >= 1 && preview.window_height >= 1);
     }
 }
