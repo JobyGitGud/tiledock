@@ -304,6 +304,7 @@ fn find_drop_tile_across_bars(
 #[derive(Debug, Default)]
 pub struct InteractionController {
     pub ui: UiState,
+    pub modal_menu_open: bool,
     leave_started_at: Option<u64>,
     press: Option<PressTarget>,
 }
@@ -313,12 +314,23 @@ impl InteractionController {
         Self::default()
     }
 
+    /// Sets whether a modal popup menu or input dialog is currently open.
+    /// While `true`, ALL dock/panel hover, click, drag, and timer triggers are suppressed.
+    pub fn set_modal_menu_open(&mut self, open: bool) {
+        self.modal_menu_open = open;
+        if open {
+            self.press = None;
+            self.leave_started_at = None;
+        }
+    }
+
     pub fn is_polling_needed(&self) -> bool {
-        matches!(self.ui.mode, PanelMode::HoverPeek { .. })
+        !self.modal_menu_open && matches!(self.ui.mode, PanelMode::HoverPeek { .. })
     }
 
     /// Handles pointer motion over dock bar `bar_idx`. Opens/switches immediately (0ms delay).
     /// NEVER launches items. NEVER closes or overwrites a locked panel, Explorer, or Media Viewer.
+    /// Suppressed completely while `self.modal_menu_open` is `true`.
     pub fn on_dock_hover(
         &mut self,
         bar_idx: usize,
@@ -326,6 +338,9 @@ impl InteractionController {
         cat_count: usize,
         _now_ms: u64,
     ) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         let new_hovered_tile = match hit {
             DockHit::Tile(i) if i < cat_count => Some(i),
@@ -432,6 +447,9 @@ impl InteractionController {
 
     /// Handles pointer motion over the open panel window. NEVER launches items.
     pub fn on_panel_hover(&mut self, hit: PanelHit) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         let mut changed = false;
 
@@ -526,7 +544,7 @@ impl InteractionController {
         modal_menu_open: bool,
     ) -> Vec<AppAction> {
         let mut actions = Vec::new();
-        if modal_menu_open {
+        if modal_menu_open || self.modal_menu_open {
             return actions;
         }
 
@@ -582,6 +600,10 @@ impl InteractionController {
         screen_pt: Point,
         cat_count: usize,
     ) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            self.press = None;
+            return Vec::new();
+        }
         self.leave_started_at = None;
         match hit {
             DockHit::Tile(tile_idx) if tile_idx < cat_count => {
@@ -623,6 +645,10 @@ impl InteractionController {
         dock: &DockLayout,
         config: &AppConfig,
     ) -> (Vec<AppAction>, DockUpOutcome) {
+        if self.modal_menu_open {
+            self.press = None;
+            return (Vec::new(), DockUpOutcome::None);
+        }
         let mut actions = Vec::new();
         let press = self.press.take();
         let bar_locked = config.bar(bar_idx).map_or(true, |b| b.locked);
@@ -1049,6 +1075,9 @@ impl InteractionController {
 
     /// Handles `WM_XBUTTONDOWN` (`is_back = true` for `XBUTTON1`, `false` for `XBUTTON2`).
     pub fn on_mouse_xbutton(&mut self, is_back: bool, config: &AppConfig) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         if self.ui.media_viewer.is_some() {
             if is_back {
@@ -1073,6 +1102,10 @@ impl InteractionController {
         screen_pt: Point,
         config: &AppConfig,
     ) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            self.press = None;
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         if self.ui.media_viewer.is_some() {
             self.press = None;
@@ -1178,6 +1211,9 @@ impl InteractionController {
         screen_pt: Point,
         docks: &[DockLayout],
     ) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         match self.press {
             Some(PressTarget::PanelItem {
@@ -1251,6 +1287,10 @@ impl InteractionController {
         panel: Option<&PanelLayout>,
         config: &AppConfig,
     ) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            self.press = None;
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         let press = self.press.take();
         let had_drop_highlight = self.ui.drop_target_tile.take().is_some();
@@ -1582,6 +1622,9 @@ impl InteractionController {
         config: &AppConfig,
         panel_layout: Option<&PanelLayout>,
     ) -> Vec<AppAction> {
+        if self.modal_menu_open {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         let PanelMode::Locked {
             bar_idx,
@@ -1755,7 +1798,11 @@ impl InteractionController {
     /// Handles `WM_ACTIVATE(WA_INACTIVE)` on the locked panel (outside click dismiss).
     pub fn on_panel_deactivated(&mut self, modal_menu_open: bool) -> Vec<AppAction> {
         let mut actions = Vec::new();
-        if !modal_menu_open && self.ui.mode.is_locked() && self.ui.dragging_item.is_none() {
+        if !modal_menu_open
+            && !self.modal_menu_open
+            && self.ui.mode.is_locked()
+            && self.ui.dragging_item.is_none()
+        {
             self.close_panel_internal(&mut actions);
         }
         actions
@@ -1955,6 +2002,48 @@ struct AppRuntime {
 }
 
 impl AppRuntime {
+    fn is_modal_open(&self) -> bool {
+        self.modal_menu_open || self.controller.modal_menu_open || menu::is_modal_active()
+    }
+
+    fn set_modal_menu_open(&mut self, open: bool) {
+        self.modal_menu_open = open;
+        self.controller.set_modal_menu_open(open);
+    }
+
+    /// Closes any open hover panel / hover preview and clears dock hover state before opening
+    /// a dock bar, dock tile, or tray context menu so no panel ever fights with the popup menu.
+    fn prepare_for_dock_or_tray_menu(&mut self) {
+        self.stop_hover_preview();
+        let close_actions = self.controller.close_panel();
+        self.execute_actions(close_actions);
+        let mut dock_dirty = false;
+        if self.controller.ui.hovered_bar_idx.take().is_some() {
+            dock_dirty = true;
+        }
+        if self.controller.ui.hovered_dock_hit.take().is_some() {
+            dock_dirty = true;
+        }
+        if self.controller.ui.hovered_tile.take().is_some() {
+            dock_dirty = true;
+        }
+        if self.controller.ui.hovered_add_category {
+            self.controller.ui.hovered_add_category = false;
+            dock_dirty = true;
+        }
+        if dock_dirty {
+            self.repaint_all_bars();
+        }
+        self.set_modal_menu_open(true);
+    }
+
+    /// Stops any hover preview and suppresses background dock/panel input before opening
+    /// a context menu or dialog owned by the currently open panel.
+    fn prepare_for_panel_menu(&mut self) {
+        self.stop_hover_preview();
+        self.set_modal_menu_open(true);
+    }
+
     fn now_ms(&self) -> u64 {
         self.start_instant.elapsed().as_millis() as u64
     }
@@ -2189,7 +2278,7 @@ impl AppRuntime {
         if self.controller.ui.edit_mode
             || self.controller.ui.media_viewer.is_some()
             || self.controller.ui.dragging_item.is_some()
-            || self.modal_menu_open
+            || self.is_modal_open()
         {
             self.stop_hover_preview();
             return;
@@ -2275,6 +2364,11 @@ impl AppRuntime {
     }
 
     fn repaint_hover_preview(&mut self) {
+        if self.is_modal_open() {
+            self.preview_window.hide();
+            self.preview_layout = None;
+            return;
+        }
         let Some(preview) = self.controller.ui.hover_preview.clone() else {
             self.preview_window.hide();
             self.preview_layout = None;
@@ -2729,13 +2823,15 @@ impl AppRuntime {
         }
         if need_panel && self.controller.ui.mode.is_open() {
             self.repaint_panel();
-            if show_locked {
-                self.panel_window.show_and_focus();
-            } else if show_hover {
-                self.panel_window.show_no_activate(true);
+            if !self.is_modal_open() {
+                if show_locked {
+                    self.panel_window.show_and_focus();
+                } else if show_hover {
+                    self.panel_window.show_no_activate(true);
+                }
             }
         }
-        if sync_preview && !stop_preview && !hide_panel {
+        if sync_preview && !stop_preview && !hide_panel && !self.is_modal_open() {
             self.sync_hover_preview();
         }
     }
@@ -3142,7 +3238,21 @@ unsafe fn runtime_from_hwnd(hwnd: HWND) -> Option<SharedRuntime> {
     Some(Rc::from_raw(ptr))
 }
 
+/// RAII safety guard guaranteeing `modal_menu_open` is always reset to `false` on any exit path.
+struct ModalMenuFlagGuard<'a>(&'a SharedRuntime);
+
+impl Drop for ModalMenuFlagGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.try_borrow_mut() {
+            if let Some(rt) = guard.as_mut() {
+                rt.set_modal_menu_open(false);
+            }
+        }
+    }
+}
+
 fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
+    let _flag_guard = ModalMenuFlagGuard(shared);
     let theme = Theme::default_dark();
     let cursor = window::get_cursor_screen_pos().unwrap_or((32, 32));
 
@@ -3153,14 +3263,12 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             edit_mode,
             autostart,
         } => {
-            let tray_cmd = {
-                let borrow = shared.borrow();
-                borrow.as_ref().and_then(|rt| {
-                    rt.tray.as_ref().and_then(|t| {
-                        t.show_context_menu(&theme, &monitors, hide_icons, edit_mode, autostart)
-                    })
-                })
-            };
+            // Never hold a RefCell borrow across `show_popup_menu`'s modal Win32 message loop!
+            let target_monitor = desktop_icons::monitor_for_point(&monitors, cursor.0, cursor.1);
+            let entries =
+                crate::tray::build_tray_menu_entries(&monitors, hide_icons, edit_mode, autostart);
+            let tray_cmd = menu::show_popup_menu(&theme, cursor, &entries, &target_monitor)
+                .and_then(|cmd_id| crate::tray::decode_tray_command(cmd_id, &monitors));
             if tray_cmd == Some(TrayCommand::NewCategory) {
                 let mon = desktop_icons::monitor_for_point(&monitors, cursor.0, cursor.1);
                 let name_opt = menu::show_input_dialog(
@@ -3173,7 +3281,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                 );
                 if let Ok(mut guard) = shared.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
-                        rt.modal_menu_open = false;
+                        rt.set_modal_menu_open(false);
                         if let Some(name) = name_opt {
                             rt.create_and_open_category(0, name);
                         }
@@ -3183,7 +3291,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             }
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
-                    rt.modal_menu_open = false;
+                    rt.set_modal_menu_open(false);
                     if let Some(cmd) = tray_cmd {
                         rt.handle_tray_command(cmd);
                     }
@@ -3220,7 +3328,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                 );
                 if let Ok(mut guard) = shared.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
-                        rt.modal_menu_open = false;
+                        rt.set_modal_menu_open(false);
                         if let Some(name) = name_opt {
                             rt.create_and_open_category(bar_idx, name);
                         }
@@ -3230,7 +3338,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             }
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
-                    rt.modal_menu_open = false;
+                    rt.set_modal_menu_open(false);
                     match cmd {
                         Some(CTX_BAR_TOGGLE_LOCK) => {
                             if let Some(bar) = rt.config.bar_mut(bar_idx) {
@@ -3313,7 +3421,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             );
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
-                    rt.modal_menu_open = false;
+                    rt.set_modal_menu_open(false);
                     if let Some(name) = name_opt {
                         rt.create_and_open_category(bar_idx, name);
                     }
@@ -3342,7 +3450,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                     );
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.modal_menu_open = false;
+                            rt.set_modal_menu_open(false);
                             if let Some(name) = name_opt {
                                 rt.create_and_open_category(bar_idx, name);
                             }
@@ -3361,7 +3469,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                     );
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.modal_menu_open = false;
+                            rt.set_modal_menu_open(false);
                             if let Some(new_name) = name_opt {
                                 if catalog::rename_category_in_bar(
                                     &mut rt.config,
@@ -3384,7 +3492,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             }
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
-                    rt.modal_menu_open = false;
+                    rt.set_modal_menu_open(false);
                     match cmd {
                         Some(CTX_TILE_OPEN) => {
                             let mut actions = Vec::new();
@@ -3484,7 +3592,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             let cmd = menu::show_popup_menu(&theme, cursor, &entries, &monitor);
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
-                    rt.modal_menu_open = false;
+                    rt.set_modal_menu_open(false);
                     match cmd {
                         Some(CTX_ITEM_OPEN) => {
                             if let Some(cat) = rt
@@ -3628,7 +3736,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                     let paths = window::pick_files_or_shortcuts(owner_hwnd);
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.modal_menu_open = false;
+                            rt.set_modal_menu_open(false);
                             rt.add_paths_to_category(bar_idx, category_idx, paths);
                         }
                     }
@@ -3637,7 +3745,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                     let folder = window::pick_folder(owner_hwnd);
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.modal_menu_open = false;
+                            rt.set_modal_menu_open(false);
                             if let Some(dir) = folder {
                                 rt.add_paths_to_category(bar_idx, category_idx, vec![dir]);
                             }
@@ -3655,7 +3763,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                     );
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.modal_menu_open = false;
+                            rt.set_modal_menu_open(false);
                             if let Some(name) = name_opt {
                                 rt.create_and_open_category(bar_idx, name);
                             }
@@ -3667,7 +3775,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                     let path_opt = uncategorized.get(idx).cloned();
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.modal_menu_open = false;
+                            rt.set_modal_menu_open(false);
                             if let Some(path) = path_opt {
                                 rt.add_paths_to_category(bar_idx, category_idx, vec![path]);
                             }
@@ -3677,7 +3785,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
                 _ => {
                     if let Ok(mut guard) = shared.try_borrow_mut() {
                         if let Some(rt) = guard.as_mut() {
-                            rt.modal_menu_open = false;
+                            rt.set_modal_menu_open(false);
                         }
                     }
                 }
@@ -3692,7 +3800,7 @@ fn dispatch_modal_menu(shared: &SharedRuntime, modal: PendingModalMenu) {
             let cmd = menu::show_popup_menu(&theme, cursor, &entries, &monitor);
             if let Ok(mut guard) = shared.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
-                    rt.modal_menu_open = false;
+                    rt.set_modal_menu_open(false);
                     match cmd {
                         Some(CTX_EXP_OPEN) => {
                             if entry.is_dir {
@@ -3780,12 +3888,15 @@ unsafe extern "system" fn host_wnd_proc(
 
             match msg {
                 WM_TIMER if wparam.0 == TIMER_HOVER_POLL => {
+                    if rt.is_modal_open() {
+                        return LRESULT(0);
+                    }
                     let cursor = window::get_cursor_screen_pos()
                         .map(|(x, y)| Point::new(x as f32, y as f32));
                     let now = rt.now_ms();
                     let docks = rt.dock_layouts_snapshot();
                     let preview_rect = rt.preview_layout.as_ref().map(|p| p.screen_rect.to_rect());
-                    let modal_open = rt.modal_menu_open;
+                    let modal_open = rt.is_modal_open();
                     let actions = rt.controller.tick(
                         cursor,
                         &docks,
@@ -3798,7 +3909,7 @@ unsafe extern "system" fn host_wnd_proc(
                     return LRESULT(0);
                 }
                 WM_TIMER if wparam.0 == TIMER_ICON_MASK_POLL => {
-                    if rt.any_bar_hides_icons() && !rt.modal_menu_open {
+                    if rt.any_bar_hides_icons() && !rt.is_modal_open() {
                         rt.refresh_icon_mask(false);
                     }
                     return LRESULT(0);
@@ -3813,7 +3924,7 @@ unsafe extern "system" fn host_wnd_proc(
                 WM_APP_MEDIA_FRAME => {
                     let slot = wparam.0;
                     if slot == MEDIA_SLOT_PREVIEW {
-                        if rt.controller.ui.hover_preview.is_some() {
+                        if !rt.is_modal_open() && rt.controller.ui.hover_preview.is_some() {
                             rt.repaint_hover_preview();
                         }
                     } else if slot == MEDIA_SLOT_VIEWER {
@@ -3826,10 +3937,12 @@ unsafe extern "system" fn host_wnd_proc(
                     return LRESULT(0);
                 }
                 WM_APP_TRAY_ICON => {
+                    if rt.is_modal_open() {
+                        return LRESULT(0);
+                    }
                     let event = (lparam.0 & 0xFFFF) as u32;
                     if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                        rt.stop_hover_preview();
-                        rt.modal_menu_open = true;
+                        rt.prepare_for_dock_or_tray_menu();
                         pending_modal = Some(PendingModalMenu::Tray {
                             monitors: rt.monitors.clone(),
                             hide_icons: rt.any_bar_hides_icons(),
@@ -3883,6 +3996,28 @@ unsafe extern "system" fn dock_wnd_proc(
             let Some(bar_idx) = rt.bar_idx_for_hwnd(hwnd) else {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             };
+
+            // While ANY modal popup menu or dialog is open, suppress ALL dock hover, click,
+            // drag, wheel, and context-menu triggers so nothing opens behind/over the menu.
+            if rt.is_modal_open() {
+                match msg {
+                    WM_MOUSELEAVE => {
+                        if let Some(entry) = rt.bars.get_mut(bar_idx) {
+                            entry.tracking_leave = false;
+                        }
+                        return LRESULT(0);
+                    }
+                    WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_LBUTTONUP
+                    | WM_RBUTTONUP | WM_CAPTURECHANGED => {
+                        return LRESULT(0);
+                    }
+                    WM_DROPFILES => {
+                        let _ = window::extract_drop_files(wparam.0 as isize);
+                        return LRESULT(0);
+                    }
+                    _ => {}
+                }
+            }
 
             match msg {
                 WM_MOUSEMOVE => {
@@ -4042,24 +4177,32 @@ unsafe extern "system" fn dock_wnd_proc(
 
                     match outcome {
                         DockUpOutcome::AddCategory(b) => {
-                            rt.modal_menu_open = true;
+                            let monitor = rt.bars[b].monitor.clone();
+                            rt.prepare_for_dock_or_tray_menu();
                             pending_modal = Some(PendingModalMenu::NewCategory {
                                 bar_idx: b,
-                                monitor: rt.bars[b].monitor.clone(),
+                                monitor,
                             });
                         }
                         DockUpOutcome::OpenBarMenu(b) => {
-                            let bar_cfg = &rt.config.bars[b];
-                            rt.modal_menu_open = true;
+                            let (bar_locked, orientation, hide_monitor_icons) = {
+                                let bar_cfg = &rt.config.bars[b];
+                                (bar_cfg.locked, bar_cfg.orientation, bar_cfg.hide_monitor_icons)
+                            };
+                            let edit_mode = rt.controller.ui.edit_mode;
+                            let can_delete = rt.config.bars.len() > 1;
+                            let monitors = rt.monitors.clone();
+                            let anchor_monitor = rt.bars[b].monitor.clone();
+                            rt.prepare_for_dock_or_tray_menu();
                             pending_modal = Some(PendingModalMenu::BarMenu {
                                 bar_idx: b,
-                                bar_locked: bar_cfg.locked,
-                                orientation: bar_cfg.orientation,
-                                hide_monitor_icons: bar_cfg.hide_monitor_icons,
-                                edit_mode: rt.controller.ui.edit_mode,
-                                can_delete: rt.config.bars.len() > 1,
-                                monitors: rt.monitors.clone(),
-                                anchor_monitor: rt.bars[b].monitor.clone(),
+                                bar_locked,
+                                orientation,
+                                hide_monitor_icons,
+                                edit_mode,
+                                can_delete,
+                                monitors,
+                                anchor_monitor,
                             });
                         }
                         DockUpOutcome::LockBar(b) => {
@@ -4092,29 +4235,40 @@ unsafe extern "system" fn dock_wnd_proc(
                     match layout::hit_test_dock(&rt.bars[bar_idx].layout, logical) {
                         DockHit::Tile(tile_idx) => {
                             if let Some(cat) = rt.config.bars[bar_idx].categories.get(tile_idx) {
-                                rt.modal_menu_open = true;
+                                let cat_count = rt.config.bars[bar_idx].categories.len();
+                                let current_name = cat.name.clone();
+                                let edit_mode = rt.controller.ui.edit_mode;
+                                let monitor = rt.bars[bar_idx].monitor.clone();
+                                rt.prepare_for_dock_or_tray_menu();
                                 pending_modal = Some(PendingModalMenu::DockTile {
                                     bar_idx,
                                     tile_idx,
-                                    cat_count: rt.config.bars[bar_idx].categories.len(),
-                                    current_name: cat.name.clone(),
-                                    edit_mode: rt.controller.ui.edit_mode,
-                                    monitor: rt.bars[bar_idx].monitor.clone(),
+                                    cat_count,
+                                    current_name,
+                                    edit_mode,
+                                    monitor,
                                 });
                             }
                         }
                         DockHit::DragHandle | DockHit::Background | DockHit::LockToggle => {
-                            let bar_cfg = &rt.config.bars[bar_idx];
-                            rt.modal_menu_open = true;
+                            let (bar_locked, orientation, hide_monitor_icons) = {
+                                let bar_cfg = &rt.config.bars[bar_idx];
+                                (bar_cfg.locked, bar_cfg.orientation, bar_cfg.hide_monitor_icons)
+                            };
+                            let edit_mode = rt.controller.ui.edit_mode;
+                            let can_delete = rt.config.bars.len() > 1;
+                            let monitors = rt.monitors.clone();
+                            let anchor_monitor = rt.bars[bar_idx].monitor.clone();
+                            rt.prepare_for_dock_or_tray_menu();
                             pending_modal = Some(PendingModalMenu::BarMenu {
                                 bar_idx,
-                                bar_locked: bar_cfg.locked,
-                                orientation: bar_cfg.orientation,
-                                hide_monitor_icons: bar_cfg.hide_monitor_icons,
-                                edit_mode: rt.controller.ui.edit_mode,
-                                can_delete: rt.config.bars.len() > 1,
-                                monitors: rt.monitors.clone(),
-                                anchor_monitor: rt.bars[bar_idx].monitor.clone(),
+                                bar_locked,
+                                orientation,
+                                hide_monitor_icons,
+                                edit_mode,
+                                can_delete,
+                                monitors,
+                                anchor_monitor,
                             });
                         }
                         _ => {}
@@ -4162,6 +4316,28 @@ unsafe extern "system" fn panel_wnd_proc(
 
     if let Ok(mut guard) = shared.try_borrow_mut() {
         if let Some(rt) = guard.as_mut() {
+            // While a modal popup menu or dialog is open, suppress ALL panel hover, click,
+            // drag, wheel, and keyboard input so nothing behind the menu can fire or steal focus.
+            if rt.is_modal_open() {
+                match msg {
+                    WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                    WM_MOUSELEAVE => {
+                        rt.panel_tracking_leave = false;
+                        return LRESULT(0);
+                    }
+                    WM_MOUSEMOVE | WM_XBUTTONDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP
+                    | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_MOUSEWHEEL | WM_KEYDOWN
+                    | WM_SYSKEYDOWN => {
+                        return LRESULT(0);
+                    }
+                    WM_DROPFILES => {
+                        let _ = window::extract_drop_files(wparam.0 as isize);
+                        return LRESULT(0);
+                    }
+                    _ => {}
+                }
+            }
+
             match msg {
                 WM_MOUSEACTIVATE => {
                     if !rt.controller.ui.mode.is_locked() {
@@ -4238,8 +4414,7 @@ unsafe extern "system" fn panel_wnd_proc(
                                     );
                                     rt.execute_actions(lock_actions);
                                 }
-                                rt.stop_hover_preview();
-                                rt.modal_menu_open = true;
+                                rt.prepare_for_panel_menu();
                                 let uncategorized =
                                     catalog::find_uncategorized_desktop_items(&rt.config);
                                 pending_modal = Some(PendingModalMenu::AddItems {
@@ -4314,8 +4489,7 @@ unsafe extern "system" fn panel_wnd_proc(
                                     .and_then(|b| b.categories.get(cat_idx))
                                     .map_or(0, |c| c.items.len());
                                 if item_idx < item_count {
-                                    rt.stop_hover_preview();
-                                    rt.modal_menu_open = true;
+                                    rt.prepare_for_panel_menu();
                                     let targets = rt.all_category_targets();
                                     pending_modal = Some(PendingModalMenu::PanelItem {
                                         bar_idx,
@@ -4338,8 +4512,7 @@ unsafe extern "system" fn panel_wnd_proc(
                                     .and_then(|e| e.entries.get(entry_idx))
                                     .cloned()
                                 {
-                                    rt.stop_hover_preview();
-                                    rt.modal_menu_open = true;
+                                    rt.prepare_for_panel_menu();
                                     let targets = rt.all_category_targets();
                                     pending_modal = Some(PendingModalMenu::ExplorerEntry {
                                         entry,
@@ -4400,7 +4573,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 WM_ACTIVATE => {
                     let state = (wparam.0 & 0xFFFF) as u32;
                     if state == WA_INACTIVE {
-                        let actions = rt.controller.on_panel_deactivated(rt.modal_menu_open);
+                        let actions = rt.controller.on_panel_deactivated(rt.is_modal_open());
                         rt.execute_actions(actions);
                     }
                     return LRESULT(0);
@@ -4451,6 +4624,19 @@ unsafe extern "system" fn preview_wnd_proc(
 
     if let Ok(mut guard) = shared.try_borrow_mut() {
         if let Some(rt) = guard.as_mut() {
+            if rt.is_modal_open() {
+                match msg {
+                    WM_MOUSELEAVE => {
+                        rt.preview_tracking_leave = false;
+                        return LRESULT(0);
+                    }
+                    WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP => {
+                        return LRESULT(0);
+                    }
+                    _ => {}
+                }
+            }
+
             match msg {
                 WM_MOUSEMOVE => {
                     if !rt.preview_tracking_leave {
@@ -5453,5 +5639,106 @@ mod tests {
             e,
             MenuEntry::Action { label, danger: true, .. } if label == "Delete Bar"
         )));
+    }
+
+    #[test]
+    fn modal_menu_open_suppresses_dock_hover_clicks_and_nested_menus() {
+        let cfg = sample_config();
+        let dock = sample_dock_layout();
+        let panel = sample_panel_layout(&cfg, 0, &dock);
+        let docks = vec![dock.clone()];
+        let mut ctrl = InteractionController::new();
+
+        // While modal_menu_open is true, hovering a dock tile must NEVER open a HoverPeek panel.
+        ctrl.set_modal_menu_open(true);
+        assert!(ctrl.modal_menu_open);
+
+        let a_hover = ctrl.on_dock_hover(0, DockHit::Tile(0), 3, 100);
+        assert!(a_hover.is_empty());
+        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
+        assert_eq!(ctrl.ui.hovered_tile, None);
+
+        // Clicking DragHandle while modal_menu_open is true must NEVER queue a nested BarMenu.
+        let a_down = ctrl.on_dock_left_down(0, DockHit::DragHandle, Point::new(100.0, 50.0), 3);
+        assert!(a_down.is_empty());
+        let (a_up, outcome_bar) = ctrl.on_dock_left_up(
+            0,
+            DockHit::DragHandle,
+            Point::new(20.0, 50.0),
+            Point::new(100.0, 50.0),
+            &dock,
+            &cfg,
+        );
+        assert!(a_up.is_empty());
+        assert_eq!(outcome_bar, DockUpOutcome::None);
+
+        // Clicking AddCategory or Tile while modal_menu_open is true must also do nothing.
+        let _ = ctrl.on_dock_left_down(0, DockHit::AddCategory, Point::new(980.0, 60.0), 3);
+        let (_, outcome_add) = ctrl.on_dock_left_up(
+            0,
+            DockHit::AddCategory,
+            Point::new(320.0, 50.0),
+            Point::new(980.0, 60.0),
+            &dock,
+            &cfg,
+        );
+        assert_eq!(outcome_add, DockUpOutcome::None);
+
+        let _ = ctrl.on_dock_left_down(0, DockHit::Tile(1), Point::new(200.0, 50.0), 3);
+        let (a_tile_up, _) = ctrl.on_dock_left_up(
+            0,
+            DockHit::Tile(1),
+            Point::new(200.0, 50.0),
+            Point::new(200.0, 50.0),
+            &dock,
+            &cfg,
+        );
+        assert!(a_tile_up.is_empty());
+        assert_eq!(ctrl.ui.mode, PanelMode::Closed);
+
+        // Panel hover, click, key, and tick must also be suppressed while modal_menu_open is true.
+        assert!(ctrl.on_panel_hover(PanelHit::Item(0)).is_empty());
+        assert!(ctrl
+            .on_panel_left_down(PanelHit::Item(0), Point::new(400.0, 200.0), &cfg)
+            .is_empty());
+        assert!(ctrl
+            .on_panel_left_up(
+                PanelHit::Item(0),
+                Point::new(100.0, 100.0),
+                Point::new(400.0, 200.0),
+                &docks,
+                Some(&panel),
+                &cfg,
+            )
+            .is_empty());
+        assert!(ctrl
+            .on_key_down(KeyNav::Escape, &cfg, Some(&panel))
+            .is_empty());
+        assert!(ctrl
+            .tick(Some(Point::new(10.0, 10.0)), &docks, Some(&panel), None, 500, false)
+            .is_empty());
+
+        // Once modal_menu_open clears, normal hover and DragHandle bar menu clicks work immediately.
+        ctrl.set_modal_menu_open(false);
+        let a_hover_after = ctrl.on_dock_hover(0, DockHit::Tile(0), 3, 600);
+        assert!(a_hover_after.contains(&AppAction::ShowPanelHover));
+        assert_eq!(
+            ctrl.ui.mode,
+            PanelMode::HoverPeek {
+                bar_idx: 0,
+                category_idx: 0
+            }
+        );
+
+        let _ = ctrl.on_dock_left_down(0, DockHit::DragHandle, Point::new(100.0, 50.0), 3);
+        let (_, outcome_after) = ctrl.on_dock_left_up(
+            0,
+            DockHit::DragHandle,
+            Point::new(20.0, 50.0),
+            Point::new(100.0, 50.0),
+            &dock,
+            &cfg,
+        );
+        assert_eq!(outcome_after, DockUpOutcome::OpenBarMenu(0));
     }
 }

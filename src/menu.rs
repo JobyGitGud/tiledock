@@ -9,6 +9,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tiny_skia::{
     Color as SkiaColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
@@ -32,21 +33,23 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus,
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_ARROW, IDC_IBEAM, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE,
-    WM_CANCELMODE, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, WindowFromPoint, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, MA_NOACTIVATE, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
+    WM_NCRBUTTONDOWN, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::theme::{Color, Theme};
@@ -105,6 +108,35 @@ const BTN_CONFIRM_TEXT_DISABLED: Color = [180, 196, 216, 155];
 
 const TIMER_CARET_BLINK: usize = 1;
 const CARET_BLINK_MS: u32 = 530;
+const TIMER_OUTSIDE_CLICK: usize = 2;
+const OUTSIDE_CLICK_POLL_MS: u32 = 30;
+
+/// Process-wide re-entrancy guard ensuring at most ONE dark-glass popup menu or input dialog
+/// can ever be open at a time (prevents nested modal loops and stacked/leaked menu windows).
+static MODAL_UI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if a dark-glass popup menu or input dialog is currently active.
+pub fn is_modal_active() -> bool {
+    MODAL_UI_ACTIVE.load(Ordering::Acquire)
+}
+
+/// RAII re-entrancy lock for `show_popup_menu` and `show_input_dialog`.
+struct ModalUiGuard;
+
+impl ModalUiGuard {
+    fn acquire() -> Option<Self> {
+        MODAL_UI_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ModalUiGuard {
+    fn drop(&mut self) {
+        MODAL_UI_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 // ── Public Frozen API ───────────────────────────────────────────────────────
 
@@ -120,6 +152,10 @@ pub fn show_popup_menu(
         return None;
     }
 
+    let Some(_modal_guard) = ModalUiGuard::acquire() else {
+        return None;
+    };
+
     if register_window_class(POPUP_CLASS_NAME, Some(popup_menu_wnd_proc), false).is_err() {
         return None;
     }
@@ -128,12 +164,13 @@ pub fn show_popup_menu(
     let session_ptr: *mut PopupMenuSession = &mut *session;
 
     if !session.open_root_level(session_ptr, anchor_screen, items.to_vec()) {
-        session.destroy_all_levels();
+        // Drop of `session` guarantees all created HWNDs are destroyed.
         return None;
     }
 
-    run_modal_loop(|| session.done);
+    run_popup_modal_loop(&mut session);
     let result = session.result;
+    // Explicit cleanup + Drop safety net ensure ZERO leaked root or submenu HWNDs.
     session.destroy_all_levels();
     result
 }
@@ -148,6 +185,10 @@ pub fn show_input_dialog(
     initial: &str,
     confirm_label: &str,
 ) -> Option<String> {
+    let Some(_modal_guard) = ModalUiGuard::acquire() else {
+        return None;
+    };
+
     if register_window_class(DIALOG_CLASS_NAME, Some(input_dialog_wnd_proc), true).is_err() {
         return None;
     }
@@ -201,24 +242,22 @@ pub fn show_input_dialog(
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
         let _ = SetFocus(hwnd);
         let _ = SetTimer(hwnd, TIMER_CARET_BLINK, CARET_BLINK_MS, None);
     }
 
-    run_modal_loop(|| state.done);
-
-    unsafe {
-        let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
-        let _ = DestroyWindow(hwnd);
-    }
-
-    state.result.clone()
+    run_dialog_modal_loop(&mut state);
+    let result = state.result.clone();
+    // Explicit cleanup + Drop safety net ensure ZERO leaked dialog HWNDs.
+    state.destroy_window();
+    result
 }
 
-fn run_modal_loop(mut is_done: impl FnMut() -> bool) {
+fn run_popup_modal_loop(session: &mut PopupMenuSession<'_>) {
     let mut msg = MSG::default();
     unsafe {
-        while !is_done() {
+        while !session.done {
             let ret = GetMessageW(&mut msg, None, 0, 0);
             if ret.0 <= 0 {
                 if ret.0 == 0 {
@@ -226,6 +265,64 @@ fn run_modal_loop(mut is_done: impl FnMut() -> bool) {
                     PostQuitMessage(msg.wParam.0 as i32);
                 }
                 break;
+            }
+            if !session.owns_hwnd(msg.hwnd) {
+                match msg.message {
+                    WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+                    | WM_NCLBUTTONDOWN
+                    | WM_NCRBUTTONDOWN
+                    | WM_NCMBUTTONDOWN => {
+                        // Click landed on another TileDock window (dock bar / panel / preview):
+                        // dismiss the popup menu cleanly and swallow the click so nothing underneath fires.
+                        session.dismiss();
+                        continue;
+                    }
+                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL => {
+                        // Swallow stray button-up / wheel events for non-menu windows while open.
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn run_dialog_modal_loop(state: &mut InputDialogSession<'_>) {
+    let mut msg = MSG::default();
+    unsafe {
+        while !state.done {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 <= 0 {
+                if ret.0 == 0 {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
+            if !state.owns_hwnd(msg.hwnd) {
+                match msg.message {
+                    WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+                    | WM_NCLBUTTONDOWN
+                    | WM_NCRBUTTONDOWN
+                    | WM_NCMBUTTONDOWN => {
+                        if state.hwnd != 0 {
+                            let dlg = HWND(state.hwnd as *mut c_void);
+                            let _ = SetForegroundWindow(dlg);
+                            let _ = SetFocus(dlg);
+                        }
+                        continue;
+                    }
+                    WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEWHEEL => {
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -780,6 +877,9 @@ struct MenuLevel {
 
 impl MenuLevel {
     fn present(&self, theme: &Theme) {
+        if self.hwnd == 0 {
+            return;
+        }
         let surf = render_popup_menu_surface(
             theme,
             &self.items,
@@ -811,14 +911,39 @@ impl MenuLevel {
     }
 }
 
+fn async_mouse_buttons_mask() -> u8 {
+    let mut mask = 0u8;
+    unsafe {
+        if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 {
+            mask |= 1;
+        }
+        if (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0 {
+            mask |= 2;
+        }
+        if (GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16 & 0x8000) != 0 {
+            mask |= 4;
+        }
+    }
+    mask
+}
+
 struct PopupMenuSession<'a> {
     theme: &'a Theme,
     monitor: MonitorInfo,
     levels: Vec<MenuLevel>,
     active_level: usize,
     ready_for_deactivate: bool,
+    saw_button_down: bool,
+    ever_foreground: bool,
+    prev_mouse_buttons_down: u8,
     done: bool,
     result: Option<u32>,
+}
+
+impl Drop for PopupMenuSession<'_> {
+    fn drop(&mut self) {
+        self.destroy_all_levels();
+    }
 }
 
 impl<'a> PopupMenuSession<'a> {
@@ -829,6 +954,9 @@ impl<'a> PopupMenuSession<'a> {
             levels: Vec::new(),
             active_level: 0,
             ready_for_deactivate: false,
+            saw_button_down: false,
+            ever_foreground: false,
+            prev_mouse_buttons_down: 0,
             done: false,
             result: None,
         }
@@ -883,10 +1011,53 @@ impl<'a> PopupMenuSession<'a> {
             );
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(hwnd);
+            let _ = SetTimer(hwnd, TIMER_OUTSIDE_CLICK, OUTSIDE_CLICK_POLL_MS, None);
         }
+        self.prev_mouse_buttons_down = async_mouse_buttons_mask();
+        self.ever_foreground = unsafe { self.owns_hwnd(GetForegroundWindow()) };
         self.ready_for_deactivate = true;
         true
+    }
+
+    fn hide_all_levels(&self) {
+        for lvl in &self.levels {
+            if lvl.hwnd != 0 {
+                unsafe {
+                    let _ = ShowWindow(HWND(lvl.hwnd as *mut c_void), SW_HIDE);
+                }
+            }
+        }
+    }
+
+    fn wake_modal_loop(&self) {
+        if let Some(root) = self.levels.first() {
+            if root.hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(root.hwnd as *mut c_void),
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, result: Option<u32>) {
+        if self.done {
+            return;
+        }
+        self.result = result;
+        self.done = true;
+        self.hide_all_levels();
+        self.wake_modal_loop();
+    }
+
+    fn dismiss(&mut self) {
+        self.finish(None);
     }
 
     fn open_submenu_for_row(
@@ -896,6 +1067,9 @@ impl<'a> PopupMenuSession<'a> {
         row_idx: usize,
         select_first: bool,
     ) {
+        if self.done {
+            return;
+        }
         if self.levels.get(parent_level).and_then(|l| l.open_submenu_idx) == Some(row_idx)
             && self.levels.len() > parent_level + 1
         {
@@ -1001,14 +1175,23 @@ impl<'a> PopupMenuSession<'a> {
         }
     }
 
+    fn destroy_level(lvl: MenuLevel) {
+        if lvl.hwnd != 0 {
+            let hwnd = HWND(lvl.hwnd as *mut c_void);
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_OUTSIDE_CLICK);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        drop(lvl.binding);
+    }
+
     fn close_levels_after(&mut self, keep_level: usize) {
         while self.levels.len() > keep_level + 1 {
             if let Some(lvl) = self.levels.pop() {
-                unsafe {
-                    SetWindowLongPtrW(HWND(lvl.hwnd as *mut c_void), GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(HWND(lvl.hwnd as *mut c_void));
-                }
-                drop(lvl.binding);
+                Self::destroy_level(lvl);
             }
         }
         if let Some(lvl) = self.levels.get_mut(keep_level) {
@@ -1024,11 +1207,7 @@ impl<'a> PopupMenuSession<'a> {
 
     fn destroy_all_levels(&mut self) {
         while let Some(lvl) = self.levels.pop() {
-            unsafe {
-                SetWindowLongPtrW(HWND(lvl.hwnd as *mut c_void), GWLP_USERDATA, 0);
-                let _ = DestroyWindow(HWND(lvl.hwnd as *mut c_void));
-            }
-            drop(lvl.binding);
+            Self::destroy_level(lvl);
         }
     }
 
@@ -1043,6 +1222,67 @@ impl<'a> PopupMenuSession<'a> {
             .any(|l| l.layout.card_screen_rect.contains(sx, sy))
     }
 
+    /// Resolves a client-space point on `level_idx` to `(target_level_idx, logical_pt_in_target)`,
+    /// checking cards top-down so overlapping shadow margins never swallow clicks meant for a parent card.
+    fn resolve_card_target(
+        &self,
+        level_idx: usize,
+        client_x: i32,
+        client_y: i32,
+    ) -> Option<(usize, Point)> {
+        let src = self.levels.get(level_idx)?;
+        let sx = src.layout.win_screen_x + client_x;
+        let sy = src.layout.win_screen_y + client_y;
+
+        if src.layout.card_screen_rect.contains(sx, sy) {
+            let scale = src.layout.dpi_scale.max(0.5);
+            return Some((
+                level_idx,
+                Point::new(client_x as f32 / scale, client_y as f32 / scale),
+            ));
+        }
+
+        for (idx, lvl) in self.levels.iter().enumerate().rev() {
+            if lvl.layout.card_screen_rect.contains(sx, sy) {
+                let scale = lvl.layout.dpi_scale.max(0.5);
+                let rel_x = sx - lvl.layout.win_screen_x;
+                let rel_y = sy - lvl.layout.win_screen_y;
+                return Some((idx, Point::new(rel_x as f32 / scale, rel_y as f32 / scale)));
+            }
+        }
+
+        None
+    }
+
+    fn handle_outside_click_watchdog(&mut self) {
+        if self.done || !self.ready_for_deactivate {
+            return;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if self.owns_hwnd(fg) {
+            self.ever_foreground = true;
+        } else if self.ever_foreground && !fg.0.is_null() {
+            self.dismiss();
+            return;
+        }
+
+        let cur_mask = async_mouse_buttons_mask();
+        let freshly_pressed = cur_mask & !self.prev_mouse_buttons_down;
+        self.prev_mouse_buttons_down = cur_mask;
+
+        if freshly_pressed != 0 {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor).is_ok() }
+                && !self.point_in_any_card_screen(cursor.x, cursor.y)
+            {
+                let under = unsafe { WindowFromPoint(cursor) };
+                if !self.owns_hwnd(under) {
+                    self.dismiss();
+                }
+            }
+        }
+    }
+
     fn handle_mouse_move(
         &mut self,
         session_ptr: *mut PopupMenuSession<'a>,
@@ -1050,33 +1290,51 @@ impl<'a> PopupMenuSession<'a> {
         client_x: i32,
         client_y: i32,
     ) {
-        let Some(lvl) = self.levels.get_mut(level_idx) else {
+        if self.done {
+            return;
+        }
+        if let Some(src) = self.levels.get_mut(level_idx) {
+            if !src.tracking_mouse {
+                src.tracking_mouse = true;
+                arm_mouse_leave(src.hwnd);
+            }
+        } else {
+            return;
+        }
+
+        let Some((target_idx, pt)) = self.resolve_card_target(level_idx, client_x, client_y) else {
+            if let Some(lvl) = self.levels.get_mut(level_idx) {
+                let desired = lvl.open_submenu_idx;
+                if lvl.hovered_idx != desired {
+                    lvl.hovered_idx = desired;
+                    lvl.present(self.theme);
+                }
+            }
             return;
         };
-        if !lvl.tracking_mouse {
-            lvl.tracking_mouse = true;
-            arm_mouse_leave(lvl.hwnd);
-        }
-        let scale = lvl.layout.dpi_scale.max(0.5);
-        let pt = Point::new(client_x as f32 / scale, client_y as f32 / scale);
-        let hit = lvl.layout.hit_test_row(pt, lvl.scroll_offset);
-        let hoverable = hit.filter(|&i| is_entry_selectable(&lvl.items[i]));
 
-        self.active_level = level_idx;
-
-        if lvl.hovered_idx != hoverable {
-            lvl.hovered_idx = hoverable;
-            lvl.present(self.theme);
-        }
+        let hoverable = {
+            let Some(lvl) = self.levels.get_mut(target_idx) else {
+                return;
+            };
+            let hit = lvl.layout.hit_test_row(pt, lvl.scroll_offset);
+            let h = hit.filter(|&i| is_entry_selectable(&lvl.items[i]));
+            self.active_level = target_idx;
+            if lvl.hovered_idx != h {
+                lvl.hovered_idx = h;
+                lvl.present(self.theme);
+            }
+            h
+        };
 
         if let Some(row_idx) = hoverable {
-            match &self.levels[level_idx].items[row_idx] {
+            match &self.levels[target_idx].items[row_idx] {
                 MenuEntry::Submenu { enabled: true, .. } => {
-                    self.open_submenu_for_row(session_ptr, level_idx, row_idx, false);
+                    self.open_submenu_for_row(session_ptr, target_idx, row_idx, false);
                 }
                 _ => {
-                    if self.levels.len() > level_idx + 1 {
-                        self.close_levels_after(level_idx);
+                    if self.levels.len() > target_idx + 1 {
+                        self.close_levels_after(target_idx);
                     }
                 }
             }
@@ -1084,6 +1342,9 @@ impl<'a> PopupMenuSession<'a> {
     }
 
     fn handle_mouse_leave(&mut self, level_idx: usize) {
+        if self.done {
+            return;
+        }
         if let Some(lvl) = self.levels.get_mut(level_idx) {
             lvl.tracking_mouse = false;
             // Keep parent row highlighted while its submenu is open.
@@ -1095,25 +1356,48 @@ impl<'a> PopupMenuSession<'a> {
         }
     }
 
-    fn handle_mouse_down(&mut self, level_idx: usize, client_x: i32, client_y: i32) {
-        let Some(lvl) = self.levels.get_mut(level_idx) else {
-            return;
-        };
-        let scale = lvl.layout.dpi_scale.max(0.5);
-        let pt = Point::new(client_x as f32 / scale, client_y as f32 / scale);
-        if !lvl.layout.card_rect.contains(pt) {
-            let sx = lvl.layout.win_screen_x + client_x;
-            let sy = lvl.layout.win_screen_y + client_y;
-            if !self.point_in_any_card_screen(sx, sy) {
-                self.done = true;
-            }
+    fn handle_mouse_down(
+        &mut self,
+        session_ptr: *mut PopupMenuSession<'a>,
+        level_idx: usize,
+        client_x: i32,
+        client_y: i32,
+    ) {
+        if self.done {
             return;
         }
-        let hit = lvl
-            .layout
-            .hit_test_row(pt, lvl.scroll_offset)
-            .filter(|&i| is_entry_selectable(&lvl.items[i]));
-        lvl.pressed_idx = hit;
+        let Some((target_idx, pt)) = self.resolve_card_target(level_idx, client_x, client_y) else {
+            self.dismiss();
+            return;
+        };
+
+        self.saw_button_down = true;
+        self.active_level = target_idx;
+
+        let hit = {
+            let Some(lvl) = self.levels.get_mut(target_idx) else {
+                return;
+            };
+            let h = lvl
+                .layout
+                .hit_test_row(pt, lvl.scroll_offset)
+                .filter(|&i| is_entry_selectable(&lvl.items[i]));
+            lvl.pressed_idx = h;
+            if lvl.hovered_idx != h {
+                lvl.hovered_idx = h;
+                lvl.present(self.theme);
+            }
+            h
+        };
+
+        if let Some(row_idx) = hit {
+            if matches!(
+                self.levels[target_idx].items.get(row_idx),
+                Some(MenuEntry::Submenu { enabled: true, .. })
+            ) {
+                self.open_submenu_for_row(session_ptr, target_idx, row_idx, false);
+            }
+        }
     }
 
     fn handle_mouse_up(
@@ -1123,23 +1407,37 @@ impl<'a> PopupMenuSession<'a> {
         client_x: i32,
         client_y: i32,
     ) {
-        let Some(lvl) = self.levels.get_mut(level_idx) else {
+        if self.done {
+            return;
+        }
+        let had_down = self.saw_button_down;
+        self.saw_button_down = false;
+        for lvl in &mut self.levels {
+            lvl.pressed_idx = None;
+        }
+        if !had_down {
+            // Ignore stray button-up from the click that opened the menu (e.g. panel `+ Add` button).
+            return;
+        }
+
+        let Some((target_idx, pt)) = self.resolve_card_target(level_idx, client_x, client_y) else {
             return;
         };
-        let scale = lvl.layout.dpi_scale.max(0.5);
-        let pt = Point::new(client_x as f32 / scale, client_y as f32 / scale);
-        let hit = lvl
-            .layout
-            .hit_test_row(pt, lvl.scroll_offset)
-            .filter(|&i| is_entry_selectable(&lvl.items[i]));
-        let _pressed = lvl.pressed_idx.take();
+        let hit = self.levels.get(target_idx).and_then(|lvl| {
+            lvl.layout
+                .hit_test_row(pt, lvl.scroll_offset)
+                .filter(|&i| is_entry_selectable(&lvl.items[i]))
+        });
 
         if let Some(row_idx) = hit {
-            self.activate_row(session_ptr, level_idx, row_idx);
+            self.activate_row(session_ptr, target_idx, row_idx);
         }
     }
 
     fn handle_mouse_wheel(&mut self, delta: i16) {
+        if self.done {
+            return;
+        }
         let mut cursor = POINT::default();
         let target_level = if unsafe { GetCursorPos(&mut cursor).is_ok() } {
             self.levels
@@ -1167,11 +1465,13 @@ impl<'a> PopupMenuSession<'a> {
     }
 
     fn handle_key_down(&mut self, session_ptr: *mut PopupMenuSession<'a>, vk: u16) {
+        if self.done {
+            return;
+        }
         let lvl_idx = self.active_level.min(self.levels.len().saturating_sub(1));
         match vk {
             x if x == VK_ESCAPE.0 => {
-                self.result = None;
-                self.done = true;
+                self.dismiss();
             }
             x if x == VK_DOWN.0 => {
                 if let Some(lvl) = self.levels.get_mut(lvl_idx) {
@@ -1240,8 +1540,7 @@ impl<'a> PopupMenuSession<'a> {
             MenuEntry::Action {
                 id, enabled: true, ..
             } => {
-                self.result = Some(id);
-                self.done = true;
+                self.finish(Some(id));
             }
             MenuEntry::Submenu { enabled: true, .. } => {
                 self.open_submenu_for_row(session_ptr, level_idx, row_idx, true);
@@ -1299,6 +1598,15 @@ unsafe extern "system" fn popup_menu_wnd_proc(
         let level_idx = binding.level;
         if !session_ptr.is_null() {
             let session = &mut *session_ptr;
+            if session.done {
+                return match msg {
+                    WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+                    WM_ACTIVATE | WM_CANCELMODE | WM_CLOSE | WM_TIMER | WM_MOUSEMOVE
+                    | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+                    | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN => LRESULT(0),
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                };
+            }
             match msg {
                 WM_MOUSEACTIVATE => {
                     if level_idx > 0 {
@@ -1310,13 +1618,19 @@ unsafe extern "system" fn popup_menu_wnd_proc(
                     if active_state == WA_INACTIVE && session.ready_for_deactivate {
                         let other_hwnd = HWND(lparam.0 as *mut c_void);
                         if !session.owns_hwnd(other_hwnd) {
-                            session.done = true;
+                            session.dismiss();
                         }
+                    } else if active_state != WA_INACTIVE {
+                        session.ever_foreground = true;
                     }
                     return LRESULT(0);
                 }
+                WM_TIMER if wparam.0 == TIMER_OUTSIDE_CLICK => {
+                    session.handle_outside_click_watchdog();
+                    return LRESULT(0);
+                }
                 WM_CANCELMODE | WM_CLOSE => {
-                    session.done = true;
+                    session.dismiss();
                     return LRESULT(0);
                 }
                 WM_MOUSEMOVE => {
@@ -1330,7 +1644,7 @@ unsafe extern "system" fn popup_menu_wnd_proc(
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                     let (x, y) = unpack_lparam_xy(lparam);
-                    session.handle_mouse_down(level_idx, x, y);
+                    session.handle_mouse_down(session_ptr, level_idx, x, y);
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP => {
@@ -1761,19 +2075,65 @@ impl<'a> InputDialogSession<'a> {
         }
     }
 
+    fn owns_hwnd(&self, hwnd: HWND) -> bool {
+        let raw = hwnd.0 as isize;
+        raw != 0 && self.hwnd == raw
+    }
+
+    fn finish(&mut self, result: Option<String>) {
+        if self.done {
+            return;
+        }
+        self.result = result;
+        self.done = true;
+        if self.selecting_with_mouse {
+            self.selecting_with_mouse = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        if self.hwnd != 0 {
+            let hwnd = HWND(self.hwnd as *mut c_void);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn destroy_window(&mut self) {
+        if self.selecting_with_mouse {
+            self.selecting_with_mouse = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        if self.hwnd != 0 {
+            let hwnd = HWND(self.hwnd as *mut c_void);
+            self.hwnd = 0;
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+
     fn try_confirm(&mut self) {
         if let Some(val) = self.edit.confirmed_trimmed() {
-            self.result = Some(val);
-            self.done = true;
+            self.finish(Some(val));
         }
     }
 
     fn cancel(&mut self) {
-        self.result = None;
-        self.done = true;
+        self.finish(None);
     }
 
     fn present(&self) {
+        if self.hwnd == 0 {
+            return;
+        }
         let surf = self.render_surface();
         present_layered_surface(
             HWND(self.hwnd as *mut c_void),
@@ -2114,6 +2474,12 @@ impl<'a> InputDialogSession<'a> {
     }
 }
 
+impl Drop for InputDialogSession<'_> {
+    fn drop(&mut self) {
+        self.destroy_window();
+    }
+}
+
 unsafe extern "system" fn input_dialog_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2123,9 +2489,21 @@ unsafe extern "system" fn input_dialog_wnd_proc(
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut InputDialogSession;
     if !state_ptr.is_null() {
         let state = &mut *state_ptr;
+        if state.done {
+            return match msg {
+                WM_CLOSE | WM_TIMER | WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_LBUTTONDBLCLK
+                | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED => LRESULT(0),
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            };
+        }
         match msg {
             WM_CLOSE => {
                 state.cancel();
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                state.selecting_with_mouse = false;
+                state.pressed_btn = DialogButton::None;
                 return LRESULT(0);
             }
             WM_TIMER => {
@@ -2920,5 +3298,249 @@ mod tests {
         assert!(layout.card_screen_rect.right <= monitor.work_area.right);
         assert!(layout.card_screen_rect.top >= monitor.work_area.top);
         assert!(layout.card_screen_rect.bottom <= monitor.work_area.bottom);
+    }
+
+    fn make_headless_level(
+        items: Vec<MenuEntry>,
+        layout: PopupMenuLayout,
+        level: usize,
+    ) -> MenuLevel {
+        MenuLevel {
+            hwnd: 0,
+            binding: Box::new(MenuWindowBinding {
+                session: std::ptr::null_mut(),
+                level,
+            }),
+            items,
+            layout,
+            hovered_idx: None,
+            open_submenu_idx: None,
+            pressed_idx: None,
+            scroll_offset: 0.0,
+            tracking_mouse: false,
+        }
+    }
+
+    #[test]
+    fn popup_menu_hit_testing_root_and_submenu_with_shadow_padding_and_dpi() {
+        let theme = Theme::without_fonts();
+        for dpi in [96u32, 144u32] {
+            let monitor = MonitorInfo {
+                name: "\\\\.\\DISPLAY1".into(),
+                bounds: ScreenRect::new(0, 0, 1920, 1080),
+                work_area: ScreenRect::new(0, 0, 1920, 1032),
+                dpi,
+                is_primary: true,
+            };
+            let scale = monitor.dpi_scale();
+            let entries = sample_entries();
+            let root_layout = PopupMenuLayout::compute_root(&theme, &entries, (120, 140), &monitor);
+
+            // Point in outer shadow padding (before card_rect) must NOT hit any row.
+            assert_eq!(root_layout.hit_test_row(Point::new(4.0, 4.0), 0.0), None);
+
+            // Center of every row in logical window coordinates must hit its exact index.
+            for (idx, row) in root_layout.row_rects.iter().enumerate() {
+                let pt = Point::new(
+                    root_layout.viewport_rect.x + row.w * 0.5,
+                    root_layout.viewport_rect.y + row.y + row.h * 0.5,
+                );
+                assert_eq!(
+                    root_layout.hit_test_row(pt, 0.0),
+                    Some(idx),
+                    "dpi={dpi} root row {idx} should hit"
+                );
+            }
+
+            // Submenu positioned next to row 1 ("Add from Desktop") at the same DPI.
+            let sub_items = vec![
+                MenuEntry::checked(1502, "Horizontal", true),
+                MenuEntry::checked(1503, "Vertical", false),
+            ];
+            let sub_top = root_layout.row_screen_top(1, 0.0);
+            let sub_layout = PopupMenuLayout::compute_submenu(
+                &theme,
+                &sub_items,
+                root_layout.card_screen_rect,
+                sub_top,
+                &monitor,
+            );
+
+            // Verify submenu hit-testing via client physical pixels -> logical conversion.
+            for (idx, row) in sub_layout.row_rects.iter().enumerate() {
+                let client_x = ((sub_layout.viewport_rect.x + row.w * 0.5) * scale).round() as i32;
+                let client_y =
+                    ((sub_layout.viewport_rect.y + row.y + row.h * 0.5) * scale).round() as i32;
+                let pt = Point::new(client_x as f32 / scale, client_y as f32 / scale);
+                assert_eq!(
+                    sub_layout.hit_test_row(pt, 0.0),
+                    Some(idx),
+                    "dpi={dpi} submenu row {idx} should hit"
+                );
+            }
+
+            // Verify resolve_card_target routes clicks in submenu's left shadow padding back to root card.
+            let mut session = PopupMenuSession::new(&theme, monitor.clone());
+            session.levels.push(make_headless_level(entries, root_layout.clone(), 0));
+            session.levels.push(make_headless_level(sub_items, sub_layout.clone(), 1));
+
+            // Pick a point inside submenu window's left shadow margin that overlaps root's right side.
+            let shadow_client_x = 2i32;
+            let shadow_client_y =
+                ((sub_layout.viewport_rect.y + sub_layout.row_rects[0].h * 0.5) * scale).round()
+                    as i32;
+            let sx = sub_layout.win_screen_x + shadow_client_x;
+            let sy = sub_layout.win_screen_y + shadow_client_y;
+            assert!(
+                root_layout.card_screen_rect.contains(sx, sy),
+                "expected submenu shadow margin to overlap parent card"
+            );
+            let resolved = session.resolve_card_target(1, shadow_client_x, shadow_client_y);
+            assert_eq!(resolved.map(|(lvl, _)| lvl), Some(0));
+        }
+    }
+
+    #[test]
+    fn popup_menu_clicking_root_and_submenu_items_selects_id_and_terminates() {
+        let theme = Theme::without_fonts();
+        let monitor = MonitorInfo {
+            name: "\\\\.\\DISPLAY1".into(),
+            bounds: ScreenRect::new(0, 0, 1920, 1080),
+            work_area: ScreenRect::new(0, 0, 1920, 1032),
+            dpi: 120, // 125% DPI
+            is_primary: true,
+        };
+        let scale = monitor.dpi_scale();
+        let root_items = vec![
+            MenuEntry::action(1501, "Unlock to Move Bar"),
+            MenuEntry::submenu(
+                "Orientation",
+                vec![
+                    MenuEntry::checked(1502, "Horizontal", false),
+                    MenuEntry::checked(1503, "Vertical", true),
+                ],
+                true,
+            ),
+            MenuEntry::separator(),
+            MenuEntry::action_enabled(1507, "Delete Bar", false),
+        ];
+        let sub_items = vec![
+            MenuEntry::checked(1502, "Horizontal", false),
+            MenuEntry::checked(1503, "Vertical", true),
+        ];
+
+        let root_layout = PopupMenuLayout::compute_root(&theme, &root_items, (40, 120), &monitor);
+        let sub_layout = PopupMenuLayout::compute_submenu(
+            &theme,
+            &sub_items,
+            root_layout.card_screen_rect,
+            root_layout.row_screen_top(1, 0.0),
+            &monitor,
+        );
+
+        let row_center_client = |layout: &PopupMenuLayout, row_idx: usize| -> (i32, i32) {
+            let r = layout.row_rects[row_idx];
+            (
+                ((layout.viewport_rect.x + r.w * 0.5) * scale).round() as i32,
+                ((layout.viewport_rect.y + r.y + r.h * 0.5) * scale).round() as i32,
+            )
+        };
+
+        // 1. Stray WM_LBUTTONUP without prior button-down must NOT fire an item.
+        {
+            let mut session = PopupMenuSession::new(&theme, monitor.clone());
+            session
+                .levels
+                .push(make_headless_level(root_items.clone(), root_layout.clone(), 0));
+            let sptr: *mut PopupMenuSession = &mut session;
+            let (cx, cy) = row_center_client(&root_layout, 0);
+            session.handle_mouse_up(sptr, 0, cx, cy);
+            assert!(!session.done);
+            assert_eq!(session.result, None);
+        }
+
+        // 2. Clicking a disabled item or separator must NOT select or close.
+        {
+            let mut session = PopupMenuSession::new(&theme, monitor.clone());
+            session
+                .levels
+                .push(make_headless_level(root_items.clone(), root_layout.clone(), 0));
+            let sptr: *mut PopupMenuSession = &mut session;
+            for row_idx in [2usize, 3usize] {
+                let (cx, cy) = row_center_client(&root_layout, row_idx);
+                session.handle_mouse_down(sptr, 0, cx, cy);
+                session.handle_mouse_up(sptr, 0, cx, cy);
+                assert!(!session.done);
+                assert_eq!(session.result, None);
+            }
+        }
+
+        // 3. Clicking an enabled root item selects its exact ID and terminates immediately.
+        {
+            let mut session = PopupMenuSession::new(&theme, monitor.clone());
+            session
+                .levels
+                .push(make_headless_level(root_items.clone(), root_layout.clone(), 0));
+            let sptr: *mut PopupMenuSession = &mut session;
+            let (cx, cy) = row_center_client(&root_layout, 0);
+            session.handle_mouse_down(sptr, 0, cx, cy);
+            session.handle_mouse_up(sptr, 0, cx, cy);
+            assert!(session.done);
+            assert_eq!(session.result, Some(1501));
+        }
+
+        // 4. Clicking an enabled submenu item ("Horizontal") selects ID 1502 and terminates immediately.
+        {
+            let mut session = PopupMenuSession::new(&theme, monitor.clone());
+            session
+                .levels
+                .push(make_headless_level(root_items.clone(), root_layout.clone(), 0));
+            session
+                .levels
+                .push(make_headless_level(sub_items.clone(), sub_layout.clone(), 1));
+            let sptr: *mut PopupMenuSession = &mut session;
+            let (cx, cy) = row_center_client(&sub_layout, 0);
+            session.handle_mouse_down(sptr, 1, cx, cy);
+            session.handle_mouse_up(sptr, 1, cx, cy);
+            assert!(session.done);
+            assert_eq!(session.result, Some(1502));
+        }
+
+        // 5. Clicking outside all menu cards (outer shadow) dismisses cleanly with None.
+        {
+            let mut session = PopupMenuSession::new(&theme, monitor.clone());
+            session
+                .levels
+                .push(make_headless_level(root_items, root_layout, 0));
+            let sptr: *mut PopupMenuSession = &mut session;
+            session.handle_mouse_down(sptr, 0, 1, 1);
+            assert!(session.done);
+            assert_eq!(session.result, None);
+        }
+    }
+
+    #[test]
+    fn modal_ui_reentrancy_guard_blocks_duplicate_menus_and_dialogs() {
+        let theme = Theme::without_fonts();
+        let monitor = MonitorInfo::fallback_primary();
+        let entries = sample_entries();
+
+        assert!(!is_modal_active());
+        let guard = ModalUiGuard::acquire().expect("first modal guard acquisition should succeed");
+        assert!(is_modal_active());
+        assert!(ModalUiGuard::acquire().is_none(), "nested guard must be rejected");
+
+        // Re-entrant show_popup_menu and show_input_dialog must immediately return None.
+        assert_eq!(show_popup_menu(&theme, (100, 100), &entries, &monitor), None);
+        assert_eq!(
+            show_input_dialog(&theme, &monitor, "Title", "Prompt", "", "OK"),
+            None
+        );
+        assert!(is_modal_active());
+
+        drop(guard);
+        assert!(!is_modal_active());
+        assert!(ModalUiGuard::acquire().is_some());
+        assert!(!is_modal_active());
     }
 }
