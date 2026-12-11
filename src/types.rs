@@ -151,7 +151,8 @@ pub struct DockBarConfig {
     /// When `true` (default), accidental dragging is prevented; unlock via bar menu to move.
     #[serde(default = "default_bar_locked")]
     pub locked: bool,
-    /// When `true`, hides Windows Desktop `SysListView32` icons on this bar's monitor via `SetWindowRgn`.
+    /// When `true`, hides categorized Windows Desktop `SysListView32` icons on this bar's monitor
+    /// via reversible off-screen parking (zero `SetWindowRgn` cutouts, zero ghost marquee boxes).
     #[serde(default)]
     pub hide_monitor_icons: bool,
     /// Category folder tiles displayed on this bar.
@@ -1045,13 +1046,15 @@ pub struct DesktopIconPos {
     pub lv_y: i32,
 }
 
-/// Backup manifest persisted at `%APPDATA%\DesktopFolders\icon_positions_backup.json`.
+/// Backup manifest persisted at `%APPDATA%\TileDock\icon_positions_backup.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopIconBackup {
     pub virtual_origin_x: i32,
     pub virtual_origin_y: i32,
     pub main_monitor: ScreenRect,
     pub stashed: bool,
+    #[serde(default)]
+    pub had_snap_to_grid: bool,
     pub icons: Vec<DesktopIconPos>,
 }
 

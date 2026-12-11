@@ -2663,7 +2663,7 @@ impl AppRuntime {
         }
         let target_monitors = self.target_icon_mask_monitors();
         if target_monitors.is_empty() {
-            if self.icon_manager.is_stashed() {
+            if self.icon_manager.is_stashed() || self.icon_manager.backup_path().exists() {
                 let _ = self.icon_manager.restore_main_monitor_icons();
             }
             return;
@@ -3355,10 +3355,10 @@ impl AppRuntime {
 
     fn shutdown_cleanup(&mut self) {
         self.media.stop_all();
-        if self.icon_manager.is_stashed() {
+        if self.icon_manager.is_stashed() || self.icon_manager.backup_path().exists() {
             if let Err(err) = self.icon_manager.restore_main_monitor_icons() {
                 config::append_event_log(
-                    "icon_mask",
+                    "icon_park",
                     &format!("restore_main_monitor_icons failed on shutdown ({err}); running emergency restore"),
                 );
                 desktop_icons::emergency_restore_listview_rgn();
@@ -4358,7 +4358,9 @@ unsafe extern "system" fn host_wnd_proc(
                                 "WM_ENDSESSION received; restoring desktop icons and exiting cleanly",
                             );
                             rt.media.stop_all();
-                            if rt.icon_manager.is_stashed() {
+                            if rt.icon_manager.is_stashed()
+                                || rt.icon_manager.backup_path().exists()
+                            {
                                 if rt.icon_manager.restore_main_monitor_icons().is_err() {
                                     desktop_icons::emergency_restore_listview_rgn();
                                 }
@@ -5792,23 +5794,26 @@ pub fn run_app_worker() -> AppResult<()> {
         match icon_manager.apply_categorized_icon_mask(&target_monitors, &categorized_names) {
             Ok(n) => {
                 diag_lines.extend(icon_manager.last_diagnostics().iter().cloned());
-                diag_lines.push(format!("per_icon_mask_result: Ok({n})"));
+                diag_lines.push(format!("offscreen_park_result: Ok({n})"));
             }
             Err(err) => {
                 diag_lines.extend(icon_manager.last_diagnostics().iter().cloned());
-                diag_lines.push(format!("per_icon_mask_result: Err({err})"));
+                diag_lines.push(format!("offscreen_park_result: Err({err})"));
                 if initial_banner.is_none() {
-                    initial_banner = Some(format!("Desktop icon mask unavailable: {err}"));
+                    initial_banner = Some(format!("Desktop icon parking unavailable: {err}"));
                 }
             }
         }
     } else if !icon_manager.is_desktop_available() {
-        diag_lines.push("mask_skipped: desktop SysListView32 unavailable".into());
+        diag_lines.push("offscreen_park_skipped: desktop SysListView32 unavailable".into());
     } else {
-        diag_lines.push("mask_skipped: hide_monitor_icons=false on all bars".into());
+        // Ensure any legacy SetWindowRgn cutout or stale parked backup is cleanly restored.
+        let _ = icon_manager.restore_main_monitor_icons();
+        diag_lines.extend(icon_manager.last_diagnostics().iter().cloned());
+        diag_lines.push("offscreen_park_skipped: hide_monitor_icons=false on all bars".into());
     }
     diag_lines.push(format!(
-        "legacy_backup_exists={} path={}",
+        "icon_backup_exists={} path={}",
         backup_path.exists(),
         backup_path.display()
     ));

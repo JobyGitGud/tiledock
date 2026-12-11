@@ -1,17 +1,25 @@
 //! Monitor enumeration, DPI awareness, `Progman`/`WorkerW` desktop host lookup, and reversible
-//! per-icon categorized `SysListView32` masking via `SetWindowRgn` (`RGN_DIFF`) — zero icon or
-//! file moves, leaving empty wallpaper 100% interactive (rubber-band selection marquee & newly
-//! dragged shortcuts remain fully visible) and non-target monitors 100% untouched.
-//!
-//! Owned by Builder 4 (`win-host-v3`).
+//! Zero-Ghost Off-Screen Icon Parking for categorized Windows Desktop `SysListView32` icons:
+//! - ZERO `SetWindowRgn` cutouts (eliminates all desktop marquee ghost boxes forever!).
+//! - Clears `LVS_EX_SNAPTOGRID` in-memory ONLY (never touches registry `FFlags`).
+//! - Persists exact original `(name, lv_x, lv_y)` + `had_snap_to_grid` atomically before parking
+//!   ONLY categorized icons on target monitors to `(orig_lv_x, stash_y)` strictly above every
+//!   connected monitor.
+//! - Leaves uncategorized target-monitor icons and all non-target monitors (`DISPLAY2`/`DISPLAY3`)
+//!   100% untouched & visible.
+//! - Cleanly restores exact original positions FIRST, THEN restores `LVS_EX_SNAPTOGRID` on exit,
+//!   toggle, `--restore-icons`, panic/SEH crash, `Drop`, or Guardian recovery.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::ffi::{c_void, OsString};
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use windows::core::{w, PCWSTR, PWSTR};
@@ -19,10 +27,9 @@ use windows::Win32::Foundation::{
     CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, TRUE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
-    GetWindowRgn, InvalidateRect, RedrawWindow, SetWindowRgn, COMPLEXREGION, HDC, HMONITOR, HRGN,
-    MONITORINFOEXW, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_DIFF, RGN_ERROR,
-    SIMPLEREGION,
+    ClientToScreen, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW,
+    GetWindowRgn, InvalidateRect, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN, MONITORINFOEXW,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RGN_ERROR,
 };
 use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::Memory::{
@@ -32,31 +39,47 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::Controls::{
-    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMPOSITION, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
-    LVM_SETITEMPOSITION32, LVS_AUTOARRANGE,
+    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMPOSITION, LVM_GETITEMTEXTW, LVM_SETITEMPOSITION32,
+    LVS_AUTOARRANGE,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClientRect, GetWindowLongW, GetWindowRect,
+    EnumWindows, FindWindowExW, FindWindowW, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, SendMessageTimeoutW, GWL_STYLE, MONITORINFOF_PRIMARY,
     SMTO_ABORTIFHUNG, SMTO_NORMAL,
 };
 
 use crate::config;
-use crate::types::{AppError, AppResult, DesktopIconBackup, DesktopIconPos, MonitorInfo, ScreenRect};
+use crate::types::{
+    AppError, AppResult, DesktopIconBackup, DesktopIconPos, MonitorInfo, ScreenRect,
+};
 
 /// Maximum UTF-16 code units read per desktop icon label.
 const MAX_ICON_TEXT_LEN: usize = 260;
 
-/// Win32 `LVIR_BOUNDS` (0): full bounding rectangle of an icon + label in `LVM_GETITEMRECT`.
-const LVIR_BOUNDS_CODE: i32 = 0;
-
 /// Timeout in milliseconds for cross-process `SendMessageTimeoutW` calls into Explorer's `SysListView32`.
 /// Guarantees an unresponsive Explorer window can NEVER freeze TileDock.
 pub const LISTVIEW_MSG_TIMEOUT_MS: u32 = 150;
+
+/// Win32 ListView extended style bit for "Align icons to grid" (`LVS_EX_SNAPTOGRID`).
+pub const LVS_EX_SNAPTOGRID: usize = 0x0008_0000;
+
+/// Win32 `LVM_GETEXTENDEDLISTVIEWSTYLE` message.
+pub const LVM_GETEXTENDEDLISTVIEWSTYLE: u32 = 0x1037;
+
+/// Win32 `LVM_SETEXTENDEDLISTVIEWSTYLE` message.
+pub const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036;
+
+/// Vertical margin (in pixels) strictly above the top of all connected monitors used to park icons.
+pub const STASH_Y_MARGIN_PX: i32 = 2000;
+
+/// Tolerance window below `stash_y` (`lv_y <= stash_y + 200`) used to identify parked icons.
+pub const STASH_Y_TOLERANCE_PX: i32 = 200;
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Enables Per-Monitor V2 DPI awareness for the current process.
 /// Safe to call multiple times or in headless/isolated sessions (errors are ignored).
@@ -260,11 +283,9 @@ pub fn find_desktop_defview_hwnd() -> Option<isize> {
     find_desktop_host_and_defview().map(|(_, defview)| defview.0 as isize)
 }
 
-/// Locates Explorer's desktop `SysListView32` under `SHELLDLL_DefView`.
-pub fn find_desktop_listview_hwnd() -> Option<isize> {
-    let (_, defview) = find_desktop_host_and_defview()?;
+fn find_listview_under_defview(defview: HWND) -> Option<HWND> {
     unsafe {
-        let lv = FindWindowExW(
+        FindWindowExW(
             defview,
             HWND::default(),
             w!("SysListView32"),
@@ -276,40 +297,67 @@ pub fn find_desktop_listview_hwnd() -> Option<isize> {
             FindWindowExW(defview, HWND::default(), w!("SysListView32"), PCWSTR::null())
                 .ok()
                 .filter(|h| !h.0.is_null())
-        })?;
-        Some(lv.0 as isize)
+        })
     }
 }
 
-/// Minimal, allocation-free emergency restoration of Explorer's desktop `SysListView32` window
-/// region (`SetWindowRgn(lv_hwnd, NULL, true)` + `InvalidateRect`).
+/// Locates Explorer's desktop `SysListView32` under `SHELLDLL_DefView`.
+pub fn find_desktop_listview_hwnd() -> Option<isize> {
+    let (_, defview) = find_desktop_host_and_defview()?;
+    find_listview_under_defview(defview).map(|lv| lv.0 as isize)
+}
+
+/// Clears any legacy custom `SetWindowRgn` on `SysListView32` (returns `true` if a region was present
+/// and cleared). Never creates a cutout region.
+fn clear_legacy_listview_rgn(lv_hwnd: HWND) -> bool {
+    unsafe {
+        let probe_rgn = CreateRectRgn(0, 0, 0, 0);
+        if probe_rgn.is_invalid() {
+            let _ = SetWindowRgn(lv_hwnd, HRGN::default(), true);
+            return true;
+        }
+        let rgn_type = GetWindowRgn(lv_hwnd, probe_rgn);
+        let _ = DeleteObject(probe_rgn);
+        if rgn_type != RGN_ERROR {
+            let _ = SetWindowRgn(lv_hwnd, HRGN::default(), true);
+            return true;
+        }
+        false
+    }
+}
+
+/// Emergency restoration of Explorer's desktop `SysListView32`:
+/// 1. Immediately clears any legacy `SetWindowRgn(lv_hwnd, NULL, true)` + invalidates (allocation-free).
+/// 2. Inside `catch_unwind`, loads `%APPDATA%\TileDock\icon_positions_backup.json` (if present),
+///    restores every off-screen parked icon back to its exact original `(orig_lv_x, orig_lv_y)` FIRST,
+///    THEN restores `LVS_EX_SNAPTOGRID` if `had_snap_to_grid == true`, deletes the backup file, and
+///    repaints `SysListView32`.
+///
 /// Safe to invoke from `std::panic::set_hook`, Win32 `SetUnhandledExceptionFilter`, `Drop`,
 /// and the Guardian supervisor whenever a worker terminates unexpectedly.
 pub fn emergency_restore_listview_rgn() {
     let Some((host, defview)) = find_desktop_host_and_defview() else {
         return;
     };
+    let Some(lv_hwnd) = find_listview_under_defview(defview) else {
+        return;
+    };
+
     unsafe {
-        let lv = FindWindowExW(
-            defview,
-            HWND::default(),
-            w!("SysListView32"),
-            w!("FolderView"),
-        )
-        .ok()
-        .filter(|h| !h.0.is_null())
-        .or_else(|| {
-            FindWindowExW(defview, HWND::default(), w!("SysListView32"), PCWSTR::null())
-                .ok()
-                .filter(|h| !h.0.is_null())
-        });
-        if let Some(lv_hwnd) = lv {
-            let _ = SetWindowRgn(lv_hwnd, HRGN::default(), true);
-            let _ = InvalidateRect(lv_hwnd, None, true);
-            let _ = InvalidateRect(defview, None, true);
-            let _ = InvalidateRect(host, None, true);
-        }
+        let _ = SetWindowRgn(lv_hwnd, HRGN::default(), true);
+        let _ = InvalidateRect(lv_hwnd, None, true);
+        let _ = InvalidateRect(defview, None, true);
+        let _ = InvalidateRect(host, None, true);
     }
+
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(backup_path) = config::icon_backup_path() {
+            if backup_path.exists() {
+                let mut _diag = Vec::new();
+                let _ = restore_backup_on_listview(host, defview, lv_hwnd, &backup_path, &mut _diag);
+            }
+        }
+    }));
 }
 
 /// Non-blocking cross-process message send into Explorer's `SysListView32` using
@@ -346,8 +394,28 @@ pub fn send_listview_message_timeout(
     Ok(result)
 }
 
-/// Single enumerated desktop icon with ListView-client position, virtual-screen position, and
-/// client-relative bounding rect (`LVM_GETITEMRECT` with `LVIR_BOUNDS`).
+fn get_listview_ex_style(lv_hwnd: HWND) -> AppResult<usize> {
+    send_listview_message_timeout(
+        lv_hwnd,
+        LVM_GETEXTENDEDLISTVIEWSTYLE,
+        WPARAM(0),
+        LPARAM(0),
+        LISTVIEW_MSG_TIMEOUT_MS,
+    )
+}
+
+fn set_listview_snap_to_grid(lv_hwnd: HWND, enabled: bool) -> AppResult<usize> {
+    let val = if enabled { LVS_EX_SNAPTOGRID } else { 0 };
+    send_listview_message_timeout(
+        lv_hwnd,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        WPARAM(LVS_EX_SNAPTOGRID),
+        LPARAM(val as isize),
+        LISTVIEW_MSG_TIMEOUT_MS,
+    )
+}
+
+/// Single enumerated desktop icon with ListView-client position and virtual-screen position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumeratedDesktopIcon {
     pub index: usize,
@@ -356,7 +424,6 @@ pub struct EnumeratedDesktopIcon {
     pub lv_y: i32,
     pub screen_x: i32,
     pub screen_y: i32,
-    pub bounds_lv: ScreenRect,
 }
 
 /// Pure predicate: checks whether a desktop icon's display label matches any normalized entry
@@ -386,128 +453,23 @@ pub fn icon_matches_categorized_names(
     false
 }
 
-/// Computed per-icon cutout geometry for `SetWindowRgn` (`RGN_DIFF`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CategorizedMaskPlan {
-    /// Full `SysListView32` window-relative bounds `(0, 0, lv_w, lv_h)`.
-    pub lv_local: ScreenRect,
-    /// Window-relative bounding rects of ONLY categorized icons sitting on target `monitors`.
-    pub cutout_rects: Vec<ScreenRect>,
-    /// Number of categorized desktop icons matched and masked on target `monitors`.
-    pub matched_count: usize,
-    /// Number of uncategorized desktop icons left 100% visible on target `monitors`.
-    pub uncategorized_visible_count: usize,
-    /// Sample display names of visible uncategorized icons (for diagnostics).
-    pub visible_sample_names: Vec<String>,
+/// Computes the ListView-client Y coordinate (`stash_y = min_all_monitors_top_lv - 2000`) used to
+/// park categorized desktop icons strictly above every connected monitor in virtual space, even in
+/// multi-row monitor arrangements.
+pub fn compute_stash_y_lv(all_monitors: &[MonitorInfo], lv_client_origin_screen: (i32, i32)) -> i32 {
+    let min_top_lv = all_monitors
+        .iter()
+        .map(|m| m.bounds.top - lv_client_origin_screen.1)
+        .min()
+        .unwrap_or(0)
+        .min(0);
+    min_top_lv - STASH_Y_MARGIN_PX
 }
 
-/// Pure geometry planner computing per-icon `SysListView32` window-relative cutout rects.
-///
-/// - STRICTLY filters to icons whose `(screen_x, screen_y)` lies inside one of `monitors`
-///   (non-target monitors such as far-left `DISPLAY3` are NEVER touched).
-/// - STRICTLY selects only icons matching `categorized_names` so empty wallpaper and newly
-///   dragged uncategorized shortcuts remain 100% visible & interactive.
-/// - Clamps every cutout rect to both `lv_local` and its owning monitor's window-relative bounds.
-pub fn compute_categorized_icon_cutouts(
-    icons: &[EnumeratedDesktopIcon],
-    lv_window_screen: ScreenRect,
-    lv_client_origin_screen: (i32, i32),
-    monitors: &[MonitorInfo],
-    categorized_names: &HashSet<String>,
-) -> CategorizedMaskPlan {
-    let lv_w = lv_window_screen.width();
-    let lv_h = lv_window_screen.height();
-    let lv_local = ScreenRect::new(0, 0, lv_w, lv_h);
-
-    if lv_w <= 0 || lv_h <= 0 || monitors.is_empty() {
-        return CategorizedMaskPlan {
-            lv_local,
-            cutout_rects: Vec::new(),
-            matched_count: 0,
-            uncategorized_visible_count: 0,
-            visible_sample_names: Vec::new(),
-        };
-    }
-
-    let client_to_win_x = lv_client_origin_screen.0 - lv_window_screen.left;
-    let client_to_win_y = lv_client_origin_screen.1 - lv_window_screen.top;
-
-    let mut cutout_rects = Vec::new();
-    let mut matched_count = 0usize;
-    let mut uncategorized_visible_count = 0usize;
-    let mut visible_sample_names = Vec::new();
-
-    for icon in icons {
-        let Some(target_mon) = monitors
-            .iter()
-            .find(|m| m.bounds.contains(icon.screen_x, icon.screen_y))
-        else {
-            continue;
-        };
-
-        if icon_matches_categorized_names(&icon.name, categorized_names) {
-            let mon_min_x = (target_mon.bounds.left - lv_window_screen.left).clamp(0, lv_w);
-            let mon_min_y = (target_mon.bounds.top - lv_window_screen.top).clamp(0, lv_h);
-            let mon_max_x = (target_mon.bounds.right - lv_window_screen.left).clamp(0, lv_w);
-            let mon_max_y = (target_mon.bounds.bottom - lv_window_screen.top).clamp(0, lv_h);
-            if mon_max_x <= mon_min_x || mon_max_y <= mon_min_y {
-                continue;
-            }
-
-            let left = (icon.bounds_lv.left + client_to_win_x).clamp(mon_min_x, mon_max_x);
-            let top = (icon.bounds_lv.top + client_to_win_y).clamp(mon_min_y, mon_max_y);
-            let right = (icon.bounds_lv.right + client_to_win_x).clamp(mon_min_x, mon_max_x);
-            let bottom = (icon.bounds_lv.bottom + client_to_win_y).clamp(mon_min_y, mon_max_y);
-
-            if right > left && bottom > top {
-                cutout_rects.push(ScreenRect::new(left, top, right, bottom));
-                matched_count += 1;
-            }
-        } else {
-            uncategorized_visible_count += 1;
-            if visible_sample_names.len() < 12 {
-                visible_sample_names.push(icon.name.clone());
-            }
-        }
-    }
-
-    CategorizedMaskPlan {
-        lv_local,
-        cutout_rects,
-        matched_count,
-        uncategorized_visible_count,
-        visible_sample_names,
-    }
-}
-
-/// Pure predicate: returns `true` if a `SysListView32`-local coordinate `(x, y)` remains active
-/// (visible & receiving mouse rubber-band marquee / right-click) after subtracting all `cutouts`.
-pub fn is_point_visible_after_cutouts(
-    x: i32,
-    y: i32,
-    lv_local: ScreenRect,
-    cutouts: &[ScreenRect],
-) -> bool {
-    lv_local.contains(x, y) && !cutouts.iter().any(|c| c.contains(x, y))
-}
-
-/// Pure geometry helper computing the `SysListView32` window-relative bounds and primary-monitor
-/// rectangle.
-pub fn compute_primary_exclusion_rect(
-    lv_window_screen: ScreenRect,
-    primary_bounds: ScreenRect,
-) -> (ScreenRect, ScreenRect) {
-    let lv_w = lv_window_screen.width();
-    let lv_h = lv_window_screen.height();
-    let lv_local = ScreenRect::new(0, 0, lv_w, lv_h);
-
-    let excl_left = (primary_bounds.left - lv_window_screen.left).clamp(0, lv_w);
-    let excl_top = (primary_bounds.top - lv_window_screen.top).clamp(0, lv_h);
-    let excl_right = (primary_bounds.right - lv_window_screen.left).clamp(0, lv_w);
-    let excl_bottom = (primary_bounds.bottom - lv_window_screen.top).clamp(0, lv_h);
-
-    let primary_local = ScreenRect::new(excl_left, excl_top, excl_right, excl_bottom);
-    (lv_local, primary_local)
+/// Returns `true` if a ListView-client Y coordinate is in the off-screen parking band
+/// (`lv_y <= stash_y + 200`).
+pub fn is_parked_lv_y(lv_y: i32, stash_y: i32) -> bool {
+    lv_y <= stash_y + STASH_Y_TOLERANCE_PX
 }
 
 /// Pure predicate: returns `true` ONLY when `(screen_x, screen_y)` falls strictly inside `primary_bounds`.
@@ -527,31 +489,349 @@ pub fn filter_primary_monitor_icons(
         .collect()
 }
 
-/// Pure predicate for legacy backup restoration: returns `true` ONLY for icons on or stashed off
-/// `main_monitor`. Strictly rejects icons on far-left (`x < main_monitor.left`) or right monitors.
-pub fn is_restore_candidate(icon: &EnumeratedDesktopIcon, main_monitor: ScreenRect) -> bool {
-    let in_primary_x = icon.screen_x >= main_monitor.left && icon.screen_x < main_monitor.right;
-    let is_stashed_offscreen = in_primary_x
-        && (icon.screen_y >= main_monitor.bottom + 100 || icon.screen_y <= main_monitor.top - 100);
-    let is_on_primary = main_monitor.contains(icon.screen_x, icon.screen_y);
-    is_stashed_offscreen || is_on_primary
+/// A planned off-screen parking move for a single categorized desktop icon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkMove {
+    pub index: usize,
+    pub orig_lv_x: i32,
+    pub orig_lv_y: i32,
+    pub target_lv_x: i32,
+    pub target_lv_y: i32,
 }
 
-/// Pure matcher for legacy backup restoration: maps backed-up primary-monitor icons to current
-/// ListView indices while strictly excluding non-primary monitors even on name collision.
+/// Pure incremental sync plan for Zero-Ghost Off-Screen Icon Parking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffscreenParkPlan {
+    /// Updated full list of backed-up original positions for every icon that should remain parked.
+    pub next_backup_icons: Vec<DesktopIconPos>,
+    /// Icons to move to `(orig_lv_x, stash_y)` (either newly categorized or re-parked after snap).
+    pub to_park: Vec<ParkMove>,
+    /// Previously parked icons to restore immediately to `(orig_lv_x, orig_lv_y)` because they were
+    /// removed from categories or their monitor is no longer a target monitor.
+    pub to_restore: Vec<(usize, i32, i32)>,
+    /// Count of categorized icons already parked off-screen at `stash_y` (zero move needed).
+    pub already_parked_count: usize,
+    /// Count of uncategorized desktop icons left 100% visible on target monitors.
+    pub uncategorized_visible_count: usize,
+    /// Count of icons on non-target monitors (e.g. `DISPLAY2`/`DISPLAY3`) left 100% untouched.
+    pub non_target_monitor_count: usize,
+    /// Sample names of visible uncategorized icons on target monitors (for diagnostics).
+    pub visible_sample_names: Vec<String>,
+}
+
+impl OffscreenParkPlan {
+    /// Total categorized icons parked (already parked + newly parked in this sync).
+    pub fn total_parked_count(&self) -> usize {
+        self.next_backup_icons.len()
+    }
+}
+
+fn find_matching_parked_backup_idx(
+    icon: &EnumeratedDesktopIcon,
+    existing: &[DesktopIconPos],
+    used: &HashSet<usize>,
+) -> Option<usize> {
+    // 1. Exact name + exact/near lv_x (disambiguates duplicate names like two "Bambu Studio" icons!)
+    if let Some((idx, _)) = existing
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| !used.contains(i) && s.name == icon.name && (s.lv_x - icon.lv_x).abs() <= 4)
+        .min_by_key(|(_, s)| (s.lv_x - icon.lv_x).abs())
+    {
+        return Some(idx);
+    }
+    // 2. Case-insensitive name + exact/near lv_x
+    if let Some((idx, _)) = existing
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            !used.contains(i)
+                && s.name.eq_ignore_ascii_case(&icon.name)
+                && (s.lv_x - icon.lv_x).abs() <= 4
+        })
+        .min_by_key(|(_, s)| (s.lv_x - icon.lv_x).abs())
+    {
+        return Some(idx);
+    }
+    // 3. Exact name + closest lv_x
+    if let Some((idx, _)) = existing
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| !used.contains(i) && s.name == icon.name)
+        .min_by_key(|(_, s)| (s.lv_x - icon.lv_x).abs())
+    {
+        return Some(idx);
+    }
+    // 4. Case-insensitive name + closest lv_x
+    existing
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| !used.contains(i) && s.name.eq_ignore_ascii_case(&icon.name))
+        .min_by_key(|(_, s)| (s.lv_x - icon.lv_x).abs())
+        .map(|(idx, _)| idx)
+}
+
+fn find_matching_original_backup_idx(
+    icon: &EnumeratedDesktopIcon,
+    existing: &[DesktopIconPos],
+    used: &HashSet<usize>,
+    target_monitors: &[MonitorInfo],
+    origin: (i32, i32),
+    stash_y: i32,
+) -> Option<usize> {
+    let is_valid_original = |s: &DesktopIconPos| {
+        if is_parked_lv_y(s.lv_y, stash_y) {
+            return false;
+        }
+        let sx = s.lv_x + origin.0;
+        let sy = s.lv_y + origin.1;
+        target_monitors.iter().any(|m| m.bounds.contains(sx, sy))
+    };
+
+    // Prefer exact name & closest original coords
+    if let Some((idx, _)) = existing
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| !used.contains(i) && s.name == icon.name && is_valid_original(s))
+        .min_by_key(|(_, s)| (s.lv_x - icon.lv_x).abs() + (s.lv_y - icon.lv_y).abs())
+    {
+        return Some(idx);
+    }
+    // Fallback to case-insensitive name & closest original coords
+    existing
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            !used.contains(i) && s.name.eq_ignore_ascii_case(&icon.name) && is_valid_original(s)
+        })
+        .min_by_key(|(_, s)| (s.lv_x - icon.lv_x).abs() + (s.lv_y - icon.lv_y).abs())
+        .map(|(idx, _)| idx)
+}
+
+/// Pure incremental planner for Zero-Ghost Off-Screen Icon Parking:
+/// - Pass 1 (currently parked off-screen icons, `lv_y <= stash_y + 200`):
+///   - Matches against `existing_backup` (never overwrites original coords with `stash_y`!).
+///   - Still categorized & original monitor in `target_monitors`: keeps parked & preserves original coords.
+///   - Uncategorized or monitor removed from `target_monitors`: schedules restore to `(orig_lv_x, orig_lv_y)`
+///     and removes from backup!
+/// - Pass 2 (visible on-screen icons, `lv_y > stash_y + 200`):
+///   - Strictly ignores icons outside `target_monitors` (`DISPLAY2`/`DISPLAY3` NEVER touched!).
+///   - Categorized icons on `target_monitors`: preserves original coords if already backed up (e.g. after
+///     Explorer restart / grid snap) or records current `(lv_x, lv_y)`, and schedules park at `(orig_lv_x, stash_y)`.
+///   - Uncategorized icons on `target_monitors`: left 100% visible & untouched.
+pub fn plan_offscreen_park_sync(
+    current_icons: &[EnumeratedDesktopIcon],
+    existing_backup: Option<&DesktopIconBackup>,
+    target_monitors: &[MonitorInfo],
+    categorized_names: &HashSet<String>,
+    lv_client_origin_screen: (i32, i32),
+    stash_y: i32,
+) -> OffscreenParkPlan {
+    let existing_list: &[DesktopIconPos] = existing_backup
+        .map(|b| b.icons.as_slice())
+        .unwrap_or(&[]);
+    let mut used_backup: HashSet<usize> = HashSet::new();
+
+    let mut next_backup_icons = Vec::new();
+    let mut to_park = Vec::new();
+    let mut to_restore = Vec::new();
+    let mut already_parked_count = 0usize;
+    let mut uncategorized_visible_count = 0usize;
+    let mut non_target_monitor_count = 0usize;
+    let mut visible_sample_names = Vec::new();
+
+    // Pass 1: Icons already parked off-screen (`lv_y <= stash_y + 200`).
+    for icon in current_icons {
+        if !is_parked_lv_y(icon.lv_y, stash_y) {
+            continue;
+        }
+        let Some(bak_idx) = find_matching_parked_backup_idx(icon, existing_list, &used_backup)
+        else {
+            continue;
+        };
+        used_backup.insert(bak_idx);
+        let saved = &existing_list[bak_idx];
+
+        let orig_screen_x = saved.lv_x + lv_client_origin_screen.0;
+        let orig_screen_y = saved.lv_y + lv_client_origin_screen.1;
+        let orig_on_target = target_monitors
+            .iter()
+            .any(|m| m.bounds.contains(orig_screen_x, orig_screen_y));
+
+        if orig_on_target && icon_matches_categorized_names(&icon.name, categorized_names) {
+            next_backup_icons.push(saved.clone());
+            already_parked_count += 1;
+        } else {
+            to_restore.push((icon.index, saved.lv_x, saved.lv_y));
+        }
+    }
+
+    // Pass 2: Visible on-screen icons (`lv_y > stash_y + 200`).
+    for icon in current_icons {
+        if is_parked_lv_y(icon.lv_y, stash_y) {
+            continue;
+        }
+        let on_target = target_monitors
+            .iter()
+            .any(|m| m.bounds.contains(icon.screen_x, icon.screen_y));
+        if !on_target {
+            non_target_monitor_count += 1;
+            continue;
+        }
+
+        if icon_matches_categorized_names(&icon.name, categorized_names) {
+            // Preserve existing original backup coords if Explorer snapped a parked icon back on-screen;
+            // NEVER overwrite original coords with a stashed Y coordinate.
+            let saved = if let Some(bak_idx) = find_matching_original_backup_idx(
+                icon,
+                existing_list,
+                &used_backup,
+                target_monitors,
+                lv_client_origin_screen,
+                stash_y,
+            ) {
+                used_backup.insert(bak_idx);
+                existing_list[bak_idx].clone()
+            } else {
+                DesktopIconPos {
+                    name: icon.name.clone(),
+                    lv_x: icon.lv_x,
+                    lv_y: icon.lv_y,
+                }
+            };
+
+            let target_x = saved.lv_x;
+            let orig_x = saved.lv_x;
+            let orig_y = saved.lv_y;
+            next_backup_icons.push(saved);
+            to_park.push(ParkMove {
+                index: icon.index,
+                orig_lv_x: orig_x,
+                orig_lv_y: orig_y,
+                target_lv_x: target_x,
+                target_lv_y: stash_y,
+            });
+        } else {
+            uncategorized_visible_count += 1;
+            if visible_sample_names.len() < 12 {
+                visible_sample_names.push(icon.name.clone());
+            }
+        }
+    }
+
+    OffscreenParkPlan {
+        next_backup_icons,
+        to_park,
+        to_restore,
+        already_parked_count,
+        uncategorized_visible_count,
+        non_target_monitor_count,
+        visible_sample_names,
+    }
+}
+
+/// Pure predicate: returns `true` ONLY when `icon` is currently parked off-screen (either in the
+/// `lv_y <= stash_y + 200` off-screen band, or outside every connected monitor vertically in a
+/// legacy stash band). Strictly rejects every visible icon on `DISPLAY1`, `DISPLAY2`, or `DISPLAY3`.
+pub fn is_icon_parked_offscreen(
+    icon: &EnumeratedDesktopIcon,
+    all_monitors: &[MonitorInfo],
+    stash_y: i32,
+) -> bool {
+    if is_parked_lv_y(icon.lv_y, stash_y) {
+        return true;
+    }
+    if all_monitors
+        .iter()
+        .any(|m| m.bounds.contains(icon.screen_x, icon.screen_y))
+    {
+        return false;
+    }
+    let min_top = all_monitors.iter().map(|m| m.bounds.top).min().unwrap_or(0);
+    let max_bottom = all_monitors
+        .iter()
+        .map(|m| m.bounds.bottom)
+        .max()
+        .unwrap_or(1080);
+    icon.screen_y <= min_top - 100 || icon.screen_y >= max_bottom + 100
+}
+
+/// Pure matcher for off-screen restore: matches ONLY icons currently parked off-screen (strictly
+/// excluding every visible icon on `DISPLAY3`, `DISPLAY2`, and `DISPLAY1`, even on name collision!).
+/// Prefers exact `(name, lv_x)` matches so duplicate-name icons restore to their exact original slots.
+pub fn match_parked_restore_candidates(
+    saved_icons: &[DesktopIconPos],
+    current_icons: &[EnumeratedDesktopIcon],
+    all_monitors: &[MonitorInfo],
+    stash_y: i32,
+) -> Vec<(usize, i32, i32)> {
+    let parked_candidates: Vec<&EnumeratedDesktopIcon> = current_icons
+        .iter()
+        .filter(|ic| is_icon_parked_offscreen(ic, all_monitors, stash_y))
+        .collect();
+
+    let mut used_indices: HashSet<usize> = HashSet::new();
+    let mut matches = Vec::new();
+
+    for saved in saved_icons {
+        let matched = parked_candidates
+            .iter()
+            .filter(|ic| {
+                !used_indices.contains(&ic.index)
+                    && ic.name == saved.name
+                    && (ic.lv_x - saved.lv_x).abs() <= 4
+            })
+            .min_by_key(|ic| (ic.lv_x - saved.lv_x).abs())
+            .or_else(|| {
+                parked_candidates
+                    .iter()
+                    .filter(|ic| {
+                        !used_indices.contains(&ic.index)
+                            && ic.name.eq_ignore_ascii_case(&saved.name)
+                            && (ic.lv_x - saved.lv_x).abs() <= 4
+                    })
+                    .min_by_key(|ic| (ic.lv_x - saved.lv_x).abs())
+            })
+            .or_else(|| {
+                parked_candidates
+                    .iter()
+                    .filter(|ic| !used_indices.contains(&ic.index) && ic.name == saved.name)
+                    .min_by_key(|ic| (ic.lv_x - saved.lv_x).abs())
+            })
+            .or_else(|| {
+                parked_candidates
+                    .iter()
+                    .filter(|ic| {
+                        !used_indices.contains(&ic.index)
+                            && ic.name.eq_ignore_ascii_case(&saved.name)
+                    })
+                    .min_by_key(|ic| (ic.lv_x - saved.lv_x).abs())
+            });
+
+        if let Some(icon) = matched {
+            used_indices.insert(icon.index);
+            matches.push((icon.index, saved.lv_x, saved.lv_y));
+        }
+    }
+
+    matches
+}
+
+/// Pure predicate for single-monitor off-screen restore: returns `true` ONLY for icons stashed
+/// off-screen in `main_monitor`'s X band. Strictly rejects icons on `DISPLAY3`/`DISPLAY2` or visible icons.
+pub fn is_restore_candidate(icon: &EnumeratedDesktopIcon, main_monitor: ScreenRect) -> bool {
+    let in_primary_x = icon.screen_x >= main_monitor.left && icon.screen_x < main_monitor.right;
+    in_primary_x
+        && (icon.screen_y >= main_monitor.bottom + 100 || icon.screen_y <= main_monitor.top - 100)
+}
+
+/// Pure matcher for main-monitor off-screen restore (strictly excludes non-primary monitors and
+/// visible icons even on name collision).
 pub fn match_restore_candidates(
     saved_icons: &[DesktopIconPos],
     current_icons: &[EnumeratedDesktopIcon],
     main_monitor: ScreenRect,
 ) -> Vec<(usize, i32, i32)> {
-    let in_primary_x = |ic: &EnumeratedDesktopIcon| {
-        ic.screen_x >= main_monitor.left && ic.screen_x < main_monitor.right
-    };
-    let is_stashed_offscreen = |ic: &EnumeratedDesktopIcon| {
-        in_primary_x(ic)
-            && (ic.screen_y >= main_monitor.bottom + 100 || ic.screen_y <= main_monitor.top - 100)
-    };
-
     let candidates: Vec<&EnumeratedDesktopIcon> = current_icons
         .iter()
         .filter(|ic| is_restore_candidate(ic, main_monitor))
@@ -563,25 +843,26 @@ pub fn match_restore_candidates(
     for saved in saved_icons {
         let matched = candidates
             .iter()
-            .find(|ic| {
-                !used_indices.contains(&ic.index) && is_stashed_offscreen(ic) && ic.name == saved.name
+            .filter(|ic| {
+                !used_indices.contains(&ic.index)
+                    && ic.name == saved.name
+                    && (ic.lv_x - saved.lv_x).abs() <= 4
             })
+            .min_by_key(|ic| (ic.lv_x - saved.lv_x).abs())
             .or_else(|| {
-                candidates.iter().find(|ic| {
-                    !used_indices.contains(&ic.index)
-                        && is_stashed_offscreen(ic)
-                        && ic.name.eq_ignore_ascii_case(&saved.name)
-                })
+                candidates
+                    .iter()
+                    .filter(|ic| !used_indices.contains(&ic.index) && ic.name == saved.name)
+                    .min_by_key(|ic| (ic.lv_x - saved.lv_x).abs())
             })
             .or_else(|| {
                 candidates
                     .iter()
-                    .find(|ic| !used_indices.contains(&ic.index) && ic.name == saved.name)
-            })
-            .or_else(|| {
-                candidates.iter().find(|ic| {
-                    !used_indices.contains(&ic.index) && ic.name.eq_ignore_ascii_case(&saved.name)
-                })
+                    .filter(|ic| {
+                        !used_indices.contains(&ic.index)
+                            && ic.name.eq_ignore_ascii_case(&saved.name)
+                    })
+                    .min_by_key(|ic| (ic.lv_x - saved.lv_x).abs())
             });
 
         if let Some(icon) = matched {
@@ -591,6 +872,32 @@ pub fn match_restore_candidates(
     }
 
     matches
+}
+
+/// Executes the strictly ordered restore sequence:
+/// 1. Moves every matched icon back to its exact original `(orig_lv_x, orig_lv_y)` FIRST (while
+///    `LVS_EX_SNAPTOGRID` is still disabled so Explorer never snaps/bumps icons prematurely).
+/// 2. ONLY AFTER all positions are restored, re-enables `LVS_EX_SNAPTOGRID` if `had_snap_to_grid`.
+pub fn execute_restore_sequence<FM, FS>(
+    matches: &[(usize, i32, i32)],
+    had_snap_to_grid: bool,
+    mut move_icon: FM,
+    mut restore_snap_to_grid: FS,
+) -> usize
+where
+    FM: FnMut(usize, i32, i32) -> bool,
+    FS: FnMut(),
+{
+    let mut restored = 0usize;
+    for &(index, lv_x, lv_y) in matches {
+        if move_icon(index, lv_x, lv_y) {
+            restored += 1;
+        }
+    }
+    if had_snap_to_grid {
+        restore_snap_to_grid();
+    }
+    restored
 }
 
 /// RAII guard for a Win32 process handle.
@@ -694,60 +1001,6 @@ fn read_icon_position(
     }
     .map_err(|e| AppError::Win32(format!("ReadProcessMemory(POINT) failed: {e}")))?;
     Ok((pt.x, pt.y))
-}
-
-fn read_icon_rect(
-    lv_hwnd: HWND,
-    hproc: HANDLE,
-    remote_rect: *mut c_void,
-    index: usize,
-) -> AppResult<ScreenRect> {
-    // Win32 LVM_GETITEMRECT contract: caller sets RECT.left = LVIR_BOUNDS (0) before sending.
-    let req = RECT {
-        left: LVIR_BOUNDS_CODE,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let mut written = 0usize;
-    unsafe {
-        WriteProcessMemory(
-            hproc,
-            remote_rect,
-            (&req as *const RECT).cast(),
-            std::mem::size_of::<RECT>(),
-            Some(&mut written),
-        )
-    }
-    .map_err(|e| AppError::Win32(format!("WriteProcessMemory(RECT) failed: {e}")))?;
-
-    let ok = send_listview_message_timeout(
-        lv_hwnd,
-        LVM_GETITEMRECT,
-        WPARAM(index),
-        LPARAM(remote_rect as isize),
-        LISTVIEW_MSG_TIMEOUT_MS,
-    )?;
-    if ok == 0 {
-        return Err(AppError::Win32(format!(
-            "LVM_GETITEMRECT failed for icon index {index}"
-        )));
-    }
-
-    let mut out = RECT::default();
-    let mut read_bytes = 0usize;
-    unsafe {
-        ReadProcessMemory(
-            hproc,
-            remote_rect,
-            (&mut out as *mut RECT).cast(),
-            std::mem::size_of::<RECT>(),
-            Some(&mut read_bytes),
-        )
-    }
-    .map_err(|e| AppError::Win32(format!("ReadProcessMemory(RECT) failed: {e}")))?;
-
-    Ok(ScreenRect::new(out.left, out.top, out.right, out.bottom))
 }
 
 fn write_icon_position(
@@ -861,13 +1114,12 @@ fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIco
 
     let hproc = open_listview_process(lv_hwnd)?;
     let pt_buf = RemoteBuffer::alloc(hproc.0, std::mem::size_of::<POINT>())?;
-    let rect_buf = RemoteBuffer::alloc(hproc.0, std::mem::size_of::<RECT>())?;
     let text_region_size = ((std::mem::size_of::<LVITEMW>() + 7) & !7)
         + MAX_ICON_TEXT_LEN * std::mem::size_of::<u16>()
         + 16;
     let text_buf = RemoteBuffer::alloc(hproc.0, text_region_size)?;
 
-    let count = (count as usize).min(8192);
+    let count = count.min(8192);
     let mut items = Vec::with_capacity(count);
     for idx in 0..count {
         // Desktop icons can be added/removed concurrently by Explorer during enumeration;
@@ -875,8 +1127,6 @@ fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIco
         let Ok((lv_x, lv_y)) = read_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, idx) else {
             continue;
         };
-        let bounds_lv = read_icon_rect(lv_hwnd, hproc.0, rect_buf.ptr, idx)
-            .unwrap_or_else(|_| ScreenRect::new(lv_x - 24, lv_y - 4, lv_x + 56, lv_y + 72));
         let Ok(name) = read_icon_text(lv_hwnd, hproc.0, text_buf.ptr, idx) else {
             continue;
         };
@@ -896,15 +1146,63 @@ fn enumerate_listview_icons(lv_hwnd: HWND) -> AppResult<Vec<EnumeratedDesktopIco
             lv_y,
             screen_x: screen_pt.x,
             screen_y: screen_pt.y,
-            bounds_lv,
         });
     }
     Ok(items)
 }
 
 fn load_backup(path: &Path) -> Option<DesktopIconBackup> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
+}
+
+/// Atomically writes `DesktopIconBackup` to disk (temp file + `sync_all` + rename).
+pub fn save_backup_atomic(backup: &DesktopIconBackup, path: &Path) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let json = serde_json::to_string_pretty(backup)?;
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "icon_positions_backup.json".to_string());
+    let tmp_name = format!("{file_name}.{pid}.{seq}.tmp");
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        if let Err(copy_err) = fs::copy(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AppError::Io(std::io::Error::new(
+                copy_err.kind(),
+                format!(
+                    "atomic backup save failed (rename: {rename_err}; fallback copy: {copy_err})"
+                ),
+            )));
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    Ok(())
 }
 
 fn repaint_desktop_surfaces(host: HWND, defview: HWND, lv_hwnd: HWND) {
@@ -927,6 +1225,86 @@ fn repaint_desktop_surfaces(host: HWND, defview: HWND, lv_hwnd: HWND) {
     }
 }
 
+/// Shared restore routine used by `DesktopIconManager::restore_main_monitor_icons` and
+/// `emergency_restore_listview_rgn`:
+/// 1. Clears any legacy `SetWindowRgn(lv_hwnd, NULL, true)`.
+/// 2. Loads `DesktopIconBackup` (if present), matches ONLY currently parked off-screen icons
+///    (strictly excluding `DISPLAY3`/`DISPLAY2`/visible icons), moves every backed-up icon back to
+///    its exact original `(orig_lv_x, orig_lv_y)` FIRST, THEN restores `LVS_EX_SNAPTOGRID` if
+///    `backup.had_snap_to_grid == true`, deletes the backup file, and repaints `SysListView32`.
+fn restore_backup_on_listview(
+    host: HWND,
+    defview: HWND,
+    lv_hwnd: HWND,
+    backup_path: &Path,
+    diagnostics: &mut Vec<String>,
+) -> AppResult<usize> {
+    let set_rc = unsafe { SetWindowRgn(lv_hwnd, HRGN::default(), true) };
+    diagnostics.push(format!("SetWindowRgn(NULL) restore set_rc={set_rc}"));
+
+    let mut restored = 0usize;
+    if let Some(backup) = load_backup(backup_path) {
+        diagnostics.push(format!(
+            "backup_restore: path={} icons={} had_snap_to_grid={}",
+            backup_path.display(),
+            backup.icons.len(),
+            backup.had_snap_to_grid
+        ));
+
+        let all_monitors = enumerate_monitors();
+        let mut client_origin = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = ClientToScreen(lv_hwnd, &mut client_origin);
+        }
+        let stash_y = compute_stash_y_lv(&all_monitors, (client_origin.x, client_origin.y));
+
+        if let Ok(current_icons) = enumerate_listview_icons(lv_hwnd) {
+            let matches = match_parked_restore_candidates(
+                &backup.icons,
+                &current_icons,
+                &all_monitors,
+                stash_y,
+            );
+            diagnostics.push(format!(
+                "backup_restore: matched_parked={} total_current={} stash_y={stash_y}",
+                matches.len(),
+                current_icons.len()
+            ));
+
+            if let Ok(hproc) = open_listview_process(lv_hwnd) {
+                if let Ok(pt_buf) = RemoteBuffer::alloc(hproc.0, std::mem::size_of::<POINT>()) {
+                    restored = execute_restore_sequence(
+                        &matches,
+                        backup.had_snap_to_grid,
+                        |index, lv_x, lv_y| {
+                            write_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, index, lv_x, lv_y)
+                                .is_ok()
+                        },
+                        || {
+                            let _ = set_listview_snap_to_grid(lv_hwnd, true);
+                        },
+                    );
+                } else if backup.had_snap_to_grid {
+                    let _ = set_listview_snap_to_grid(lv_hwnd, true);
+                }
+            } else if backup.had_snap_to_grid {
+                let _ = set_listview_snap_to_grid(lv_hwnd, true);
+            }
+        } else if backup.had_snap_to_grid {
+            let _ = set_listview_snap_to_grid(lv_hwnd, true);
+        }
+
+        let _ = fs::remove_file(backup_path);
+        diagnostics.push(format!(
+            "backup_restore_complete: restored={restored} restored_snap_to_grid={}",
+            backup.had_snap_to_grid
+        ));
+    }
+
+    repaint_desktop_surfaces(host, defview, lv_hwnd);
+    Ok(restored)
+}
+
 /// Read-only Desktop folder metadata fingerprint used to detect newly added/removed shortcuts
 /// without calling `OpenProcess`/`VirtualAllocEx` on `explorer.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -938,15 +1316,12 @@ pub struct DesktopFolderFingerprint {
 }
 
 fn fingerprint_single_dir(dir: &Path) -> (Option<u128>, usize) {
-    let mtime = std::fs::metadata(dir)
+    let mtime = fs::metadata(dir)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos());
-    let count = std::fs::read_dir(dir)
-        .ok()
-        .map(|rd| rd.count())
-        .unwrap_or(0);
+    let count = fs::read_dir(dir).ok().map(|rd| rd.count()).unwrap_or(0);
     (mtime, count)
 }
 
@@ -982,34 +1357,12 @@ pub fn compute_categorized_fingerprint(categorized_names: &HashSet<String>) -> (
     (categorized_names.len(), xor_acc ^ sum_acc)
 }
 
-/// Pure predicate checking whether a Win32 `GetWindowRgn` return code indicates our mask is intact.
-/// When `expected_cutouts > 0`, Explorer wiping our region returns `RGN_ERROR` (0), `NULLREGION` (1),
-/// or `SIMPLEREGION` (2) instead of `COMPLEXREGION` (3).
-pub fn is_window_rgn_type_intact(rgn_type: i32, expected_cutouts: usize) -> bool {
-    if expected_cutouts > 0 {
-        rgn_type == COMPLEXREGION.0
-    } else {
-        rgn_type == RGN_ERROR.0 || rgn_type == SIMPLEREGION.0
-    }
-}
-
-fn probe_listview_region_intact(lv_hwnd: HWND, expected_cutouts: usize) -> bool {
-    unsafe {
-        let probe_rgn = CreateRectRgn(0, 0, 0, 0);
-        if probe_rgn.is_invalid() {
-            return true;
-        }
-        let rgn_type = GetWindowRgn(lv_hwnd, probe_rgn);
-        let _ = DeleteObject(probe_rgn);
-        is_window_rgn_type_intact(rgn_type.0, expected_cutouts)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CheapMaskProbeState {
+struct CheapParkProbeState {
     lv_hwnd: isize,
     lv_win_screen: ScreenRect,
     item_count: usize,
+    snap_to_grid_enabled: bool,
     folder_fp: DesktopFolderFingerprint,
     monitors_key: Vec<(String, ScreenRect)>,
     categorized_fp: (usize, u64),
@@ -1022,24 +1375,21 @@ fn build_monitors_key(monitors: &[MonitorInfo]) -> Vec<(String, ScreenRect)> {
         .collect()
 }
 
-/// Manages reversible per-icon masking & restoration of categorized desktop icons via
-/// `SetWindowRgn(..., RGN_DIFF)` on Explorer's `SysListView32` (zero icon or file moves;
-/// empty wallpaper & uncategorized desktop icons remain 100% interactive and visible).
+/// Manages reversible Zero-Ghost Off-Screen Icon Parking & restoration of categorized desktop icons
+/// on Explorer's `SysListView32` (ZERO `SetWindowRgn` cutouts, ZERO marquee ghost boxes, ZERO file
+/// moves, leaving empty wallpaper, uncategorized icons, and non-target monitors 100% untouched).
 pub struct DesktopIconManager {
     backup_path: PathBuf,
     stashed: bool,
     last_diagnostics: Vec<String>,
-    /// Cached `(lv_window_screen, cutout_rects)` from the most recent applied mask so periodic
-    /// background checks do zero `SetWindowRgn`/repaints when nothing changed.
-    last_mask_signature: Option<(ScreenRect, Vec<ScreenRect>)>,
     /// Cached cheap read-only probe state so periodic timer ticks perform ZERO
     /// `OpenProcess`/`VirtualAllocEx` calls when nothing changed.
-    last_probe_state: Option<CheapMaskProbeState>,
+    last_probe_state: Option<CheapParkProbeState>,
 }
 
 impl Drop for DesktopIconManager {
     fn drop(&mut self) {
-        if self.stashed {
+        if self.stashed || self.backup_path.exists() {
             if self.restore_main_monitor_icons().is_err() {
                 emergency_restore_listview_rgn();
             }
@@ -1050,12 +1400,11 @@ impl Drop for DesktopIconManager {
 
 impl DesktopIconManager {
     pub fn new(backup_path: PathBuf) -> Self {
-        let legacy_stashed = load_backup(&backup_path).is_some_and(|b| b.stashed);
+        let existing_stashed = load_backup(&backup_path).is_some_and(|b| b.stashed);
         Self {
             backup_path,
-            stashed: legacy_stashed,
+            stashed: existing_stashed,
             last_diagnostics: Vec::new(),
-            last_mask_signature: None,
             last_probe_state: None,
         }
     }
@@ -1091,72 +1440,94 @@ impl DesktopIconManager {
         Ok((style & LVS_AUTOARRANGE) != 0)
     }
 
-    /// Returns whether per-icon desktop masking is currently active.
+    /// Returns whether off-screen categorized icon parking is currently active.
     pub fn is_stashed(&self) -> bool {
         self.stashed
     }
 
-    fn query_plan(
-        monitors: &[MonitorInfo],
+    /// Applies incremental Zero-Ghost Off-Screen Icon Parking on Explorer's `SysListView32`:
+    /// 1. Clears any legacy `SetWindowRgn` (never creates region cutouts!).
+    /// 2. Rejects cleanly if `LVS_AUTOARRANGE` is enabled.
+    /// 3. Captures/preserves `had_snap_to_grid` and original `(name, lv_x, lv_y)` positions.
+    /// 4. Parks ONLY categorized icons on `target_monitors` to `(orig_lv_x, stash_y)` after clearing
+    ///    `LVS_EX_SNAPTOGRID` in-memory ONLY, verifying readback on the first moved icon.
+    /// 5. Restores any previously parked icons that were removed from categories or target monitors.
+    /// 6. Leaves uncategorized target-monitor icons and non-target monitors (`DISPLAY2`/`DISPLAY3`)
+    ///    100% untouched & visible.
+    pub fn apply_categorized_icon_mask(
+        &mut self,
+        target_monitors: &[MonitorInfo],
         categorized_names: &HashSet<String>,
-    ) -> AppResult<(HWND, HWND, HWND, ScreenRect, RECT, usize, CategorizedMaskPlan)> {
+    ) -> AppResult<usize> {
+        self.last_diagnostics.clear();
+
         let Some((host, defview)) = find_desktop_host_and_defview() else {
-            return Err(AppError::Win32(
-                "Explorer desktop host/SHELLDLL_DefView is unavailable in this session".into(),
-            ));
+            let msg = "Explorer desktop host/SHELLDLL_DefView is unavailable in this session";
+            self.last_diagnostics.push(format!("error: {msg}"));
+            return Err(AppError::Win32(msg.into()));
         };
-        let lv_raw = find_desktop_listview_hwnd().ok_or_else(|| {
-            AppError::Win32("Explorer desktop SysListView32 is unavailable in this session".into())
-        })?;
-        let lv_hwnd = HWND(lv_raw as *mut c_void);
+        let Some(lv_hwnd) = find_listview_under_defview(defview) else {
+            let msg = "Explorer desktop SysListView32 is unavailable in this session";
+            self.last_diagnostics.push(format!("error: {msg}"));
+            return Err(AppError::Win32(msg.into()));
+        };
+
+        // 1. Always ensure ZERO SetWindowRgn cutouts exist (clear any legacy region once).
+        let cleared_legacy_rgn = clear_legacy_listview_rgn(lv_hwnd);
+
+        // 2. Never corrupt an Auto-Arranged desktop.
+        let style = unsafe { GetWindowLongW(lv_hwnd, GWL_STYLE) } as u32;
+        if (style & LVS_AUTOARRANGE) != 0 {
+            let msg = "Desktop Auto-Arrange (LVS_AUTOARRANGE) is enabled; disable 'Auto arrange icons' to hide categorized icons";
+            self.last_diagnostics.push(format!("error: {msg}"));
+            return Err(AppError::Win32(msg.into()));
+        }
+
+        // 3. Query current extended style via non-blocking SendMessageTimeoutW.
+        let ex_style_before = get_listview_ex_style(lv_hwnd)?;
+        let snap_before = (ex_style_before & LVS_EX_SNAPTOGRID) != 0;
+
+        // 4. Load existing backup & preserve had_snap_to_grid across syncs/restarts.
+        let existing_backup = load_backup(&self.backup_path);
+        let had_snap_to_grid = match &existing_backup {
+            Some(b) if b.stashed && !b.icons.is_empty() => b.had_snap_to_grid,
+            _ => snap_before,
+        };
 
         let mut win_rc = RECT::default();
         unsafe {
             GetWindowRect(lv_hwnd, &mut win_rc)
                 .map_err(|e| AppError::Win32(format!("GetWindowRect(SysListView32) failed: {e}")))?;
         }
-        let mut client_rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(lv_hwnd, &mut client_rc);
-        }
+        let lv_win_screen = ScreenRect::new(win_rc.left, win_rc.top, win_rc.right, win_rc.bottom);
+
         let mut client_origin = POINT { x: 0, y: 0 };
         unsafe {
             let _ = ClientToScreen(lv_hwnd, &mut client_origin);
         }
+        let origin = (client_origin.x, client_origin.y);
 
-        let lv_win_screen = ScreenRect::new(win_rc.left, win_rc.top, win_rc.right, win_rc.bottom);
+        let all_monitors = enumerate_monitors();
+        let stash_y = compute_stash_y_lv(&all_monitors, origin);
+
+        // 5. Enumerate all desktop icons via SendMessageTimeoutW + VirtualAllocEx.
         let icons = enumerate_listview_icons(lv_hwnd)?;
         let total_icons = icons.len();
 
-        let plan = compute_categorized_icon_cutouts(
+        // 6. Compute incremental sync plan.
+        let plan = plan_offscreen_park_sync(
             &icons,
-            lv_win_screen,
-            (client_origin.x, client_origin.y),
-            monitors,
+            existing_backup.as_ref(),
+            target_monitors,
             categorized_names,
+            origin,
+            stash_y,
         );
 
-        Ok((host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan))
-    }
-
-    /// Internal helper applying an already-computed `CategorizedMaskPlan` without re-enumerating
-    /// `SysListView32` a second time.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_plan(
-        &mut self,
-        host: HWND,
-        defview: HWND,
-        lv_hwnd: HWND,
-        lv_win_screen: ScreenRect,
-        client_rc: RECT,
-        total_icons: usize,
-        plan: CategorizedMaskPlan,
-        monitors: &[MonitorInfo],
-        categorized_names: &HashSet<String>,
-        probe_state: CheapMaskProbeState,
-    ) -> AppResult<usize> {
-        self.last_diagnostics.clear();
-        let target_names: Vec<&str> = monitors.iter().map(|m| m.short_name()).collect();
+        let target_names: Vec<&str> = target_monitors.iter().map(|m| m.short_name()).collect();
+        self.last_diagnostics.push(format!(
+            "strategy=offscreen_park stash_y={stash_y} had_snap_to_grid={had_snap_to_grid} snap_before={snap_before} cleared_legacy_rgn={cleared_legacy_rgn}"
+        ));
         self.last_diagnostics.push(format!(
             "handles: host={} defview={} listview={}",
             host.0 as isize, defview.0 as isize, lv_hwnd.0 as isize
@@ -1166,22 +1537,22 @@ impl DesktopIconManager {
             categorized_names.len()
         ));
         self.last_diagnostics.push(format!(
-            "lv_win_rect=({},{},{},{}) lv_client_rect=({},{},{},{})",
+            "lv_win_rect=({},{},{},{}) lv_client_origin=({},{})",
             lv_win_screen.left,
             lv_win_screen.top,
             lv_win_screen.right,
             lv_win_screen.bottom,
-            client_rc.left,
-            client_rc.top,
-            client_rc.right,
-            client_rc.bottom
+            origin.0,
+            origin.1
         ));
         self.last_diagnostics.push(format!(
-            "per_icon_mask: total_icons={} matched_hidden={} uncategorized_visible={} non_target_monitors={}",
-            total_icons,
-            plan.matched_count,
+            "offscreen_park: total_icons={total_icons} parked_count={} already_parked={} newly_parked={} restored_uncategorized={} uncategorized_visible={} non_target_monitors={}",
+            plan.total_parked_count(),
+            plan.already_parked_count,
+            plan.to_park.len(),
+            plan.to_restore.len(),
             plan.uncategorized_visible_count,
-            total_icons.saturating_sub(plan.matched_count + plan.uncategorized_visible_count)
+            plan.non_target_monitor_count
         ));
         if !plan.visible_sample_names.is_empty() {
             self.last_diagnostics.push(format!(
@@ -1190,151 +1561,197 @@ impl DesktopIconManager {
             ));
         }
 
-        if plan.lv_local.width() <= 0 || plan.lv_local.height() <= 0 {
-            let msg = "SysListView32 reported empty bounds";
-            self.last_diagnostics.push(format!("error: {msg}"));
-            return Err(AppError::Win32(msg.into()));
-        }
+        let main_monitor_rect = all_monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| target_monitors.first())
+            .map(|m| m.bounds)
+            .unwrap_or_else(|| MonitorInfo::fallback_primary().bounds);
 
-        if plan.cutout_rects.is_empty() {
-            let set_rc = unsafe { SetWindowRgn(lv_hwnd, HRGN::default(), true) };
-            self.last_diagnostics.push(format!(
-                "SetWindowRgn(NULL, no cutouts): set_rc={set_rc}"
-            ));
-            repaint_desktop_surfaces(host, defview, lv_hwnd);
-            self.stashed = false;
-            self.last_mask_signature = Some((lv_win_screen, Vec::new()));
-            self.last_probe_state = Some(probe_state);
-            config::append_event_log(
-                "icon_mask",
-                &format!("Applied empty mask (0 cutouts across {total_icons} desktop icons)"),
-            );
-            return Ok(0);
-        }
+        let mut did_mutate_listview = cleared_legacy_rgn;
+        let mut final_snap_enabled = snap_before;
 
-        unsafe {
-            let rgn_result = CreateRectRgn(
-                plan.lv_local.left,
-                plan.lv_local.top,
-                plan.lv_local.right,
-                plan.lv_local.bottom,
-            );
-            if rgn_result.is_invalid() {
-                let msg = "CreateRectRgn(lv_local) failed";
-                self.last_diagnostics.push(format!("error: {msg}"));
-                return Err(AppError::Win32(msg.into()));
-            }
+        // Open remote handle lazily ONLY if we actually need to move icons.
+        let need_moves = !plan.to_restore.is_empty() || !plan.to_park.is_empty();
+        let remote_ctx = if need_moves {
+            let hproc = open_listview_process(lv_hwnd)?;
+            let pt_buf = RemoteBuffer::alloc(hproc.0, std::mem::size_of::<POINT>())?;
+            Some((hproc, pt_buf))
+        } else {
+            None
+        };
 
-            let mut subtracted = 0usize;
-            for rc in &plan.cutout_rects {
-                let rgn_icon = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
-                if rgn_icon.is_invalid() {
-                    continue;
+        // 6b. Restore any previously parked icons that are no longer categorized or on a target monitor.
+        if !plan.to_restore.is_empty() {
+            if let Some((hproc, pt_buf)) = &remote_ctx {
+                for &(idx, orig_x, orig_y) in &plan.to_restore {
+                    let _ = write_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, idx, orig_x, orig_y);
                 }
-                let combine_rc = CombineRgn(rgn_result, rgn_result, rgn_icon, RGN_DIFF);
-                let _ = DeleteObject(rgn_icon);
-                if combine_rc.0 != 0 {
-                    subtracted += 1;
-                }
-            }
-
-            let set_rc = SetWindowRgn(lv_hwnd, rgn_result, true);
-            self.last_diagnostics.push(format!(
-                "SetWindowRgn(per_icon RGN_DIFF): cutouts={} subtracted={} set_rc={set_rc}",
-                plan.cutout_rects.len(),
-                subtracted
-            ));
-
-            if set_rc == 0 {
-                let _ = DeleteObject(rgn_result);
-                let msg = "SetWindowRgn(SysListView32) returned 0";
-                self.last_diagnostics.push(format!("error: {msg}"));
-                return Err(AppError::Win32(msg.into()));
+                did_mutate_listview = true;
             }
         }
 
-        // Win32 now owns `rgn_result`. Repaint desktop surfaces cleanly.
-        repaint_desktop_surfaces(host, defview, lv_hwnd);
-        self.stashed = true;
-        self.last_mask_signature = Some((lv_win_screen, plan.cutout_rects));
-        self.last_probe_state = Some(probe_state);
-        config::append_event_log(
-            "icon_mask",
-            &format!(
-                "Applied per-icon mask: matched_hidden={} uncategorized_visible={} total={total_icons}",
-                plan.matched_count, plan.uncategorized_visible_count
-            ),
-        );
-        Ok(plan.matched_count)
-    }
-
-    /// Applies per-icon bounding-rect `SetWindowRgn` masking on Explorer's `SysListView32`:
-    /// - Subtracts **ONLY** the `LVIR_BOUNDS` bounding rects of icons sitting inside `monitors`
-    ///   whose display name matches `categorized_names`.
-    /// - Empty desktop wallpaper remains 100% active `SysListView32` (rubber-band selection marquee
-    ///   and desktop right-click work normally!).
-    /// - Newly dragged / uncategorized desktop shortcuts remain 100% VISIBLE until categorized!
-    /// - Non-target monitors (e.g. far-left `DISPLAY3`) are NEVER touched!
-    pub fn apply_categorized_icon_mask(
-        &mut self,
-        monitors: &[MonitorInfo],
-        categorized_names: &HashSet<String>,
-    ) -> AppResult<usize> {
-        self.last_diagnostics.clear();
-        let (host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan) =
-            match Self::query_plan(monitors, categorized_names) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.last_diagnostics.push(format!("error: {err}"));
-                    return Err(err);
-                }
+        // 7 & 8. Apply parking or clean up empty backup.
+        if !plan.next_backup_icons.is_empty() {
+            let next_backup = DesktopIconBackup {
+                virtual_origin_x: origin.0,
+                virtual_origin_y: origin.1,
+                main_monitor: main_monitor_rect,
+                stashed: true,
+                had_snap_to_grid,
+                icons: plan.next_backup_icons.clone(),
             };
 
-        let probe_state = CheapMaskProbeState {
+            let backup_changed = existing_backup.as_ref() != Some(&next_backup);
+            if backup_changed || !self.backup_path.exists() {
+                // Save updated backup atomically to disk FIRST before moving any icon!
+                save_backup_atomic(&next_backup, &self.backup_path)?;
+            }
+
+            // Clear LVS_EX_SNAPTOGRID in-memory ONLY (NEVER touch registry FFlags!).
+            if snap_before || !plan.to_park.is_empty() {
+                set_listview_snap_to_grid(lv_hwnd, false)?;
+                final_snap_enabled = false;
+                if snap_before {
+                    did_mutate_listview = true;
+                }
+            }
+
+            // Move target icons to (orig_lv_x, stash_y) with verification readback on first moved icon.
+            if let Some(first_move) = plan.to_park.first() {
+                if let Some((hproc, pt_buf)) = &remote_ctx {
+                    write_icon_position(
+                        lv_hwnd,
+                        hproc.0,
+                        pt_buf.ptr,
+                        first_move.index,
+                        first_move.target_lv_x,
+                        first_move.target_lv_y,
+                    )?;
+
+                    let (verify_x, verify_y) =
+                        read_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, first_move.index)?;
+                    if !is_parked_lv_y(verify_y, stash_y) {
+                        // Roll back cleanly!
+                        let _ = write_icon_position(
+                            lv_hwnd,
+                            hproc.0,
+                            pt_buf.ptr,
+                            first_move.index,
+                            first_move.orig_lv_x,
+                            first_move.orig_lv_y,
+                        );
+                        if plan.already_parked_count == 0 {
+                            if had_snap_to_grid {
+                                let _ = set_listview_snap_to_grid(lv_hwnd, true);
+                            }
+                            let _ = fs::remove_file(&self.backup_path);
+                            self.stashed = false;
+                        } else if let Some(prev) = &existing_backup {
+                            let _ = save_backup_atomic(prev, &self.backup_path);
+                        }
+                        repaint_desktop_surfaces(host, defview, lv_hwnd);
+                        let msg = format!(
+                            "Off-screen parking verification failed for icon index {}: expected y<={} got ({verify_x},{verify_y}); rolled back cleanly",
+                            first_move.index,
+                            stash_y + STASH_Y_TOLERANCE_PX
+                        );
+                        self.last_diagnostics.push(format!("error: {msg}"));
+                        config::append_event_log("icon_park", &msg);
+                        return Err(AppError::Win32(msg));
+                    }
+
+                    for mv in &plan.to_park[1..] {
+                        let _ = write_icon_position(
+                            lv_hwnd,
+                            hproc.0,
+                            pt_buf.ptr,
+                            mv.index,
+                            mv.target_lv_x,
+                            mv.target_lv_y,
+                        );
+                    }
+                    did_mutate_listview = true;
+                }
+            }
+
+            self.stashed = true;
+            if did_mutate_listview {
+                repaint_desktop_surfaces(host, defview, lv_hwnd);
+                config::append_event_log(
+                    "icon_park",
+                    &format!(
+                        "strategy=offscreen_park stash_y={stash_y} had_snap_to_grid={had_snap_to_grid} parked_count={} newly_parked={} restored={} uncategorized_visible={} non_target_monitors={}",
+                        plan.total_parked_count(),
+                        plan.to_park.len(),
+                        plan.to_restore.len(),
+                        plan.uncategorized_visible_count,
+                        plan.non_target_monitor_count
+                    ),
+                );
+            }
+        } else {
+            // Backup is now empty (0 icons parked): restore LVS_EX_SNAPTOGRID AFTER any restores,
+            // and delete the backup file!
+            if had_snap_to_grid && !snap_before {
+                let _ = set_listview_snap_to_grid(lv_hwnd, true);
+                final_snap_enabled = true;
+                did_mutate_listview = true;
+            }
+            if self.backup_path.exists() {
+                let _ = fs::remove_file(&self.backup_path);
+            }
+            self.stashed = false;
+            if did_mutate_listview {
+                repaint_desktop_surfaces(host, defview, lv_hwnd);
+                config::append_event_log(
+                    "icon_park",
+                    &format!(
+                        "strategy=offscreen_park parked_count=0 restored={} had_snap_to_grid={had_snap_to_grid}",
+                        plan.to_restore.len()
+                    ),
+                );
+            }
+        }
+
+        // Update cheap probe snapshot (zero injection on unchanged ticks).
+        self.last_probe_state = Some(CheapParkProbeState {
             lv_hwnd: lv_hwnd.0 as isize,
             lv_win_screen,
             item_count: total_icons,
+            snap_to_grid_enabled: final_snap_enabled,
             folder_fp: probe_desktop_folders(),
-            monitors_key: build_monitors_key(monitors),
+            monitors_key: build_monitors_key(target_monitors),
             categorized_fp: compute_categorized_fingerprint(categorized_names),
-        };
-        self.apply_plan(
-            host,
-            defview,
-            lv_hwnd,
-            lv_win_screen,
-            client_rc,
-            total_icons,
-            plan,
-            monitors,
-            categorized_names,
-            probe_state,
-        )
+        });
+
+        Ok(plan.total_parked_count())
     }
 
-    /// Zero-injection periodic background refresh (~2s timer):
-    /// 1. First checks ONLY cheap read-only signals (ZERO `OpenProcess`/`VirtualAllocEx`):
-    ///    - `GetWindowRgn(lv_hwnd, probe_rgn)` (detects if Explorer wiped our region),
+    /// Zero-injection periodic background watchdog (~2s timer):
+    /// 1. Checks ONLY cheap read-only signals (ZERO `OpenProcess`/`VirtualAllocEx`!):
+    ///    - `LVM_GETEXTENDEDLISTVIEWSTYLE` — detects if `LVS_EX_SNAPTOGRID` got re-enabled
+    ///      (e.g. Explorer restarted or user clicked "Align icons to grid") while icons are parked,
     ///    - `LVM_GETITEMCOUNT` via non-blocking `SendMessageTimeoutW`,
     ///    - `%USERPROFILE%\Desktop` & `%PUBLIC%\Desktop` folder mtime/entry count,
-    ///    - `SysListView32` window rect, monitor set, and categorized-name fingerprint.
-    /// 2. ONLY runs full `OpenProcess` + `VirtualAllocEx` enumeration (once!) when one of
-    ///    those signals changed or Explorer wiped our region.
+    ///    - `SysListView32` HWND / window rect, target monitor set, and categorized-name fingerprint.
+    /// 2. ONLY runs full `OpenProcess` + `VirtualAllocEx` sync when one of those signals changed!
     /// Returns `Ok(None)` when unchanged (zero injection, zero flicker, zero repaints).
     pub fn refresh_categorized_mask_if_changed(
         &mut self,
-        monitors: &[MonitorInfo],
+        target_monitors: &[MonitorInfo],
         categorized_names: &HashSet<String>,
     ) -> AppResult<Option<usize>> {
-        let Some((_host, _defview)) = find_desktop_host_and_defview() else {
+        let Some((_host, defview)) = find_desktop_host_and_defview() else {
             return Err(AppError::Win32(
                 "Explorer desktop host/SHELLDLL_DefView is unavailable in this session".into(),
             ));
         };
-        let lv_raw = find_desktop_listview_hwnd().ok_or_else(|| {
-            AppError::Win32("Explorer desktop SysListView32 is unavailable in this session".into())
-        })?;
-        let lv_hwnd = HWND(lv_raw as *mut c_void);
+        let Some(lv_hwnd) = find_listview_under_defview(defview) else {
+            return Err(AppError::Win32(
+                "Explorer desktop SysListView32 is unavailable in this session".into(),
+            ));
+        };
 
         let mut win_rc = RECT::default();
         unsafe {
@@ -1343,82 +1760,41 @@ impl DesktopIconManager {
         }
         let lv_win_screen = ScreenRect::new(win_rc.left, win_rc.top, win_rc.right, win_rc.bottom);
         let item_count = query_listview_item_count(lv_hwnd)?;
-        let expected_cutouts = self
-            .last_mask_signature
-            .as_ref()
-            .map_or(0, |(_, cutouts)| cutouts.len());
-        let region_intact = if self.last_mask_signature.is_some() {
-            probe_listview_region_intact(lv_hwnd, expected_cutouts)
-        } else {
-            false
-        };
+        let ex_style = get_listview_ex_style(lv_hwnd)?;
+        let snap_to_grid_enabled = (ex_style & LVS_EX_SNAPTOGRID) != 0;
 
-        let probe_state = CheapMaskProbeState {
-            lv_hwnd: lv_raw,
+        let probe_state = CheapParkProbeState {
+            lv_hwnd: lv_hwnd.0 as isize,
             lv_win_screen,
             item_count,
+            snap_to_grid_enabled,
             folder_fp: probe_desktop_folders(),
-            monitors_key: build_monitors_key(monitors),
+            monitors_key: build_monitors_key(target_monitors),
             categorized_fp: compute_categorized_fingerprint(categorized_names),
         };
 
-        if self.last_mask_signature.is_some()
-            && region_intact
-            && self.last_probe_state.as_ref() == Some(&probe_state)
-        {
+        let snap_reenabled_while_parked = self.stashed && snap_to_grid_enabled;
+        if !snap_reenabled_while_parked && self.last_probe_state.as_ref() == Some(&probe_state) {
             return Ok(None);
         }
 
-        if !region_intact && self.last_mask_signature.is_some() {
+        if snap_reenabled_while_parked {
             config::append_event_log(
-                "icon_mask",
-                "Explorer wiped SysListView32 window region; re-enumerating and re-applying mask",
+                "icon_park",
+                "LVS_EX_SNAPTOGRID re-enabled while icons are parked; re-applying off-screen parking",
             );
         }
 
-        // Single query_plan() pass — never enumerate twice back-to-back!
-        let (host, defview, lv_hwnd, lv_win_screen, client_rc, total_icons, plan) =
-            Self::query_plan(monitors, categorized_names)?;
-
-        let updated_probe = CheapMaskProbeState {
-            lv_hwnd: lv_hwnd.0 as isize,
-            lv_win_screen,
-            item_count: total_icons,
-            folder_fp: probe_state.folder_fp,
-            monitors_key: probe_state.monitors_key,
-            categorized_fp: probe_state.categorized_fp,
-        };
-
-        if region_intact {
-            if let Some((prev_lv, prev_cutouts)) = &self.last_mask_signature {
-                if *prev_lv == lv_win_screen && *prev_cutouts == plan.cutout_rects {
-                    self.last_probe_state = Some(updated_probe);
-                    return Ok(None);
-                }
-            }
-        }
-
-        let count = self.apply_plan(
-            host,
-            defview,
-            lv_hwnd,
-            lv_win_screen,
-            client_rc,
-            total_icons,
-            plan,
-            monitors,
-            categorized_names,
-            updated_probe,
-        )?;
+        let count = self.apply_categorized_icon_mask(target_monitors, categorized_names)?;
         Ok(Some(count))
     }
 
-    /// Restores the full `SysListView32` window region (`SetWindowRgn(lv_hwnd, NULL, true)`),
-    /// repaints the desktop cleanly, and also restores & removes any legacy
-    /// `icon_positions_backup.json` from earlier versions if present.
+    /// Cleanly clears any legacy `SetWindowRgn`, restores every off-screen parked icon from
+    /// `DesktopIconBackup` back to its exact original `(orig_lv_x, orig_lv_y)` FIRST, THEN restores
+    /// `LVS_EX_SNAPTOGRID` if `had_snap_to_grid == true`, deletes the backup file, and repaints
+    /// `SysListView32`. Strictly excludes `DISPLAY2`/`DISPLAY3` and all visible icons.
     pub fn restore_main_monitor_icons(&mut self) -> AppResult<usize> {
         self.last_diagnostics.clear();
-        self.last_mask_signature = None;
         self.last_probe_state = None;
         let Some((host, defview)) = find_desktop_host_and_defview() else {
             self.stashed = false;
@@ -1426,47 +1802,17 @@ impl DesktopIconManager {
                 "Explorer desktop host/SHELLDLL_DefView is unavailable in this session".into(),
             ));
         };
-        let lv_raw = find_desktop_listview_hwnd().ok_or_else(|| {
-            AppError::Win32("Explorer desktop SysListView32 is unavailable in this session".into())
-        })?;
-        let lv_hwnd = HWND(lv_raw as *mut c_void);
-
-        let set_rc = unsafe { SetWindowRgn(lv_hwnd, HRGN::default(), true) };
-        self.last_diagnostics
-            .push(format!("SetWindowRgn(NULL) restore set_rc={set_rc}"));
-
-        let mut restored = 0usize;
-
-        // If a legacy icon_positions_backup.json exists from an earlier version, restore those
-        // exact positions too (strictly excluding non-primary monitors) and remove the file.
-        if let Some(backup) = load_backup(&self.backup_path) {
-            self.last_diagnostics.push(format!(
-                "legacy_backup_found: {} ({} icons)",
-                self.backup_path.display(),
-                backup.icons.len()
+        let Some(lv_hwnd) = find_listview_under_defview(defview) else {
+            self.stashed = false;
+            return Err(AppError::Win32(
+                "Explorer desktop SysListView32 is unavailable in this session".into(),
             ));
-            if let Ok(current_icons) = enumerate_listview_icons(lv_hwnd) {
-                if let Ok(hproc) = open_listview_process(lv_hwnd) {
-                    if let Ok(pt_buf) = RemoteBuffer::alloc(hproc.0, std::mem::size_of::<POINT>()) {
-                        let matches = match_restore_candidates(
-                            &backup.icons,
-                            &current_icons,
-                            backup.main_monitor,
-                        );
-                        for (index, lv_x, lv_y) in matches {
-                            if write_icon_position(lv_hwnd, hproc.0, pt_buf.ptr, index, lv_x, lv_y)
-                                .is_ok()
-                            {
-                                restored += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = std::fs::remove_file(&self.backup_path);
-        }
+        };
 
-        repaint_desktop_surfaces(host, defview, lv_hwnd);
+        let mut diag = Vec::new();
+        let restored =
+            restore_backup_on_listview(host, defview, lv_hwnd, &self.backup_path, &mut diag)?;
+        self.last_diagnostics = diag;
         self.stashed = false;
         Ok(restored)
     }
@@ -1475,7 +1821,6 @@ impl DesktopIconManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::PtInRegion;
 
     fn three_monitor_setup() -> (MonitorInfo, Vec<MonitorInfo>) {
         let far_left = MonitorInfo {
@@ -1517,87 +1862,351 @@ mod tests {
             lv_y,
             screen_x,
             screen_y,
-            bounds_lv: ScreenRect::new(lv_x - 16, lv_y - 4, lv_x + 60, lv_y + 72),
         }
     }
 
     #[test]
-    fn per_icon_mask_keeps_wallpaper_marquee_uncategorized_shortcuts_and_other_monitors_active() {
-        let (primary, _) = three_monitor_setup();
-        // Virtual screen across DISPLAY3 (-1920..0), DISPLAY1 (0..1920), DISPLAY2 (1920..3840).
-        let lv_win_screen = ScreenRect::new(-1920, 0, 3840, 1080);
-        let lv_client_origin = (-1920, 0);
+    fn stash_y_is_strictly_above_every_connected_monitor_across_layouts() {
+        // Horizontal 3-monitor layout: all monitors top=0, client origin=(-1920, 0)
+        let (_, horiz_mons) = three_monitor_setup();
+        assert_eq!(compute_stash_y_lv(&horiz_mons, (-1920, 0)), -2000);
 
-        let icons = vec![
-            // Far-left DISPLAY3 icon sharing a categorized name -> MUST stay 100% VISIBLE!
-            make_icon(0, "Code Editor", 520, 120, -1400, 120),
-            // Main DISPLAY1 categorized icons -> MUST be masked out!
-            make_icon(1, "Code Editor", 1960, 40, 40, 40),
-            make_icon(2, "Recycle Bin", 1960, 140, 40, 140),
-            make_icon(3, "Notes.lnk", 2060, 40, 140, 40),
-            // Main DISPLAY1 brand-new uncategorized shortcut (e.g. PowerShell) -> MUST stay 100% VISIBLE!
-            make_icon(4, "PowerShell", 2160, 40, 240, 40),
-            // Right DISPLAY2 icon sharing a categorized name -> MUST stay 100% VISIBLE!
-            make_icon(5, "Code Editor", 3900, 40, 1980, 40),
+        // Multi-row layout: top monitor at y=-1440..0, primary at y=0..1080, client origin=(0, -1440)
+        let stacked_mons = vec![
+            MonitorInfo {
+                name: "\\\\.\\DISPLAY_TOP".into(),
+                bounds: ScreenRect::new(0, -1440, 2560, 0),
+                work_area: ScreenRect::new(0, -1440, 2560, 0),
+                dpi: 96,
+                is_primary: false,
+            },
+            MonitorInfo {
+                name: "\\\\.\\DISPLAY1".into(),
+                bounds: ScreenRect::new(0, 0, 1920, 1080),
+                work_area: ScreenRect::new(0, 0, 1920, 1032),
+                dpi: 96,
+                is_primary: true,
+            },
+        ];
+        let stash_stacked = compute_stash_y_lv(&stacked_mons, (0, -1440));
+        assert_eq!(stash_stacked, -2000);
+        // Converted back to virtual screen Y: -2000 + (-1440) = -3440, 2000px above -1440!
+        assert_eq!(stash_stacked + (-1440), -3440);
+
+        // Even if client origin were (0, 0) with a monitor at top=-1080, stash_y is -3080!
+        assert_eq!(compute_stash_y_lv(&stacked_mons, (0, 0)), -3440);
+
+        // Empty monitor list still produces safe -2000
+        assert_eq!(compute_stash_y_lv(&[], (0, 0)), -2000);
+    }
+
+    #[test]
+    fn backup_had_snap_to_grid_round_trips_and_defaults_false_for_legacy_json() {
+        let backup = DesktopIconBackup {
+            virtual_origin_x: -1920,
+            virtual_origin_y: 0,
+            main_monitor: ScreenRect::new(0, 0, 1920, 1080),
+            stashed: true,
+            had_snap_to_grid: true,
+            icons: vec![DesktopIconPos {
+                name: "Recycle Bin".into(),
+                lv_x: 1920,
+                lv_y: 2,
+            }],
+        };
+        let json = serde_json::to_string_pretty(&backup).unwrap();
+        let parsed: DesktopIconBackup = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, backup);
+        assert!(parsed.had_snap_to_grid);
+
+        // Legacy JSON without `had_snap_to_grid` field deserializes cleanly with default false.
+        let legacy_json = r#"{
+            "virtual_origin_x": -1920,
+            "virtual_origin_y": 0,
+            "main_monitor": { "left": 0, "top": 0, "right": 1920, "bottom": 1080 },
+            "stashed": true,
+            "icons": [
+                { "name": "Notes", "lv_x": 2000, "lv_y": 100 }
+            ]
+        }"#;
+        let legacy_parsed: DesktopIconBackup = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy_parsed.had_snap_to_grid);
+        assert_eq!(legacy_parsed.icons.len(), 1);
+    }
+
+    #[test]
+    fn incremental_add_and_remove_preserves_original_coords_and_never_touches_other_monitors() {
+        let (primary, all_mons) = three_monitor_setup();
+        let origin = (-1920, 0);
+        let stash_y = compute_stash_y_lv(&all_mons, origin);
+        assert_eq!(stash_y, -2000);
+
+        // Initial desktop state:
+        // - DISPLAY3 (-1920..0): "Code Editor" (shares categorized name -> MUST NEVER be touched!)
+        // - DISPLAY1 (0..1920): 2 categorized ("Code Editor", "Recycle Bin") + 2 uncategorized ("PowerShell", "Notes")
+        // - DISPLAY2 (1920..3840): "Code Editor" (shares categorized name -> MUST NEVER be touched!)
+        let initial_icons = vec![
+            make_icon(0, "Code Editor", 520, 120, -1400, 120),   // DISPLAY3
+            make_icon(1, "Code Editor", 1960, 40, 40, 40),       // DISPLAY1 categorized
+            make_icon(2, "Recycle Bin", 1960, 140, 40, 140),     // DISPLAY1 categorized
+            make_icon(3, "PowerShell", 2160, 40, 240, 40),       // DISPLAY1 uncategorized
+            make_icon(4, "Notes", 2160, 140, 240, 140),          // DISPLAY1 uncategorized
+            make_icon(5, "Code Editor", 3900, 40, 1980, 40),     // DISPLAY2
         ];
 
-        let categorized: HashSet<String> = ["code editor", "recycle bin", "notes"]
+        let cat1: HashSet<String> = ["code editor", "recycle bin"]
             .into_iter()
             .map(String::from)
             .collect();
 
-        let plan = compute_categorized_icon_cutouts(
-            &icons,
-            lv_win_screen,
-            lv_client_origin,
-            &[primary],
-            &categorized,
+        // Step 1: First stash
+        let plan1 =
+            plan_offscreen_park_sync(&initial_icons, None, &[primary.clone()], &cat1, origin, stash_y);
+        assert_eq!(plan1.to_park.len(), 2);
+        assert_eq!(plan1.to_restore.len(), 0);
+        assert_eq!(plan1.already_parked_count, 0);
+        assert_eq!(plan1.uncategorized_visible_count, 2);
+        assert_eq!(plan1.non_target_monitor_count, 2); // DISPLAY3 + DISPLAY2
+        assert_eq!(plan1.next_backup_icons.len(), 2);
+        assert_eq!(plan1.to_park[0].index, 1);
+        assert_eq!((plan1.to_park[0].target_lv_x, plan1.to_park[0].target_lv_y), (1960, -2000));
+        assert_eq!(plan1.to_park[1].index, 2);
+        assert_eq!((plan1.to_park[1].target_lv_x, plan1.to_park[1].target_lv_y), (1960, -2000));
+
+        let backup1 = DesktopIconBackup {
+            virtual_origin_x: origin.0,
+            virtual_origin_y: origin.1,
+            main_monitor: primary.bounds,
+            stashed: true,
+            had_snap_to_grid: true,
+            icons: plan1.next_backup_icons.clone(),
+        };
+
+        // Step 2: Simulate icons 1 & 2 now parked at y=-2000, and user adds "Notes" to categories!
+        let icons_after_step1 = vec![
+            make_icon(0, "Code Editor", 520, 120, -1400, 120),     // DISPLAY3 untouched
+            make_icon(1, "Code Editor", 1960, -2000, 40, -2000),   // Parked
+            make_icon(2, "Recycle Bin", 1960, -2000, 40, -2000),   // Parked
+            make_icon(3, "PowerShell", 2160, 40, 240, 40),         // Visible uncategorized
+            make_icon(4, "Notes", 2160, 140, 240, 140),            // Newly categorized
+            make_icon(5, "Code Editor", 3900, 40, 1980, 40),       // DISPLAY2 untouched
+        ];
+        let cat2: HashSet<String> = ["code editor", "recycle bin", "notes"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let plan2 = plan_offscreen_park_sync(
+            &icons_after_step1,
+            Some(&backup1),
+            &[primary.clone()],
+            &cat2,
+            origin,
+            stash_y,
+        );
+        // Existing 2 parked icons are NOT moved again AND their original Y (40, 140) is NEVER overwritten with -2000!
+        assert_eq!(plan2.already_parked_count, 2);
+        assert_eq!(plan2.to_park.len(), 1);
+        assert_eq!(plan2.to_park[0].index, 4);
+        assert_eq!((plan2.to_park[0].target_lv_x, plan2.to_park[0].target_lv_y), (2160, -2000));
+        assert_eq!(plan2.to_restore.len(), 0);
+        assert_eq!(plan2.uncategorized_visible_count, 1);
+        assert_eq!(plan2.non_target_monitor_count, 2);
+        assert_eq!(plan2.next_backup_icons.len(), 3);
+        assert!(plan2
+            .next_backup_icons
+            .iter()
+            .all(|b| b.lv_y > stash_y + STASH_Y_TOLERANCE_PX));
+        assert_eq!(
+            plan2.next_backup_icons,
+            vec![
+                DesktopIconPos { name: "Code Editor".into(), lv_x: 1960, lv_y: 40 },
+                DesktopIconPos { name: "Recycle Bin".into(), lv_x: 1960, lv_y: 140 },
+                DesktopIconPos { name: "Notes".into(), lv_x: 2160, lv_y: 140 },
+            ]
         );
 
-        assert_eq!(plan.lv_local, ScreenRect::new(0, 0, 5760, 1080));
-        assert_eq!(plan.matched_count, 3);
-        assert_eq!(plan.uncategorized_visible_count, 1);
-        assert_eq!(plan.visible_sample_names, vec!["PowerShell"]);
-        assert_eq!(plan.cutout_rects.len(), 3);
+        let backup2 = DesktopIconBackup {
+            icons: plan2.next_backup_icons.clone(),
+            ..backup1.clone()
+        };
 
-        // Verify pure predicate AND real Win32 HRGN + CombineRgn(RGN_DIFF) + PtInRegion!
-        unsafe {
-            let rgn = CreateRectRgn(
-                plan.lv_local.left,
-                plan.lv_local.top,
-                plan.lv_local.right,
-                plan.lv_local.bottom,
-            );
-            assert!(!rgn.is_invalid());
-            for rc in &plan.cutout_rects {
-                let rgn_icon = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
-                assert!(!rgn_icon.is_invalid());
-                let combine = CombineRgn(rgn, rgn, rgn_icon, RGN_DIFF);
-                assert_ne!(combine.0, 0);
-                let _ = DeleteObject(rgn_icon);
-            }
+        // Step 3: User removes "Recycle Bin" from categories -> restored immediately to (1960, 140)!
+        let icons_after_step2 = vec![
+            make_icon(0, "Code Editor", 520, 120, -1400, 120),     // DISPLAY3 untouched
+            make_icon(1, "Code Editor", 1960, -2000, 40, -2000),   // Parked
+            make_icon(2, "Recycle Bin", 1960, -2000, 40, -2000),   // Parked -> will restore!
+            make_icon(3, "PowerShell", 2160, 40, 240, 40),         // Visible uncategorized
+            make_icon(4, "Notes", 2160, -2000, 240, -2000),        // Parked
+            make_icon(5, "Code Editor", 3900, 40, 1980, 40),       // DISPLAY2 untouched
+        ];
+        let cat3: HashSet<String> = ["code editor", "notes"]
+            .into_iter()
+            .map(String::from)
+            .collect();
 
-            // Categorized icons on DISPLAY1 are EXCLUDED (hidden):
-            assert!(!is_point_visible_after_cutouts(1960, 40, plan.lv_local, &plan.cutout_rects));
-            assert!(!PtInRegion(rgn, 1960, 40).as_bool());
-            assert!(!PtInRegion(rgn, 1960, 140).as_bool());
-            assert!(!PtInRegion(rgn, 2060, 40).as_bool());
+        let plan3 = plan_offscreen_park_sync(
+            &icons_after_step2,
+            Some(&backup2),
+            &[primary.clone()],
+            &cat3,
+            origin,
+            stash_y,
+        );
+        assert_eq!(plan3.already_parked_count, 2);
+        assert_eq!(plan3.to_park.len(), 0);
+        assert_eq!(plan3.to_restore, vec![(2, 1960, 140)]);
+        assert_eq!(plan3.next_backup_icons.len(), 2);
+        assert_eq!(
+            plan3.next_backup_icons,
+            vec![
+                DesktopIconPos { name: "Code Editor".into(), lv_x: 1960, lv_y: 40 },
+                DesktopIconPos { name: "Notes".into(), lv_x: 2160, lv_y: 140 },
+            ]
+        );
 
-            // Uncategorized PowerShell shortcut on DISPLAY1 stays 100% ACTIVE & VISIBLE:
-            assert!(is_point_visible_after_cutouts(2160, 40, plan.lv_local, &plan.cutout_rects));
-            assert!(PtInRegion(rgn, 2160, 40).as_bool());
+        // Step 4: Simulate Explorer re-enabling snap-to-grid (snapping parked icons onto DISPLAY1 at different Y):
+        // Re-sync MUST preserve original (40, 140) from backup rather than overwriting with Explorer's snapped Y!
+        let icons_after_explorer_snap = vec![
+            make_icon(0, "Code Editor", 520, 120, -1400, 120),   // DISPLAY3 untouched
+            make_icon(1, "Code Editor", 1960, 2, 40, 2),         // Explorer snapped to y=2!
+            make_icon(4, "Notes", 2160, 98, 240, 98),            // Explorer snapped to y=98!
+            make_icon(5, "Code Editor", 3900, 40, 1980, 40),     // DISPLAY2 untouched
+        ];
+        let backup3 = DesktopIconBackup {
+            icons: plan3.next_backup_icons.clone(),
+            ..backup2
+        };
+        let plan4 = plan_offscreen_park_sync(
+            &icons_after_explorer_snap,
+            Some(&backup3),
+            &[primary],
+            &cat3,
+            origin,
+            stash_y,
+        );
+        assert_eq!(plan4.to_park.len(), 2);
+        assert_eq!(
+            plan4.next_backup_icons,
+            vec![
+                DesktopIconPos { name: "Code Editor".into(), lv_x: 1960, lv_y: 40 },
+                DesktopIconPos { name: "Notes".into(), lv_x: 2160, lv_y: 140 },
+            ]
+        );
+    }
 
-            // Empty wallpaper on DISPLAY1 stays 100% ACTIVE (rubber-band selection marquee works!):
-            assert!(is_point_visible_after_cutouts(2800, 540, plan.lv_local, &plan.cutout_rects));
-            assert!(PtInRegion(rgn, 2800, 540).as_bool());
-            assert!(PtInRegion(rgn, 3400, 900).as_bool());
+    #[test]
+    fn duplicate_name_icons_park_and_restore_to_their_exact_distinct_slots() {
+        let (primary, all_mons) = three_monitor_setup();
+        let origin = (-1920, 0);
+        let stash_y = compute_stash_y_lv(&all_mons, origin);
 
-            // Far-left DISPLAY3 & right DISPLAY2 icons stay 100% ACTIVE & VISIBLE even on name match:
-            assert!(PtInRegion(rgn, 520, 120).as_bool());
-            assert!(PtInRegion(rgn, 3900, 40).as_bool());
+        let initial = vec![
+            make_icon(0, "Bambu Studio", 2148, 296, 228, 296),
+            make_icon(1, "Bambu Studio", 2224, 394, 304, 394),
+        ];
+        let cats: HashSet<String> = ["bambu studio".into()].into_iter().collect();
+        let plan = plan_offscreen_park_sync(&initial, None, &[primary], &cats, origin, stash_y);
+        assert_eq!(plan.next_backup_icons.len(), 2);
 
-            let _ = DeleteObject(rgn);
-        }
+        // Now both icons are parked at their preserved lv_x and stash_y=-2000 (even in reversed index order!)
+        let parked = vec![
+            make_icon(10, "Bambu Studio", 2224, -2000, 304, -2000),
+            make_icon(11, "Bambu Studio", 2148, -2000, 228, -2000),
+        ];
+        let restored =
+            match_parked_restore_candidates(&plan.next_backup_icons, &parked, &all_mons, stash_y);
+        assert_eq!(restored, vec![(11, 2148, 296), (10, 2224, 394)]);
+    }
+
+    #[test]
+    fn restore_strictly_excludes_display3_display2_and_visible_display1_icons() {
+        let (primary, all_mons) = three_monitor_setup();
+        let stash_y = compute_stash_y_lv(&all_mons, (-1920, 0));
+
+        let saved = vec![
+            DesktopIconPos {
+                name: "Photo Editor".into(),
+                lv_x: 2520,
+                lv_y: 98,
+            },
+            DesktopIconPos {
+                name: "SharedName.jpg".into(),
+                lv_x: 2220,
+                lv_y: 196,
+            },
+        ];
+
+        let current = vec![
+            make_icon(0, "SharedName.jpg", 1125, 980, -795, 980),   // DISPLAY3 visible -> NEVER match!
+            make_icon(1, "Photo Editor", 4020, 100, 2100, 100),     // DISPLAY2 visible -> NEVER match!
+            make_icon(2, "SharedName.jpg", 2220, 196, 300, 196),    // DISPLAY1 visible -> NEVER match!
+            make_icon(3, "Photo Editor", 2520, -2000, 600, -2000),  // Parked off-screen -> MUST match!
+        ];
+
+        let matches = match_parked_restore_candidates(&saved, &current, &all_mons, stash_y);
+        assert_eq!(matches, vec![(3, 2520, 98)]);
+
+        // Legacy main-monitor matcher also rejects DISPLAY3/DISPLAY2 and visible DISPLAY1 icons
+        let legacy_current = vec![
+            make_icon(0, "SharedName.jpg", 1125, 980, -795, 980),  // DISPLAY3
+            make_icon(1, "Photo Editor", 4020, 100, 2100, 100),    // DISPLAY2
+            make_icon(2, "Photo Editor", 2520, 2280, 600, 2280),   // Legacy stashed below DISPLAY1
+        ];
+        let legacy_matches = match_restore_candidates(&saved, &legacy_current, primary.bounds);
+        assert_eq!(legacy_matches, vec![(2, 2520, 98)]);
+    }
+
+    #[test]
+    fn restore_sequence_moves_all_icons_strictly_before_restoring_snap_to_grid() {
+        let matches = vec![(1, 1960, 40), (2, 1960, 140), (4, 2160, 140)];
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+
+        let restored = execute_restore_sequence(
+            &matches,
+            true,
+            |idx, x, y| {
+                events.borrow_mut().push(format!("move:{idx}:{x},{y}"));
+                true
+            },
+            || {
+                events.borrow_mut().push("restore_snap_to_grid".into());
+            },
+        );
+
+        assert_eq!(restored, 3);
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                "move:1:1960,40",
+                "move:2:1960,140",
+                "move:4:2160,140",
+                "restore_snap_to_grid",
+            ]
+        );
+
+        // When had_snap_to_grid is false, LVS_EX_SNAPTOGRID must NOT be enabled.
+        let events_no_snap = std::cell::RefCell::new(Vec::<String>::new());
+        let restored2 = execute_restore_sequence(
+            &matches,
+            false,
+            |idx, x, y| {
+                events_no_snap
+                    .borrow_mut()
+                    .push(format!("move:{idx}:{x},{y}"));
+                true
+            },
+            || {
+                events_no_snap
+                    .borrow_mut()
+                    .push("restore_snap_to_grid".into());
+            },
+        );
+        assert_eq!(restored2, 3);
+        assert!(!events_no_snap
+            .into_inner()
+            .iter()
+            .any(|e| e == "restore_snap_to_grid"));
     }
 
     #[test]
@@ -1645,33 +2254,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_never_matches_far_left_icon_even_on_name_collision() {
-        let (primary, _) = three_monitor_setup();
-
-        let saved = vec![
-            DesktopIconPos {
-                name: "Photo Editor".into(),
-                lv_x: 2520,
-                lv_y: 98,
-            },
-            DesktopIconPos {
-                name: "SharedName.jpg".into(),
-                lv_x: 2220,
-                lv_y: 196,
-            },
-        ];
-
-        let current = vec![
-            make_icon(0, "SharedName.jpg", 1125, 980, -795, 980), // DISPLAY3
-            make_icon(1, "Photo Editor", 4020, 100, 2100, 100),   // DISPLAY2
-            make_icon(2, "Photo Editor", 2520, 2280, 600, 2280),  // Stashed off DISPLAY1
-        ];
-
-        let matches = match_restore_candidates(&saved, &current, primary.bounds);
-        assert_eq!(matches, vec![(2, 2520, 98)]);
-    }
-
-    #[test]
     fn resolve_monitor_matches_full_and_short_device_names() {
         let (_, monitors) = three_monitor_setup();
         assert_eq!(
@@ -1684,27 +2266,6 @@ mod tests {
         );
         assert!(resolve_monitor(&monitors, Some("DISPLAY99")).is_primary);
         assert!(resolve_monitor(&monitors, None).is_primary);
-    }
-
-    #[test]
-    fn per_icon_mask_handles_empty_or_inverted_monitor_bounds_without_panic() {
-        let degenerate_mon = MonitorInfo {
-            name: "\\\\.\\DISPLAY_BAD".into(),
-            bounds: ScreenRect::new(500, 500, 500, 500),
-            work_area: ScreenRect::new(500, 500, 500, 500),
-            dpi: 96,
-            is_primary: true,
-        };
-        let icons = vec![make_icon(0, "Games", 500, 500, 500, 500)];
-        let names: HashSet<String> = ["games".to_string()].into_iter().collect();
-        let plan = compute_categorized_icon_cutouts(
-            &icons,
-            ScreenRect::new(0, 0, 1920, 1080),
-            (0, 0),
-            &[degenerate_mon],
-            &names,
-        );
-        assert!(plan.cutout_rects.is_empty());
     }
 
     #[test]
@@ -1730,19 +2291,7 @@ mod tests {
     }
 
     #[test]
-    fn region_intact_predicate_and_categorized_fingerprint_detect_changes() {
-        // When cutouts > 0, only COMPLEXREGION (3) means our mask is intact;
-        // RGN_ERROR (0), NULLREGION (1), and SIMPLEREGION (2) mean Explorer wiped it!
-        assert!(is_window_rgn_type_intact(COMPLEXREGION.0, 5));
-        assert!(!is_window_rgn_type_intact(RGN_ERROR.0, 5));
-        assert!(!is_window_rgn_type_intact(1, 5)); // NULLREGION
-        assert!(!is_window_rgn_type_intact(SIMPLEREGION.0, 5));
-
-        // When cutouts == 0, RGN_ERROR (no custom region) or SIMPLEREGION is intact.
-        assert!(is_window_rgn_type_intact(RGN_ERROR.0, 0));
-        assert!(is_window_rgn_type_intact(SIMPLEREGION.0, 0));
-
-        // Order-independent fingerprint
+    fn categorized_fingerprint_is_order_independent_and_detects_changes() {
         let set_a: HashSet<String> = ["games", "work", "notes"].into_iter().map(String::from).collect();
         let set_b: HashSet<String> = ["notes", "games", "work"].into_iter().map(String::from).collect();
         let set_c: HashSet<String> = ["games", "work", "media"].into_iter().map(String::from).collect();
