@@ -1,0 +1,774 @@
+namespace tiledock.platform.window
+
+pub const DOCK_CLASS_NAME: str = "TileDockBarWnd"
+pub const PANEL_CLASS_NAME: str = "TileDockPanelWnd"
+pub const PREVIEW_CLASS_NAME: str = "TileDockPreviewWnd"
+pub const HOST_CLASS_NAME: str = "TileDockHostWnd"
+
+@derive(Copy, Eq, Show)
+pub struct CachedDib {
+    pub mem_dc: u64,
+    pub dib_bmp: u64,
+    pub old_obj: u64,
+    pub dib_bits: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayeredWindow {
+    pub hwnd: u64,
+    pub dib_cache: Option<CachedDib>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DockZOrderDecision {
+    NoActivate(i64),
+    ForceBottom,
+    PassThrough,
+}
+
+@derive(Eq, Show)
+pub struct DropPayload {
+    pub paths: Vec<str>,
+    pub drop_x: i32,
+    pub drop_y: i32,
+}
+
+pub fn to_wide(s: str) -> Vec<u16> {
+    tiledock.platform.utf8_to_utf16_nul(s)
+}
+
+pub fn needs_dib_reallocation(cache: Option<CachedDib>, width: u32, height: u32) -> bool {
+    match cache {
+        .Some(c) => c.width != width || c.height != height || c.mem_dc == 0u64 || c.dib_bmp == 0u64,
+        .None => true,
+    }
+}
+
+pub fn disable_dwm_transitions(hwnd: u64) needs { tiledock.platform.win32.Dwmapi } {
+    if hwnd == 0u64 {
+        return
+    }
+    let disable: [u32; 1] = [1u32]
+    let _ = tiledock.platform.win32.Dwmapi.dwm_set_window_attribute(
+        hwnd,
+        tiledock.platform.win32.DWMWA_TRANSITIONS_FORCEDISABLED,
+        disable,
+        4u32,
+    )
+}
+
+pub fn CachedDib.create(screen_dc: u64, width: u32, height: u32) -> CachedDib
+    needs { tiledock.platform.win32.Gdi32 }
+    fails { tiledock.platform.PlatformError }
+{
+    let mem_dc = tiledock.platform.win32.Gdi32.create_compatible_dc(screen_dc)
+    if mem_dc == 0u64 {
+        fail tiledock.platform.PlatformError.win32("CreateCompatibleDC failed")
+    }
+    let bmi = tiledock.platform.win32.make_top_down_bmi(width.to_i32(), height.to_i32())
+    let bits_ptr: u64 = 0u64
+    let dib_bmp = tiledock.platform.win32.Gdi32.create_dib_section(
+        mem_dc,
+        bmi,
+        tiledock.platform.win32.DIB_RGB_COLORS,
+        mut bits_ptr,
+        0u64,
+        0u32,
+    )
+    if dib_bmp == 0u64 || bits_ptr == 0u64 {
+        if dib_bmp != 0u64 {
+            let _ = tiledock.platform.win32.Gdi32.delete_object(dib_bmp)
+        }
+        let _ = tiledock.platform.win32.Gdi32.delete_dc(mem_dc)
+        fail tiledock.platform.PlatformError.win32("CreateDIBSection failed")
+    }
+    let old_obj = tiledock.platform.win32.Gdi32.select_object(mem_dc, dib_bmp)
+    CachedDib {
+        mem_dc,
+        dib_bmp,
+        old_obj,
+        dib_bits: bits_ptr,
+        width,
+        height,
+    }
+}
+
+pub fn CachedDib.release(dib: CachedDib) needs { tiledock.platform.win32.Gdi32 } {
+    if dib.mem_dc != 0u64 {
+        if dib.old_obj != 0u64 {
+            let _ = tiledock.platform.win32.Gdi32.select_object(dib.mem_dc, dib.old_obj)
+        }
+        if dib.dib_bmp != 0u64 {
+            let _ = tiledock.platform.win32.Gdi32.delete_object(dib.dib_bmp)
+        }
+        let _ = tiledock.platform.win32.Gdi32.delete_dc(dib.mem_dc)
+    } else if dib.dib_bmp != 0u64 {
+        let _ = tiledock.platform.win32.Gdi32.delete_object(dib.dib_bmp)
+    }
+}
+
+pub fn LayeredWindow.from_raw(hwnd: u64) -> LayeredWindow {
+    LayeredWindow { hwnd, dib_cache: .None }
+}
+
+pub fn LayeredWindow.hwnd_raw(w: LayeredWindow) -> u64 {
+    w.hwnd
+}
+
+pub fn LayeredWindow.cached_dib_size(w: LayeredWindow) -> Option<(u32, u32)> {
+    match w.dib_cache {
+        .Some(c) => .Some((c.width, c.height)),
+        .None => .None,
+    }
+}
+
+pub fn LayeredWindow.is_window(w: LayeredWindow) -> bool needs { tiledock.platform.win32.User32 } {
+    w.hwnd != 0u64 && tiledock.platform.win32.User32.is_window(w.hwnd) != 0
+}
+
+pub fn LayeredWindow.is_visible(w: LayeredWindow) -> bool needs { tiledock.platform.win32.User32 } {
+    w.hwnd != 0u64 && tiledock.platform.win32.User32.is_window_visible(w.hwnd) != 0
+}
+
+pub fn LayeredWindow.owner_hwnd_raw(w: LayeredWindow) -> u64 needs { tiledock.platform.win32.User32 } {
+    if w.hwnd == 0u64 {
+        return 0u64
+    }
+    tiledock.platform.win32.User32.get_window_long_ptr_w(
+        w.hwnd,
+        tiledock.platform.win32.GWLP_HWNDPARENT,
+    ).to_u64()
+}
+
+pub fn LayeredWindow.release_dib_cache(mut w: LayeredWindow) needs { tiledock.platform.win32.Gdi32 } {
+    if w.dib_cache is .Some(dib) {
+        dib.release()
+    }
+    w.dib_cache = .None
+}
+
+pub fn register_window_class(class_name: str, wnd_proc_addr: u64)
+    needs { tiledock.platform.win32.User32, tiledock.platform.win32.Kernel32 }
+    fails { tiledock.platform.PlatformError }
+{
+    let hmodule = tiledock.platform.win32.Kernel32.get_module_handle_w(.None)
+    if hmodule == 0u64 {
+        fail tiledock.platform.PlatformError.win32("GetModuleHandleW failed")
+    }
+    let cursor = tiledock.platform.win32.User32.load_cursor_w(
+        0u64,
+        tiledock.platform.win32.IDC_ARROW,
+    )
+    let wide = to_wide(class_name)
+    let wc = tiledock.platform.win32.WndClassExW {
+        cb_size: std.mem.size_of<tiledock.platform.win32.WndClassExW>().to_u32(),
+        style: tiledock.platform.win32.CS_HREDRAW | tiledock.platform.win32.CS_VREDRAW,
+        lpfn_wnd_proc: wnd_proc_addr,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: hmodule,
+        h_icon: 0u64,
+        h_cursor: cursor,
+        hbr_background: 0u64,
+        lpsz_menu_name: 0u64,
+        lpsz_class_name: 0u64,
+        h_icon_sm: 0u64,
+    }
+    let atom = tiledock.platform.win32.User32.register_class_ex_w(wc)
+    let _ = wide.len()
+    if atom == 0u16 {
+        let err = tiledock.platform.win32.Kernel32.get_last_error()
+        if err != tiledock.platform.win32.ERROR_CLASS_ALREADY_EXISTS {
+            fail tiledock.platform.PlatformError.win32("RegisterClassExW failed with code ${err}")
+        }
+    }
+}
+
+priv fn create_popup_window(
+    class_name: str,
+    title: str,
+    ex_style: u32,
+    width: i32,
+    height: i32,
+    user_data: i64,
+    accept_files: bool,
+    disable_transitions: bool,
+) -> LayeredWindow
+    needs {
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Kernel32,
+        tiledock.platform.win32.Shell32,
+        tiledock.platform.win32.Dwmapi,
+    }
+    fails { tiledock.platform.PlatformError }
+{
+    let hmodule = tiledock.platform.win32.Kernel32.get_module_handle_w(.None)
+    if hmodule == 0u64 {
+        fail tiledock.platform.PlatformError.win32("GetModuleHandleW failed")
+    }
+    let class_wide = to_wide(class_name)
+    let title_wide = to_wide(title)
+    let hwnd = tiledock.platform.win32.User32.create_window_ex_w(
+        ex_style,
+        class_wide,
+        title_wide,
+        tiledock.platform.win32.WS_POPUP,
+        0,
+        0,
+        width,
+        height,
+        0u64,
+        0u64,
+        hmodule,
+        user_data.to_u64(),
+    )
+    if hwnd == 0u64 {
+        fail tiledock.platform.PlatformError.win32("CreateWindowExW failed for ${class_name}")
+    }
+    let _ = tiledock.platform.win32.User32.set_window_long_ptr_w(
+        hwnd,
+        tiledock.platform.win32.GWLP_USERDATA,
+        user_data,
+    )
+    if accept_files {
+        tiledock.platform.win32.Shell32.drag_accept_files(hwnd, 1)
+    }
+    if disable_transitions {
+        disable_dwm_transitions(hwnd)
+    }
+    LayeredWindow.from_raw(hwnd)
+}
+
+pub fn LayeredWindow.create_dock(user_data: i64) -> LayeredWindow
+    needs {
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Kernel32,
+        tiledock.platform.win32.Shell32,
+        tiledock.platform.win32.Dwmapi,
+    }
+    fails { tiledock.platform.PlatformError }
+{
+    let ex = tiledock.platform.win32.WS_EX_LAYERED
+        | tiledock.platform.win32.WS_EX_TOOLWINDOW
+        | tiledock.platform.win32.WS_EX_NOACTIVATE
+    create_popup_window(DOCK_CLASS_NAME, "TileDock Bar", ex, 1, 1, user_data, true, true)?
+}
+
+pub fn LayeredWindow.create_panel(user_data: i64) -> LayeredWindow
+    needs {
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Kernel32,
+        tiledock.platform.win32.Shell32,
+        tiledock.platform.win32.Dwmapi,
+    }
+    fails { tiledock.platform.PlatformError }
+{
+    let ex = tiledock.platform.win32.WS_EX_LAYERED
+        | tiledock.platform.win32.WS_EX_TOOLWINDOW
+        | tiledock.platform.win32.WS_EX_NOACTIVATE
+        | tiledock.platform.win32.WS_EX_TOPMOST
+    create_popup_window(PANEL_CLASS_NAME, "TileDock Panel", ex, 1, 1, user_data, true, true)?
+}
+
+pub fn LayeredWindow.create_preview(user_data: i64) -> LayeredWindow
+    needs {
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Kernel32,
+        tiledock.platform.win32.Shell32,
+        tiledock.platform.win32.Dwmapi,
+    }
+    fails { tiledock.platform.PlatformError }
+{
+    let ex = tiledock.platform.win32.WS_EX_LAYERED
+        | tiledock.platform.win32.WS_EX_TOOLWINDOW
+        | tiledock.platform.win32.WS_EX_NOACTIVATE
+        | tiledock.platform.win32.WS_EX_TOPMOST
+    create_popup_window(PREVIEW_CLASS_NAME, "TileDock Preview", ex, 1, 1, user_data, false, true)?
+}
+
+pub fn LayeredWindow.create_hidden_owner(user_data: i64) -> LayeredWindow
+    needs {
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Kernel32,
+        tiledock.platform.win32.Shell32,
+        tiledock.platform.win32.Dwmapi,
+    }
+    fails { tiledock.platform.PlatformError }
+{
+    let ex = tiledock.platform.win32.WS_EX_TOOLWINDOW
+        | tiledock.platform.win32.WS_EX_NOACTIVATE
+    create_popup_window(HOST_CLASS_NAME, "TileDock Host", ex, 0, 0, user_data, false, false)?
+}
+
+pub fn validate_surface_for_present(surface: tiledock.platform.BgraSurface) -> u64
+    fails { tiledock.platform.PlatformError }
+{
+    let .Some(expected) = surface.expected_bytes() else {
+        fail tiledock.platform.PlatformError.win32("surface dimensions overflow")
+    }
+    if surface.pixels.len() < expected {
+        fail tiledock.platform.PlatformError.win32(
+            "surface pixel buffer too small: got ${surface.pixels.len()}, need ${expected}",
+        )
+    }
+    expected
+}
+
+pub fn LayeredWindow.present(
+    mut w: LayeredWindow,
+    surface: tiledock.platform.BgraSurface,
+    screen_x: i32,
+    screen_y: i32,
+)
+    needs { tiledock.platform.win32.User32, tiledock.platform.win32.Gdi32, std.Unsafe }
+    fails { tiledock.platform.PlatformError }
+{
+    if w.hwnd == 0u64 || surface.width == 0u32 || surface.height == 0u32 {
+        return
+    }
+    let expected_bytes = validate_surface_for_present(surface)?
+    let screen_dc = tiledock.platform.win32.Gdi32.get_dc(0u64)
+    if screen_dc == 0u64 {
+        fail tiledock.platform.PlatformError.win32("GetDC(NULL) failed")
+    }
+    if needs_dib_reallocation(w.dib_cache, surface.width, surface.height) {
+        w.release_dib_cache()
+        let created = try {
+            CachedDib.create(screen_dc, surface.width, surface.height)?
+        } catch {
+            err => {
+                let _ = tiledock.platform.win32.Gdi32.release_dc(0u64, screen_dc)
+                fail err
+            }
+        }
+        w.dib_cache = .Some(created)
+    }
+    let .Some(dib) = w.dib_cache else {
+        let _ = tiledock.platform.win32.Gdi32.release_dc(0u64, screen_dc)
+        fail tiledock.platform.PlatformError.win32("missing cached DIB")
+    }
+    let dst = std.ffi.MutPtr.from_raw<u8>(dib.dib_bits)
+    let i: u64 = 0u64
+    while i < expected_bytes {
+        dst.write_at(i, surface.pixels[i])
+        i = i + 1u64
+    }
+    let dst_pt = tiledock.platform.win32.Point { x: screen_x, y: screen_y }
+    let src_pt = tiledock.platform.win32.Point { x: 0, y: 0 }
+    let size = tiledock.platform.win32.Size {
+        cx: surface.width.to_i32(),
+        cy: surface.height.to_i32(),
+    }
+    let blend = tiledock.platform.win32.make_alpha_blend_function()
+    let ok = tiledock.platform.win32.User32.update_layered_window(
+        w.hwnd,
+        screen_dc,
+        dst_pt,
+        size,
+        dib.mem_dc,
+        src_pt,
+        0u32,
+        blend,
+        tiledock.platform.win32.ULW_ALPHA,
+    )
+    let _ = tiledock.platform.win32.Gdi32.release_dc(0u64, screen_dc)
+    if ok == 0 {
+        fail tiledock.platform.PlatformError.win32("UpdateLayeredWindow failed")
+    }
+}
+
+pub fn LayeredWindow.show_no_activate(w: LayeredWindow, topmost: bool)
+    needs { tiledock.platform.win32.User32 }
+{
+    if w.hwnd == 0u64 {
+        return
+    }
+    let ex = tiledock.platform.win32.User32.get_window_long_ptr_w(
+        w.hwnd,
+        tiledock.platform.win32.GWL_EXSTYLE,
+    )
+    let desired = ex | tiledock.platform.win32.WS_EX_NOACTIVATE.to_i64()
+    if desired != ex {
+        let _ = tiledock.platform.win32.User32.set_window_long_ptr_w(
+            w.hwnd,
+            tiledock.platform.win32.GWL_EXSTYLE,
+            desired,
+        )
+    }
+    let insert_after = if topmost {
+        tiledock.platform.win32.HWND_TOPMOST
+    } else {
+        tiledock.platform.win32.HWND_BOTTOM
+    }
+    let flags = tiledock.platform.win32.SWP_NOMOVE
+        | tiledock.platform.win32.SWP_NOSIZE
+        | tiledock.platform.win32.SWP_NOACTIVATE
+        | tiledock.platform.win32.SWP_SHOWWINDOW
+        | tiledock.platform.win32.SWP_FRAMECHANGED
+    let _ = tiledock.platform.win32.User32.set_window_pos(w.hwnd, insert_after, 0, 0, 0, 0, flags)
+    let _ = tiledock.platform.win32.User32.show_window(
+        w.hwnd,
+        tiledock.platform.win32.SW_SHOWNOACTIVATE,
+    )
+}
+
+pub fn LayeredWindow.show_and_focus(w: LayeredWindow) needs { tiledock.platform.win32.User32 } {
+    if w.hwnd == 0u64 {
+        return
+    }
+    let ex = tiledock.platform.win32.User32.get_window_long_ptr_w(
+        w.hwnd,
+        tiledock.platform.win32.GWL_EXSTYLE,
+    )
+    let desired = ex & ~tiledock.platform.win32.WS_EX_NOACTIVATE.to_i64()
+    if desired != ex {
+        let _ = tiledock.platform.win32.User32.set_window_long_ptr_w(
+            w.hwnd,
+            tiledock.platform.win32.GWL_EXSTYLE,
+            desired,
+        )
+    }
+    let flags = tiledock.platform.win32.SWP_NOMOVE
+        | tiledock.platform.win32.SWP_NOSIZE
+        | tiledock.platform.win32.SWP_SHOWWINDOW
+        | tiledock.platform.win32.SWP_FRAMECHANGED
+    let _ = tiledock.platform.win32.User32.set_window_pos(
+        w.hwnd,
+        tiledock.platform.win32.HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        flags,
+    )
+    let _ = tiledock.platform.win32.User32.show_window(w.hwnd, tiledock.platform.win32.SW_SHOW)
+    let _ = tiledock.platform.win32.User32.set_foreground_window(w.hwnd)
+    let _ = tiledock.platform.win32.User32.set_focus(w.hwnd)
+}
+
+pub fn LayeredWindow.hide(w: LayeredWindow) needs { tiledock.platform.win32.User32 } {
+    if w.hwnd == 0u64 {
+        return
+    }
+    let _ = tiledock.platform.win32.User32.show_window(w.hwnd, tiledock.platform.win32.SW_HIDE)
+}
+
+pub fn LayeredWindow.attach_to_desktop_owner(w: LayeredWindow, owner_hwnd: Option<u64>)
+    needs { tiledock.platform.win32.User32 }
+{
+    if w.hwnd == 0u64 {
+        return
+    }
+    let .Some(owner) = owner_hwnd else {
+        return
+    }
+    if owner == 0u64 {
+        return
+    }
+    let _ = tiledock.platform.win32.User32.set_window_long_ptr_w(
+        w.hwnd,
+        tiledock.platform.win32.GWLP_HWNDPARENT,
+        owner.to_i64(),
+    )
+    let flags = tiledock.platform.win32.SWP_NOMOVE
+        | tiledock.platform.win32.SWP_NOSIZE
+        | tiledock.platform.win32.SWP_NOACTIVATE
+    let _ = tiledock.platform.win32.User32.set_window_pos(
+        w.hwnd,
+        tiledock.platform.win32.HWND_BOTTOM,
+        0,
+        0,
+        0,
+        0,
+        flags,
+    )
+}
+
+pub fn LayeredWindow.destroy(mut w: LayeredWindow)
+    needs { tiledock.platform.win32.User32, tiledock.platform.win32.Gdi32 }
+{
+    w.release_dib_cache()
+    if w.hwnd != 0u64 {
+        let _ = tiledock.platform.win32.User32.set_window_long_ptr_w(
+            w.hwnd,
+            tiledock.platform.win32.GWLP_USERDATA,
+            0,
+        )
+        let _ = tiledock.platform.win32.User32.destroy_window(w.hwnd)
+        w.hwnd = 0u64
+    }
+}
+
+pub fn classify_dock_zorder_message(msg: u32) -> DockZOrderDecision {
+    if msg == tiledock.platform.win32.WM_MOUSEACTIVATE {
+        .NoActivate(tiledock.platform.win32.MA_NOACTIVATE)
+    } else if msg == tiledock.platform.win32.WM_WINDOWPOSCHANGING {
+        .ForceBottom
+    } else {
+        .PassThrough
+    }
+}
+
+pub fn handle_dock_zorder_message(
+    hwnd: u64,
+    msg: u32,
+    w_param: u64,
+    l_param: i64,
+) -> Option<i64>
+    needs { tiledock.platform.win32.User32, std.Unsafe }
+{
+    match classify_dock_zorder_message(msg) {
+        .NoActivate(res) => .Some(res),
+        .ForceBottom => {
+            if l_param != 0 {
+                let wp_ptr = std.ffi.MutPtr.from_raw<tiledock.platform.win32.WindowPos>(
+                    l_param.to_u64(),
+                )
+                let wp = wp_ptr.read()
+                let updated = tiledock.platform.win32.WindowPos {
+                    hwnd_insert_after: tiledock.platform.win32.HWND_BOTTOM,
+                    ..wp
+                }
+                wp_ptr.write(move updated)
+            }
+            .Some(tiledock.platform.win32.User32.def_window_proc_w(hwnd, msg, w_param, l_param))
+        }
+        .PassThrough => .None,
+    }
+}
+
+pub fn window_from_point(x: i32, y: i32) -> u64 needs { tiledock.platform.win32.User32 } {
+    tiledock.platform.win32.User32.window_from_point(
+        move tiledock.platform.win32.Point { x, y },
+    )
+}
+
+pub fn register_session_notification(hwnd: u64) -> bool
+    needs { tiledock.platform.win32.Wtsapi32 }
+{
+    if hwnd == 0u64 {
+        return false
+    }
+    tiledock.platform.win32.Wtsapi32.wts_register_session_notification(
+        hwnd,
+        tiledock.platform.win32.NOTIFY_FOR_THIS_SESSION,
+    ) != 0
+}
+
+pub fn unregister_session_notification(hwnd: u64) needs { tiledock.platform.win32.Wtsapi32 } {
+    if hwnd == 0u64 {
+        return
+    }
+    let _ = tiledock.platform.win32.Wtsapi32.wts_unregister_session_notification(hwnd)
+}
+
+pub fn register_taskbar_created_msg() -> u32 needs { tiledock.platform.win32.User32 } {
+    let wide = to_wide("TaskbarCreated")
+    tiledock.platform.win32.User32.register_window_message_w(wide)
+}
+
+pub fn track_mouse_leave(hwnd: u64) needs { tiledock.platform.win32.User32 } {
+    if hwnd == 0u64 {
+        return
+    }
+    let tme = tiledock.platform.win32.TrackMouseEvent {
+        cb_size: std.mem.size_of<tiledock.platform.win32.TrackMouseEvent>().to_u32(),
+        dw_flags: tiledock.platform.win32.TME_LEAVE,
+        hwnd_track: hwnd,
+        dw_hover_time: 0u32,
+    }
+    let _ = tiledock.platform.win32.User32.track_mouse_event(mut tme)
+}
+
+pub fn extract_drop_files(hdrop: u64) -> DropPayload needs { tiledock.platform.win32.Shell32 } {
+    let pt = tiledock.platform.win32.Point { x: 0, y: 0 }
+    let _ = tiledock.platform.win32.Shell32.drag_query_point(hdrop, mut pt)
+    let count = tiledock.platform.win32.Shell32.drag_query_file_count(
+        hdrop,
+        0xFFFFFFFFu32,
+        0u64,
+        0u32,
+    )
+    let paths = Vec.new<str>()
+    let i: u32 = 0u32
+    while i < count {
+        let len = tiledock.platform.win32.Shell32.drag_query_file_count(hdrop, i, 0u64, 0u32)
+        if len > 0u32 {
+            let buf = Vec.filled<u16>(len.to_u64() + 1u64, 0u16)
+            let copied = tiledock.platform.win32.Shell32.drag_query_file_w(
+                hdrop,
+                i,
+                mut buf.view_of_mut(),
+                len + 1u32,
+            )
+            if copied > 0u32 {
+                let s = tiledock.platform.utf16_to_utf8(buf.view_of()[0u64..copied.to_u64()])
+                paths.push(move s)
+            }
+        }
+        i = i + 1u32
+    }
+    tiledock.platform.win32.Shell32.drag_finish(hdrop)
+    DropPayload {
+        paths,
+        drop_x: pt.x,
+        drop_y: pt.y,
+    }
+}
+
+pub fn get_cursor_screen_pos() -> Option<(i32, i32)> needs { tiledock.platform.win32.User32 } {
+    let pt = tiledock.platform.win32.Point { x: 0, y: 0 }
+    if tiledock.platform.win32.User32.get_cursor_pos(mut pt) != 0 {
+        .Some((pt.x, pt.y))
+    } else {
+        .None
+    }
+}
+
+pub fn client_to_screen(hwnd: u64, x: i32, y: i32) -> (i32, i32)
+    needs { tiledock.platform.win32.User32 }
+{
+    let pt = tiledock.platform.win32.Point { x, y }
+    let _ = tiledock.platform.win32.User32.client_to_screen(hwnd, mut pt)
+    (pt.x, pt.y)
+}
+
+pub fn set_timer(hwnd: u64, id: u64, interval_ms: u32) needs { tiledock.platform.win32.User32 } {
+    if hwnd == 0u64 {
+        return
+    }
+    let _ = tiledock.platform.win32.User32.set_timer(hwnd, id, interval_ms, 0u64)
+}
+
+pub fn kill_timer(hwnd: u64, id: u64) needs { tiledock.platform.win32.User32 } {
+    if hwnd == 0u64 {
+        return
+    }
+    let _ = tiledock.platform.win32.User32.kill_timer(hwnd, id)
+}
+
+pub fn post_icon_ready(hwnd: u64) needs { tiledock.platform.win32.User32 } {
+    if hwnd == 0u64 {
+        return
+    }
+    let _ = tiledock.platform.win32.User32.post_message_w(
+        hwnd,
+        tiledock.platform.win32.WM_APP_ICON_READY,
+        0u64,
+        0,
+    )
+}
+
+pub fn post_media_frame(hwnd: u64, slot: u64) needs { tiledock.platform.win32.User32 } {
+    if hwnd == 0u64 {
+        return
+    }
+    let _ = tiledock.platform.win32.User32.post_message_w(
+        hwnd,
+        tiledock.platform.win32.WM_APP_MEDIA_FRAME,
+        slot,
+        0,
+    )
+}
+
+pub fn set_capture(hwnd: u64) needs { tiledock.platform.win32.User32 } {
+    if hwnd != 0u64 {
+        let _ = tiledock.platform.win32.User32.set_capture(hwnd)
+    }
+}
+
+pub fn release_capture() needs { tiledock.platform.win32.User32 } {
+    let _ = tiledock.platform.win32.User32.release_capture()
+}
+
+pub fn is_shift_pressed() -> bool needs { tiledock.platform.win32.User32 } {
+    let state = tiledock.platform.win32.User32.get_key_state(
+        tiledock.platform.win32.VK_SHIFT.to_i32(),
+    )
+    (state.to_u16() & 0x8000u16) != 0u16
+}
+
+pub fn is_alt_pressed() -> bool needs { tiledock.platform.win32.User32 } {
+    let state = tiledock.platform.win32.User32.get_key_state(
+        tiledock.platform.win32.VK_MENU.to_i32(),
+    )
+    (state.to_u16() & 0x8000u16) != 0u16
+}
+
+pub fn unpack_lparam_xy(l_param: i64) -> (i32, i32) {
+    let raw = l_param.to_u64()
+    let x = (raw & 0xFFFFu64).to_u16().to_i16().to_i32()
+    let y = ((raw >> 16u64) & 0xFFFFu64).to_u16().to_i16().to_i32()
+    (x, y)
+}
+
+pub fn unpack_wheel_delta(w_param: u64) -> i16 {
+    ((w_param >> 16u64) & 0xFFFFu64).to_u16().to_i16()
+}
+
+pub fn unpack_xbutton(w_param: u64) -> u16 {
+    ((w_param >> 16u64) & 0xFFFFu64).to_u16()
+}
+
+pub fn decode_xbutton_nav(w_param: u64) -> Option<tiledock.platform.NavAction> {
+    let xbtn = unpack_xbutton(w_param)
+    if xbtn == tiledock.platform.win32.XBUTTON1_ID {
+        .Some(.Back)
+    } else if xbtn == tiledock.platform.win32.XBUTTON2_ID {
+        .Some(.Forward)
+    } else {
+        .None
+    }
+}
+
+pub fn decode_keyboard_nav(
+    vk: u16,
+    alt_pressed: bool,
+    shift_pressed: bool,
+) -> Option<tiledock.platform.NavAction> {
+    if vk == tiledock.platform.win32.VK_LEFT {
+        .Some(if alt_pressed { .Back } else { .Left })
+    } else if vk == tiledock.platform.win32.VK_RIGHT {
+        .Some(if alt_pressed { .Forward } else { .Right })
+    } else if vk == tiledock.platform.win32.VK_UP {
+        .Some(.Up)
+    } else if vk == tiledock.platform.win32.VK_DOWN {
+        .Some(.Down)
+    } else if vk == tiledock.platform.win32.VK_TAB {
+        .Some(if shift_pressed { .ShiftTab } else { .Tab })
+    } else if vk == tiledock.platform.win32.VK_RETURN {
+        .Some(.Enter)
+    } else if vk == tiledock.platform.win32.VK_SPACE {
+        .Some(.Space)
+    } else if vk == tiledock.platform.win32.VK_BACK {
+        .Some(.Backspace)
+    } else if vk == tiledock.platform.win32.VK_ESCAPE {
+        .Some(.Escape)
+    } else if vk == tiledock.platform.win32.VK_M {
+        .Some(.ToggleMute)
+    } else {
+        .None
+    }
+}
+
+pub fn post_quit() needs { tiledock.platform.win32.User32 } {
+    tiledock.platform.win32.User32.post_quit_message(0)
+}
+
+pub fn run_message_loop() needs { tiledock.platform.win32.User32 } {
+    let msg = tiledock.platform.win32.Msg {
+        hwnd: 0u64,
+        message: 0u32,
+        w_param: 0u64,
+        l_param: 0,
+        time: 0u32,
+        pt: tiledock.platform.win32.Point { x: 0, y: 0 },
+        l_private: 0u32,
+    }
+    while tiledock.platform.win32.User32.get_message_w(mut msg, 0u64, 0u32, 0u32) > 0 {
+        let _ = tiledock.platform.win32.User32.translate_message(msg)
+        let _ = tiledock.platform.win32.User32.dispatch_message_w(msg)
+    }
+}
