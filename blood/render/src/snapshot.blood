@@ -1,0 +1,319 @@
+namespace tiledock_render
+
+pub struct SnapshotOutput {
+    pub filename: str,
+    pub surface: BgraSurface,
+    pub png_bytes: Vec<u8>,
+}
+
+pub fn make_synthetic_media_frame(w: u32, h: u32, is_video: bool, muted: bool) -> MediaFrame {
+    let cw = clamp_u32(w, 1, MAX_SURFACE_DIM)
+    let ch = clamp_u32(h, 1, MAX_SURFACE_DIM)
+    let pixels = Vec.filled<u8>(cw.to_u64() * ch.to_u64() * 4, 0u8)
+    for y in 0u32..ch {
+        for x in 0u32..cw {
+            let i = (y.to_u64() * cw.to_u64() + x.to_u64()) * 4
+            pixels[i] = (30u32 + (x * 180) / cw).to_u8()
+            pixels[i + 1] = (45u32 + (y * 160) / ch).to_u8()
+            pixels[i + 2] = if is_video { 195u8 } else { 230u8 }
+            pixels[i + 3] = 255u8
+        }
+    }
+    MediaFrame {
+        image: RgbaImage { width: cw, height: ch, pixels },
+        source_w: 1920,
+        source_h: 1080,
+        is_video,
+        is_animated: is_video,
+        muted,
+        paused: false,
+        ffmpeg_available: true,
+    }
+}
+
+priv fn make_demo_item(id: str, label: str, kind: ItemKind) -> TileItem {
+    TileItem {
+        id: id.clone(),
+        label: label.clone(),
+        path: "C:\\Demo\\${id}",
+        kind,
+        missing: false,
+    }
+}
+
+pub fn build_demo_config() -> AppConfig {
+    let games_items = Vec.new<TileItem>()
+    games_items.push(make_demo_item("g1", "Game Launcher", ItemKind.App))
+    games_items.push(make_demo_item("g2", "Space Arena", ItemKind.Url))
+    games_items.push(make_demo_item("g3", "Gameplay Clip.mp4", ItemKind.Video))
+    games_items.push(make_demo_item("g4", "Retro Emulator", ItemKind.App))
+    games_items.push(make_demo_item("g5", "Controller Hub", ItemKind.App))
+    games_items.push(make_demo_item("g6", "Capture Deck", ItemKind.App))
+
+    let work_items = Vec.new<TileItem>()
+    work_items.push(make_demo_item("w1", "Projects", ItemKind.Folder))
+    work_items.push(make_demo_item("w2", "Code Editor", ItemKind.App))
+    work_items.push(make_demo_item("w3", "Terminal", ItemKind.App))
+    work_items.push(make_demo_item("w4", "Design Specs.pdf", ItemKind.File))
+
+    let tools_items = Vec.new<TileItem>()
+    tools_items.push(make_demo_item("t1", "System Monitor", ItemKind.App))
+    tools_items.push(make_demo_item("t2", "Audio Mixer", ItemKind.App))
+    tools_items.push(make_demo_item("t3", "Archive Tool", ItemKind.App))
+
+    let photos_items = Vec.new<TileItem>()
+    photos_items.push(make_demo_item("p0", "Aurora.png", ItemKind.Image))
+    photos_items.push(make_demo_item("p1", "DemoLoop.gif", ItemKind.Image))
+    photos_items.push(make_demo_item("p2", "StudioClip.mp4", ItemKind.Video))
+    photos_items.push(make_demo_item("p3", "Wallpapers", ItemKind.Folder))
+    photos_items.push(make_demo_item("p4", "Skyline.png", ItemKind.Image))
+    photos_items.push(make_demo_item("p5", "MacroShot.jpg", ItemKind.Image))
+
+    let files_items = Vec.new<TileItem>()
+    files_items.push(make_demo_item("f1", "Documents", ItemKind.Folder))
+    files_items.push(make_demo_item("f2", "Recycle Bin", ItemKind.ShellSpecial))
+
+    let categories = Vec.new<Category>()
+    categories.push(Category { id: "games", name: "Games", items: games_items })
+    categories.push(Category { id: "work", name: "Work", items: work_items })
+    categories.push(Category { id: "tools", name: "Tools", items: tools_items })
+    categories.push(Category { id: "images", name: "Images", items: photos_items })
+    categories.push(Category { id: "files", name: "Files", items: files_items })
+
+    let bars = Vec.new<DockBarConfig>()
+    bars.push(DockBarConfig {
+        id: "main",
+        name: "Main Bar",
+        monitor_name: .None,
+        dock_edge: DockEdge.Top,
+        orientation: BarOrientation.Horizontal,
+        position_x: .None,
+        position_y: .None,
+        locked: true,
+        hide_monitor_icons: true,
+        categories,
+    })
+
+    AppConfig { version: 3, bars }
+}
+
+priv fn find_category_index(config: AppConfig, target_name: str, fallback: u64) -> Option<u64> {
+    if config.bars.is_empty() {
+        return .None
+    }
+    let cats = config.bars[0].categories
+    for i in 0u64..cats.len() {
+        if ascii_eq_ignore_case(cats[i].name, target_name) {
+            return .Some(i)
+        }
+    }
+    if fallback < cats.len() {
+        .Some(fallback)
+    } else if !cats.is_empty() {
+        .Some(0u64)
+    } else {
+        .None
+    }
+}
+
+priv fn pack_snapshot(filename: str, move surface: BgraSurface) -> SnapshotOutput fails { PngError } {
+    let png_bytes = encode_surface_png(surface)?
+    SnapshotOutput {
+        filename: filename.clone(),
+        surface: move surface,
+        png_bytes,
+    }
+}
+
+pub fn generate_snapshot_set(
+    config: AppConfig,
+    monitor: MonitorInfo,
+    icons: IconStore,
+) -> Vec<SnapshotOutput> fails { PngError } {
+    let renderer = Renderer.new(Theme.default_dark())
+    let out = Vec.new<SnapshotOutput>()
+
+    let state_idle = UiState {}
+    let surf_idle = renderer.render_composite_preview(config, monitor, state_idle, icons, .None, .None)
+    out.push(pack_snapshot("01_dock_idle.png", move surf_idle)?)
+
+    let games_idx = find_category_index(config, "Games", 0)
+    let games_mode = match games_idx {
+        .Some(ci) => PanelMode.HoverPeek { bar_idx: 0, category_idx: ci },
+        .None => PanelMode.Closed,
+    }
+    let state_hover = UiState {
+        mode: games_mode,
+        hovered_bar_idx: .Some(0u64),
+        hovered_tile: games_idx,
+    }
+    let surf_hover = renderer.render_composite_preview(config, monitor, state_hover, icons, .None, .None)
+    out.push(pack_snapshot("02_hover_games.png", move surf_hover)?)
+
+    let images_idx = find_category_index(config, "Images", 3)
+    let images_mode = match images_idx {
+        .Some(ci) => PanelMode.Locked { bar_idx: 0, category_idx: ci, focus_idx: .Some(0u64) },
+        .None => PanelMode.Closed,
+    }
+    let state_images = UiState {
+        mode: images_mode,
+        hovered_bar_idx: .Some(0u64),
+        hovered_tile: images_idx,
+    }
+    let surf_images = renderer.render_composite_preview(config, monitor, state_images, icons, .None, .None)
+    out.push(pack_snapshot("03_locked_images.png", move surf_images)?)
+
+    let work_idx = find_category_index(config, "Work", 1)
+    let work_mode = match work_idx {
+        .Some(ci) => PanelMode.Locked { bar_idx: 0, category_idx: ci, focus_idx: .Some(1u64) },
+        .None => PanelMode.Closed,
+    }
+    let target_tile: Option<(u64, u64)> = match find_category_index(config, "Tools", 2) {
+        .Some(ci) => .Some((0u64, ci)),
+        .None => .None,
+    }
+    let state_sort = UiState {
+        mode: work_mode,
+        edit_mode: true,
+        drop_target_tile: target_tile,
+    }
+    let surf_sort = renderer.render_composite_preview(config, monitor, state_sort, icons, .None, .None)
+    out.push(pack_snapshot("04_sort_work.png", move surf_sort)?)
+
+    out
+}
+
+pub fn generate_snapshot_demo_set(monitor: MonitorInfo) -> Vec<SnapshotOutput> fails { PngError } {
+    let config = build_demo_config()
+    let icons = IconStore.synthetic()
+    let renderer = Renderer.new(Theme.default_dark())
+    let out = Vec.new<SnapshotOutput>()
+
+    let surf_overview = renderer.render_composite_preview(config, monitor, UiState {}, icons, .None, .None)
+    out.push(pack_snapshot("01_dock_overview.png", move surf_overview)?)
+
+    let media_cat_idx = 3u64
+    let hover_frame = make_synthetic_media_frame(160, 100, false, false)
+    let hp = HoverPreviewState {
+        path: "C:\\Demo\\p0",
+        label: "Aurora.png",
+        kind: ItemKind.Image,
+        item_screen_rect: Rect.new(0.0, 0.0, 0.0, 0.0),
+        muted: true,
+    }
+    let state_hover = UiState {
+        mode: PanelMode.HoverPeek { bar_idx: 0, category_idx: media_cat_idx },
+        hovered_bar_idx: .Some(0u64),
+        hovered_tile: .Some(media_cat_idx),
+        hovered_item: .Some(0u64),
+        hover_preview: .Some(hp),
+    }
+    let surf_hover = renderer.render_composite_preview(config, monitor, state_hover, icons, .None, .Some(hover_frame))
+    out.push(pack_snapshot("02_instant_hover_panel.png", move surf_hover)?)
+
+    let exp_entries = Vec.new<ExplorerEntry>()
+    exp_entries.push(ExplorerEntry { name: "Releases", path: "C:\\Demo\\Projects\\Releases", kind: ItemKind.Folder, is_dir: true, size_bytes: .None })
+    exp_entries.push(ExplorerEntry { name: "Aurora.png", path: "C:\\Demo\\Projects\\Aurora.png", kind: ItemKind.Image, is_dir: false, size_bytes: .Some(512000u64) })
+    exp_entries.push(ExplorerEntry { name: "DemoReel.mp4", path: "C:\\Demo\\Projects\\DemoReel.mp4", kind: ItemKind.Video, is_dir: false, size_bytes: .Some(8420000u64) })
+    exp_entries.push(ExplorerEntry { name: "Roadmap.pdf", path: "C:\\Demo\\Projects\\Roadmap.pdf", kind: ItemKind.File, is_dir: false, size_bytes: .Some(184000u64) })
+    let exp = ExplorerState.new(0, 1, "C:\\Demo\\Projects", move exp_entries)
+    exp.history.push("C:\\Demo\\Projects\\Releases")
+    exp.hovered_idx = .Some(0u64)
+    exp.focus_idx = .None
+    let state_exp = UiState {
+        mode: PanelMode.Locked { bar_idx: 0, category_idx: 1, focus_idx: .None },
+        hovered_bar_idx: .Some(0u64),
+        hovered_tile: .Some(1u64),
+        explorer: .Some(exp),
+    }
+    let surf_exp = renderer.render_composite_preview(config, monitor, state_exp, icons, .None, .None)
+    out.push(pack_snapshot("03_in_app_explorer.png", move surf_exp)?)
+
+    let playlist = Vec.new<MediaItemRef>()
+    playlist.push(MediaItemRef { label: "DemoLoop.gif", path: "C:\\Demo\\DemoLoop.gif", kind: ItemKind.Image })
+    playlist.push(MediaItemRef { label: "StudioClip.mp4", path: "C:\\Demo\\StudioClip.mp4", kind: ItemKind.Video })
+    let mv = MediaViewerState {
+        origin: MediaViewerOrigin.Category { bar_idx: 0, category_idx: media_cat_idx },
+        playlist,
+        current_idx: 0,
+        muted: false,
+        paused: false,
+    }
+    let viewer_frame = make_synthetic_media_frame(200, 120, false, false)
+    let state_mv = UiState {
+        mode: PanelMode.Locked { bar_idx: 0, category_idx: media_cat_idx, focus_idx: .None },
+        hovered_bar_idx: .Some(0u64),
+        hovered_tile: .Some(media_cat_idx),
+        media_viewer: .Some(mv),
+    }
+    let surf_mv = renderer.render_composite_preview(config, monitor, state_mv, icons, .Some(viewer_frame), .None)
+    out.push(pack_snapshot("04_media_viewer.png", move surf_mv)?)
+
+    let unlocked_cfg = build_demo_config()
+    unlocked_cfg.bars[0].locked = false
+    let drag = BarDragState {
+        bar_idx: 0,
+        grab_offset_px: Point.new(20.0, 20.0),
+        target_monitor_name: monitor.name.clone(),
+        snapped_rel_x: 12,
+        snapped_rel_y: 12,
+        inferred_edge: DockEdge.Top,
+        snapped_x: .Some(SnapGuide.Center),
+        snapped_y: .Some(SnapGuide.EdgeStart),
+        hint_label: "${monitor.short_name()} · Top Center",
+    }
+    let state_sort = UiState {
+        mode: PanelMode.Locked { bar_idx: 0, category_idx: 0, focus_idx: .Some(0u64) },
+        edit_mode: true,
+        dragging_bar: .Some(drag),
+    }
+    let surf_sort = renderer.render_composite_preview(unlocked_cfg, monitor, state_sort, icons, .None, .None)
+    out.push(pack_snapshot("05_sort_and_multi_bar.png", move surf_sort)?)
+
+    out
+}
+
+pub fn run_snapshot(
+    config: AppConfig,
+    monitor: MonitorInfo,
+    icons: IconStore,
+    out_dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { PngError } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail PngError.IoFailed,
+    }
+    let outputs = generate_snapshot_set(config, monitor, icons)?
+    let written = Vec.new<str>()
+    for i in 0u64..outputs.len() {
+        let full = std.path.join(out_dir, outputs[i].filename)
+        try {
+            std.sys.Fs.write(full, outputs[i].png_bytes)?
+        } catch {
+            std.sys.IoError { .. } => fail PngError.IoFailed,
+        }
+        written.push(full)
+    }
+    written
+}
+
+pub fn run_snapshot_demo(monitor: MonitorInfo, out_dir: str) -> Vec<str> needs { std.sys.Fs } fails { PngError } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail PngError.IoFailed,
+    }
+    let outputs = generate_snapshot_demo_set(monitor)?
+    let written = Vec.new<str>()
+    for i in 0u64..outputs.len() {
+        let full = std.path.join(out_dir, outputs[i].filename)
+        try {
+            std.sys.Fs.write(full, outputs[i].png_bytes)?
+        } catch {
+            std.sys.IoError { .. } => fail PngError.IoFailed,
+        }
+        written.push(full)
+    }
+    written
+}

@@ -1,0 +1,317 @@
+namespace tiledock_render
+
+@derive(Copy, Eq)
+pub enum PngError {
+    InvalidDimensions,
+    TruncatedBuffer,
+    InvalidSignature,
+    BadChunkCrc,
+    InvalidHeader,
+    InvalidZlib,
+    ChecksumMismatch,
+    IoFailed,
+}
+
+pub struct DecodedPng {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    pub rgba: Vec<u8>,
+}
+
+@overflow(wrap)
+priv fn crc32_update_byte(crc: u32, b: u8) -> u32 {
+    let c = crc ^ b.to_u32()
+    for _ in 0u32..8 {
+        if (c & 1u32) != 0 {
+            c = (c >> 1u32) ^ 0xEDB88320u32
+        } else {
+            c = c >> 1u32
+        }
+    }
+    c
+}
+
+@overflow(wrap)
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..data.len() {
+        crc = crc32_update_byte(crc, data[i])
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+@overflow(wrap)
+priv fn crc32_chunk(tag: [u8], payload: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..tag.len() {
+        crc = crc32_update_byte(crc, tag[i])
+    }
+    for i in 0u64..payload.len() {
+        crc = crc32_update_byte(crc, payload[i])
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+pub fn adler32(data: [u8]) -> u32 {
+    let s1 = 1u32
+    let s2 = 0u32
+    for i in 0u64..data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    (s2 << 16u32) | s1
+}
+
+priv fn push_png_chunk(mut out: Vec<u8>, b0: u8, b1: u8, b2: u8, b3: u8, payload: [u8]) {
+    let tag = [b0, b1, b2, b3]
+    out.push_u32_be(payload.len().to_u32())
+    out.push(b0)
+    out.push(b1)
+    out.push(b2)
+    out.push(b3)
+    for i in 0u64..payload.len() {
+        out.push(payload[i])
+    }
+    let crc = crc32_chunk(tag, payload)
+    out.push_u32_be(crc)
+}
+
+priv fn read_u32_be(data: [u8], offset: u64) -> u32 fails { PngError } {
+    if offset + 4 > data.len() {
+        fail PngError.TruncatedBuffer
+    }
+    (data[offset].to_u32() << 24u32)
+        | (data[offset + 1].to_u32() << 16u32)
+        | (data[offset + 2].to_u32() << 8u32)
+        | data[offset + 3].to_u32()
+}
+
+priv fn read_u16_le(data: [u8], offset: u64) -> u16 fails { PngError } {
+    if offset + 2 > data.len() {
+        fail PngError.TruncatedBuffer
+    }
+    data[offset].to_u16() | (data[offset + 1].to_u16() << 8u16)
+}
+
+pub fn encode_rgba_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { PngError } {
+    if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+        fail PngError.InvalidDimensions
+    }
+    let row_bytes = width.to_u64() * 4
+    let expected = row_bytes * height.to_u64()
+    if rgba.len() < expected {
+        fail PngError.TruncatedBuffer
+    }
+
+    let raw_len = height.to_u64() * (1 + row_bytes)
+    let raw = Vec.with_capacity<u8>(raw_len)
+    for y in 0u64..height.to_u64() {
+        raw.push(0u8)
+        let src_row = y * row_bytes
+        for x in 0u64..row_bytes {
+            raw.push(rgba[src_row + x])
+        }
+    }
+
+    let block_count = if raw_len == 0 { 1u64 } else { (raw_len + 65534) / 65535 }
+    let zlib = Vec.with_capacity<u8>(2 + raw_len + block_count * 5 + 4)
+    zlib.push(0x78u8)
+    zlib.push(0x01u8)
+
+    let pos = 0u64
+    while pos < raw_len {
+        let remaining = raw_len - pos
+        let chunk_len = if remaining > 65535 { 65535u64 } else { remaining }
+        let is_final = pos + chunk_len >= raw_len
+        zlib.push(if is_final { 1u8 } else { 0u8 })
+        let len16 = chunk_len.to_u16()
+        let nlen16 = len16 ^ 0xFFFFu16
+        zlib.push_u16_le(len16)
+        zlib.push_u16_le(nlen16)
+        for i in 0u64..chunk_len {
+            zlib.push(raw[pos + i])
+        }
+        pos = pos + chunk_len
+    }
+    let adler = adler32(raw.view_of())
+    zlib.push_u32_be(adler)
+
+    let out = Vec.with_capacity<u8>(8 + 25 + 12 + zlib.len() + 12)
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+
+    let ihdr = Vec.with_capacity<u8>(13)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    push_png_chunk(mut out, 73u8, 72u8, 68u8, 82u8, ihdr.view_of())
+    push_png_chunk(mut out, 73u8, 68u8, 65u8, 84u8, zlib.view_of())
+    let empty_end = Vec.new<u8>()
+    push_png_chunk(mut out, 73u8, 69u8, 78u8, 68u8, empty_end.view_of())
+    out
+}
+
+pub fn encode_surface_png(surface: BgraSurface) -> Vec<u8> fails { PngError } {
+    let rgba = surface.to_straight_rgba()
+    encode_rgba_png(surface.width, surface.height, rgba.view_of())?
+}
+
+pub fn save_surface_png(surface: BgraSurface, path: str) needs { std.sys.Fs } fails { PngError } {
+    let bytes = encode_surface_png(surface)?
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail PngError.IoFailed,
+    }
+}
+
+pub fn decode_and_verify_png(data: [u8]) -> DecodedPng fails { PngError } {
+    if data.len() < 33 {
+        fail PngError.TruncatedBuffer
+    }
+    let sig = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    for i in 0u64..8 {
+        if data[i] != sig[i] {
+            fail PngError.InvalidSignature
+        }
+    }
+
+    let width = 0u32
+    let height = 0u32
+    let bit_depth = 0u8
+    let color_type = 0u8
+    let saw_ihdr = false
+    let saw_iend = false
+    let idat_bytes = Vec.new<u8>()
+
+    let pos = 8u64
+    while pos < data.len() {
+        let chunk_len = read_u32_be(data, pos)?.to_u64()
+        if pos + 12 + chunk_len > data.len() {
+            fail PngError.TruncatedBuffer
+        }
+        let t0 = data[pos + 4]
+        let t1 = data[pos + 5]
+        let t2 = data[pos + 6]
+        let t3 = data[pos + 7]
+        let payload_start = pos + 8
+        let payload_end = payload_start + chunk_len
+        let stored_crc = read_u32_be(data, payload_end)?
+        let computed_crc = crc32_ieee(data[pos + 4..payload_end])
+        if stored_crc != computed_crc {
+            fail PngError.BadChunkCrc
+        }
+
+        if t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82 {
+            if chunk_len != 13 {
+                fail PngError.InvalidHeader
+            }
+            width = read_u32_be(data, payload_start)?
+            height = read_u32_be(data, payload_start + 4)?
+            bit_depth = data[payload_start + 8]
+            color_type = data[payload_start + 9]
+            if width == 0 || height == 0 || bit_depth != 8 || color_type != 6
+                || data[payload_start + 10] != 0
+                || data[payload_start + 11] != 0
+                || data[payload_start + 12] != 0
+            {
+                fail PngError.InvalidHeader
+            }
+            saw_ihdr = true
+        } else if t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
+            for i in payload_start..payload_end {
+                idat_bytes.push(data[i])
+            }
+        } else if t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68 {
+            saw_iend = true
+            pos = payload_end + 4
+            break
+        }
+        pos = payload_end + 4
+    }
+
+    if !saw_ihdr || !saw_iend || idat_bytes.len() < 6 {
+        fail PngError.InvalidZlib
+    }
+    let cmf = idat_bytes[0]
+    let flg = idat_bytes[1]
+    if (cmf & 0x0Fu8) != 8 || ((cmf.to_u32() * 256 + flg.to_u32()) % 31) != 0 {
+        fail PngError.InvalidZlib
+    }
+
+    let zpos = 2u64
+    let zend = idat_bytes.len() - 4
+    let raw = Vec.new<u8>()
+    let finished = false
+    while zpos < zend {
+        let header = idat_bytes[zpos]
+        zpos = zpos + 1
+        let bfinal = (header & 1u8) != 0
+        let btype = (header >> 1u8) & 3u8
+        if btype != 0 {
+            fail PngError.InvalidZlib
+        }
+        let len16 = read_u16_le(idat_bytes.view_of(), zpos)?
+        let nlen16 = read_u16_le(idat_bytes.view_of(), zpos + 2)?
+        zpos = zpos + 4
+        if (len16 ^ nlen16) != 0xFFFFu16 {
+            fail PngError.InvalidZlib
+        }
+        let blen = len16.to_u64()
+        if zpos + blen > zend {
+            fail PngError.TruncatedBuffer
+        }
+        for i in 0u64..blen {
+            raw.push(idat_bytes[zpos + i])
+        }
+        zpos = zpos + blen
+        if bfinal {
+            finished = true
+            break
+        }
+    }
+    if !finished {
+        fail PngError.InvalidZlib
+    }
+    let stored_adler = read_u32_be(idat_bytes.view_of(), zend)?
+    let computed_adler = adler32(raw.view_of())
+    if stored_adler != computed_adler {
+        fail PngError.ChecksumMismatch
+    }
+
+    let row_bytes = width.to_u64() * 4
+    let expected_raw = height.to_u64() * (1 + row_bytes)
+    if raw.len() != expected_raw {
+        fail PngError.TruncatedBuffer
+    }
+    let rgba = Vec.with_capacity<u8>(height.to_u64() * row_bytes)
+    for y in 0u64..height.to_u64() {
+        let rstart = y * (1 + row_bytes)
+        if raw[rstart] != 0 {
+            fail PngError.InvalidZlib
+        }
+        for x in 0u64..row_bytes {
+            rgba.push(raw[rstart + 1 + x])
+        }
+    }
+
+    DecodedPng {
+        width,
+        height,
+        bit_depth,
+        color_type,
+        rgba,
+    }
+}

@@ -1,0 +1,5 @@
+namespace tiledock_render
+
+pub fn package_version() -> str {
+    "0.1.0"
+}

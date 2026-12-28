@@ -1,0 +1,402 @@
+namespace tiledock_render
+
+pub const DOCK_TOP_SHEEN: Color = Color { r: 255, g: 255, b: 255, a: 20 }
+pub const PANEL_TOP_SHEEN: Color = Color { r: 255, g: 255, b: 255, a: 16 }
+pub const PANEL_DIVIDER: Color = Color { r: 255, g: 255, b: 255, a: 24 }
+pub const TILE_HOVER_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 72 }
+pub const ACCENT_SOFT: Color = Color { r: 99, g: 179, b: 255, a: 44 }
+pub const ACCENT_RING: Color = Color { r: 99, g: 179, b: 255, a: 224 }
+pub const DROP_BG: Color = Color { r: 99, g: 179, b: 255, a: 58 }
+pub const DROP_BORDER: Color = Color { r: 125, g: 194, b: 255, a: 245 }
+pub const PILL_BG: Color = Color { r: 255, g: 255, b: 255, a: 20 }
+pub const PILL_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 32 }
+pub const EDIT_BG: Color = Color { r: 245, g: 176, b: 65, a: 44 }
+pub const EDIT_BORDER: Color = Color { r: 245, g: 176, b: 65, a: 185 }
+pub const EDIT_TEXT: Color = Color { r: 255, g: 218, b: 148, a: 255 }
+pub const SCROLLBAR_TRACK: Color = Color { r: 255, g: 255, b: 255, a: 16 }
+pub const SCROLLBAR_THUMB: Color = Color { r: 255, g: 255, b: 255, a: 88 }
+pub const SHADOW_COLOR: Color = Color { r: 4, g: 6, b: 12, a: 255 }
+pub const TEXT_SHADOW: Color = Color { r: 0, g: 0, b: 0, a: 175 }
+pub const COUNT_BADGE_BG: Color = Color { r: 14, g: 16, b: 22, a: 214 }
+pub const MISSING_DOT_BG: Color = Color { r: 235, g: 102, b: 102, a: 220 }
+pub const ADD_CAT_BG: Color = Color { r: 255, g: 255, b: 255, a: 15 }
+pub const ADD_CAT_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 32 }
+pub const ADD_CAT_HOVER_BG: Color = Color { r: 99, g: 179, b: 255, a: 42 }
+pub const ADD_CAT_HOVER_BORDER: Color = Color { r: 99, g: 179, b: 255, a: 215 }
+pub const PILL_HOVER_BG: Color = Color { r: 255, g: 255, b: 255, a: 38 }
+pub const PILL_HOVER_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 76 }
+pub const ACCENT_PILL_BG: Color = Color { r: 99, g: 179, b: 255, a: 30 }
+pub const ACCENT_PILL_HOVER_BG: Color = Color { r: 99, g: 179, b: 255, a: 58 }
+pub const ACCENT_PILL_BORDER: Color = Color { r: 99, g: 179, b: 255, a: 118 }
+pub const BREADCRUMB_BG: Color = Color { r: 255, g: 255, b: 255, a: 14 }
+pub const BREADCRUMB_HOVER_BG: Color = Color { r: 99, g: 179, b: 255, a: 42 }
+pub const BREADCRUMB_ACTIVE_BG: Color = Color { r: 99, g: 179, b: 255, a: 28 }
+pub const ERROR_BANNER_BG: Color = Color { r: 190, g: 58, b: 66, a: 48 }
+pub const ERROR_BANNER_BORDER: Color = Color { r: 235, g: 102, b: 102, a: 180 }
+pub const ERROR_TEXT: Color = Color { r: 255, g: 202, b: 202, a: 255 }
+pub const FOLDER_CUE_BG: Color = Color { r: 14, g: 18, b: 28, a: 215 }
+
+pub const UNLOCKED_BORDER: Color = Color { r: 245, g: 176, b: 65, a: 228 }
+pub const UNLOCKED_GLOW: Color = Color { r: 245, g: 176, b: 65, a: 36 }
+pub const UNLOCKED_BG: Color = Color { r: 245, g: 176, b: 65, a: 34 }
+pub const UNLOCKED_HOVER_BG: Color = Color { r: 245, g: 176, b: 65, a: 62 }
+pub const HINT_PILL_BG: Color = Color { r: 15, g: 19, b: 30, a: 244 }
+pub const HINT_PILL_BORDER: Color = Color { r: 99, g: 179, b: 255, a: 185 }
+pub const PREVIEW_BG: Color = Color { r: 18, g: 21, b: 30, a: 245 }
+pub const PREVIEW_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 44 }
+pub const MEDIA_STAGE_BG: Color = Color { r: 11, g: 13, b: 19, a: 242 }
+pub const MEDIA_STAGE_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 26 }
+pub const MEDIA_FLOAT_BTN_BG: Color = Color { r: 14, g: 17, b: 26, a: 216 }
+pub const MEDIA_FLOAT_BTN_HOVER_BG: Color = Color { r: 34, g: 46, b: 72, a: 242 }
+pub const VIDEO_BADGE_BG: Color = Color { r: 10, g: 12, b: 18, a: 208 }
+pub const VIDEO_BADGE_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 84 }
+pub const DISABLED_PILL_BG: Color = Color { r: 255, g: 255, b: 255, a: 10 }
+pub const DISABLED_PILL_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 18 }
+pub const DISABLED_TEXT: Color = Color { r: 120, g: 128, b: 146, a: 150 }
+
+pub const DOCK_RADIUS: f32 = 24.0
+pub const TILE_RADIUS: f32 = 20.0
+pub const PANEL_RADIUS: f32 = 20.0
+pub const ITEM_RADIUS: f32 = 12.0
+pub const THUMB_MINI_RADIUS: f32 = 6.0
+pub const THUMB_ITEM_RADIUS: f32 = 10.0
+pub const PREVIEW_RADIUS: f32 = 16.0
+pub const MEDIA_STAGE_RADIUS: f32 = 14.0
+
+@derive(Copy, Eq)
+pub struct Theme {
+    pub has_font: bool,
+    pub dock_bg: Color,
+    pub dock_border: Color,
+    pub tile_bg: Color,
+    pub tile_hover_bg: Color,
+    pub tile_active_bg: Color,
+    pub tile_border: Color,
+    pub panel_bg: Color,
+    pub panel_border: Color,
+    pub item_hover_bg: Color,
+    pub accent: Color,
+    pub text_primary: Color,
+    pub text_muted: Color,
+}
+
+pub fn Theme.default_dark() -> Theme {
+    Theme {
+        has_font: true,
+        dock_bg: Color.rgba(20, 22, 29, 204),
+        dock_border: Color.rgba(255, 255, 255, 36),
+        tile_bg: Color.rgba(255, 255, 255, 20),
+        tile_hover_bg: Color.rgba(255, 255, 255, 38),
+        tile_active_bg: Color.rgba(99, 179, 255, 44),
+        tile_border: Color.rgba(255, 255, 255, 36),
+        panel_bg: Color.rgba(22, 25, 34, 237),
+        panel_border: Color.rgba(255, 255, 255, 38),
+        item_hover_bg: Color.rgba(255, 255, 255, 28),
+        accent: Color.rgba(99, 179, 255, 255),
+        text_primary: Color.rgba(246, 248, 252, 255),
+        text_muted: Color.rgba(168, 176, 194, 255),
+    }
+}
+
+pub fn Theme.without_fonts() -> Theme {
+    let t = Theme.default_dark()
+    Theme { has_font: false, ..t }
+}
+
+pub fn sanitize_font_size(size_px: f32) -> f32 {
+    if size_px.is_finite() {
+        clamp_f32(size_px, 1.0, 256.0)
+    } else {
+        12.0
+    }
+}
+
+pub fn Theme.line_height(theme: Theme, size_px: f32, semibold: bool) -> f32 {
+    let sz = sanitize_font_size(size_px)
+    if theme.has_font {
+        if semibold { sz * 1.24 } else { sz * 1.22 }
+    } else {
+        sz * 1.28
+    }
+}
+
+pub fn Theme.ascent(theme: Theme, size_px: f32, semibold: bool) -> f32 {
+    let sz = sanitize_font_size(size_px)
+    if theme.has_font {
+        if semibold { sz * 0.84 } else { sz * 0.82 }
+    } else {
+        sz * 0.82
+    }
+}
+
+pub fn Theme.measure_text(theme: Theme, text: str, size_px: f32, semibold: bool) -> f32 {
+    if text.is_empty() {
+        return 0.0
+    }
+    let sz = sanitize_font_size(size_px)
+    if !theme.has_font {
+        let count = 0u64
+        for _ in text.chars() {
+            count = count + 1
+        }
+        return count.to_f32() * sz * 0.56
+    }
+    let width = 0.0f32
+    for cp in text.chars() {
+        width = width + sz * glyph_advance_ratio(cp, semibold)
+    }
+    std.f32.max(width, 0.0)
+}
+
+priv fn is_ascii_whitespace_cp(cp: u32) -> bool {
+    cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+pub fn Theme.truncate_single_line(
+    theme: Theme,
+    text: str,
+    max_width: f32,
+    size_px: f32,
+    semibold: bool,
+) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
+        return ""
+    }
+    let sz = sanitize_font_size(size_px)
+    if theme.measure_text(trimmed, sz, semibold) <= max_width {
+        return trimmed
+    }
+    let ellipsis = "…"
+    let ellipsis_w = theme.measure_text(ellipsis, sz, semibold)
+    if ellipsis_w >= max_width {
+        return ellipsis
+    }
+
+    let cps = Vec.new<u32>()
+    for cp in trimmed.chars() {
+        let v: u32 = cp
+        cps.push(v)
+    }
+    let acc_w = 0.0f32
+    let keep = 0u64
+    for i in 0u64..cps.len() {
+        let ch_w = if theme.has_font {
+            sz * glyph_advance_ratio(cps[i], semibold)
+        } else {
+            sz * 0.56
+        }
+        if acc_w + ch_w + ellipsis_w > max_width {
+            break
+        }
+        acc_w = acc_w + ch_w
+        keep = i + 1
+    }
+    loop (k: u64 = keep) {
+        if k == 0 {
+            keep = 0
+            break
+        }
+        if is_ascii_whitespace_cp(cps[k - 1]) {
+            continue(k - 1)
+        }
+        keep = k
+        break
+    }
+    let out = ""
+    for i in 0u64..keep {
+        out.push(std.text.from_scalar(cps[i]))
+    }
+    out.push(ellipsis)
+    out
+}
+
+priv fn split_words_normalized(text: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    let cur = ""
+    for cp in text.chars() {
+        if is_ascii_whitespace_cp(cp) {
+            if !cur.is_empty() {
+                words.push(cur)
+                cur = ""
+            }
+        } else {
+            cur.push(std.text.from_scalar(cp))
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur)
+    }
+    words
+}
+
+priv fn split_token_to_width(
+    theme: Theme,
+    token: str,
+    max_width: f32,
+    size_px: f32,
+    semibold: bool,
+) -> (str, str) {
+    let cps = Vec.new<u32>()
+    for cp in token.chars() {
+        let v: u32 = cp
+        cps.push(v)
+    }
+    if cps.is_empty() {
+        return ("", "")
+    }
+    let acc_w = 0.0f32
+    let split_idx = 0u64
+    for i in 0u64..cps.len() {
+        let ch_w = if theme.has_font {
+            size_px * glyph_advance_ratio(cps[i], semibold)
+        } else {
+            size_px * 0.56
+        }
+        if acc_w + ch_w > max_width && split_idx > 0 {
+            break
+        }
+        acc_w = acc_w + ch_w
+        split_idx = i + 1
+    }
+    if split_idx == 0 {
+        split_idx = 1
+    }
+    let head = ""
+    for i in 0u64..split_idx {
+        head.push(std.text.from_scalar(cps[i]))
+    }
+    let tail = ""
+    for i in split_idx..cps.len() {
+        tail.push(std.text.from_scalar(cps[i]))
+    }
+    (head, tail)
+}
+
+pub fn Theme.wrap_two_lines(
+    theme: Theme,
+    text: str,
+    max_width: f32,
+    size_px: f32,
+    semibold: bool,
+) -> Vec<str> {
+    let words = split_words_normalized(text)
+    if words.is_empty() || !max_width.is_finite() || max_width <= 0.0 {
+        return []
+    }
+    let sz = sanitize_font_size(size_px)
+    let joined = std.text.join(words, " ")
+    if theme.measure_text(joined, sz, semibold) <= max_width {
+        let single = Vec.new<str>()
+        single.push(joined)
+        return single
+    }
+
+    let line1 = ""
+    let idx = 0u64
+    let n = words.len()
+    while idx < n {
+        let word = words[idx].clone()
+        let cand = if line1.is_empty() {
+            word.clone()
+        } else {
+            let s = line1.clone()
+            s.push(" ")
+            s.push(word)
+            s
+        }
+        if theme.measure_text(cand, sz, semibold) <= max_width {
+            line1 = cand
+            idx = idx + 1
+        } else if line1.is_empty() {
+            let (head, tail) = split_token_to_width(theme, word, max_width, sz, semibold)
+            line1 = head
+            let remainder = tail
+            if idx + 1 < n {
+                for j in (idx + 1)..n {
+                    if !remainder.is_empty() {
+                        remainder.push(" ")
+                    }
+                    remainder.push(words[j])
+                }
+            }
+            let line2 = theme.truncate_single_line(remainder, max_width, sz, semibold)
+            let out = Vec.new<str>()
+            out.push(line1)
+            if !line2.is_empty() {
+                out.push(line2)
+            }
+            return out
+        } else {
+            break
+        }
+    }
+
+    if idx >= n {
+        let out = Vec.new<str>()
+        out.push(line1)
+        return out
+    }
+
+    let rest = ""
+    for j in idx..n {
+        if !rest.is_empty() {
+            rest.push(" ")
+        }
+        rest.push(words[j])
+    }
+    let line2 = theme.truncate_single_line(rest, max_width, sz, semibold)
+    let out = Vec.new<str>()
+    out.push(line1)
+    if !line2.is_empty() {
+        out.push(line2)
+    }
+    out
+}
+
+pub struct RasterizedLine {
+    pub width: f32,
+    pub height: f32,
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
+pub fn Theme.rasterize_line(
+    theme: Theme,
+    text: str,
+    size_px: f32,
+    semibold: bool,
+) -> RasterizedLine {
+    let sz = sanitize_font_size(size_px)
+    let line_h = theme.line_height(sz, semibold)
+    if text.is_empty() {
+        return RasterizedLine { width: 0.0, height: line_h, glyphs: [] }
+    }
+    if !theme.has_font {
+        let w = theme.measure_text(text, sz, semibold)
+        return RasterizedLine { width: w, height: line_h, glyphs: [] }
+    }
+
+    let baseline = theme.ascent(sz, semibold)
+    let cursor_x = 0.0f32
+    let glyphs = Vec.new<PositionedGlyph>()
+    for cp in text.chars() {
+        let r = rasterize_glyph_bitmap(cp, sz, semibold)
+        if r.width > 0 && r.height > 0 {
+            let gx = round_i32(cursor_x)
+            let gy = round_i32(baseline - r.height.to_f32())
+            glyphs.push(PositionedGlyph {
+                x: gx,
+                y: gy,
+                width: r.width,
+                height: r.height,
+                bitmap: r.bitmap,
+            })
+        }
+        cursor_x = cursor_x + r.advance
+    }
+    RasterizedLine {
+        width: std.f32.max(cursor_x, 0.0),
+        height: line_h,
+        glyphs,
+    }
+}
