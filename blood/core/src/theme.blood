@@ -1,0 +1,329 @@
+namespace tiledock.core
+
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+pub fn Color.to_array(c: Color) -> [u8; 4] {
+    [c.r, c.g, c.b, c.a]
+}
+
+pub const DOCK_TOP_SHEEN: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 20u8 }
+pub const PANEL_TOP_SHEEN: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 16u8 }
+pub const PANEL_DIVIDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 24u8 }
+pub const TILE_HOVER_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 72u8 }
+pub const ACCENT_SOFT: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 44u8 }
+pub const ACCENT_RING: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 224u8 }
+pub const DROP_BG: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 58u8 }
+pub const DROP_BORDER: Color = Color { r: 125u8, g: 194u8, b: 255u8, a: 245u8 }
+pub const PILL_BG: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 20u8 }
+pub const PILL_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 32u8 }
+pub const EDIT_BG: Color = Color { r: 245u8, g: 176u8, b: 65u8, a: 44u8 }
+pub const EDIT_BORDER: Color = Color { r: 245u8, g: 176u8, b: 65u8, a: 185u8 }
+pub const EDIT_TEXT: Color = Color { r: 255u8, g: 218u8, b: 148u8, a: 255u8 }
+pub const SCROLLBAR_TRACK: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 16u8 }
+pub const SCROLLBAR_THUMB: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 88u8 }
+pub const SHADOW_COLOR: Color = Color { r: 4u8, g: 6u8, b: 12u8, a: 255u8 }
+pub const TEXT_SHADOW: Color = Color { r: 0u8, g: 0u8, b: 0u8, a: 175u8 }
+pub const COUNT_BADGE_BG: Color = Color { r: 14u8, g: 16u8, b: 22u8, a: 214u8 }
+pub const MISSING_DOT_BG: Color = Color { r: 235u8, g: 102u8, b: 102u8, a: 220u8 }
+pub const ADD_CAT_BG: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 15u8 }
+pub const ADD_CAT_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 32u8 }
+pub const ADD_CAT_HOVER_BG: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 42u8 }
+pub const ADD_CAT_HOVER_BORDER: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 215u8 }
+pub const PILL_HOVER_BG: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 38u8 }
+pub const PILL_HOVER_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 76u8 }
+pub const ACCENT_PILL_BG: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 30u8 }
+pub const ACCENT_PILL_HOVER_BG: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 58u8 }
+pub const ACCENT_PILL_BORDER: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 118u8 }
+pub const BREADCRUMB_BG: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 14u8 }
+pub const BREADCRUMB_HOVER_BG: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 42u8 }
+pub const BREADCRUMB_ACTIVE_BG: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 28u8 }
+pub const ERROR_BANNER_BG: Color = Color { r: 190u8, g: 58u8, b: 66u8, a: 48u8 }
+pub const ERROR_BANNER_BORDER: Color = Color { r: 235u8, g: 102u8, b: 102u8, a: 180u8 }
+pub const ERROR_TEXT: Color = Color { r: 255u8, g: 202u8, b: 202u8, a: 255u8 }
+pub const FOLDER_CUE_BG: Color = Color { r: 14u8, g: 18u8, b: 28u8, a: 215u8 }
+
+pub const UNLOCKED_BORDER: Color = Color { r: 245u8, g: 176u8, b: 65u8, a: 228u8 }
+pub const UNLOCKED_GLOW: Color = Color { r: 245u8, g: 176u8, b: 65u8, a: 36u8 }
+pub const UNLOCKED_BG: Color = Color { r: 245u8, g: 176u8, b: 65u8, a: 34u8 }
+pub const UNLOCKED_HOVER_BG: Color = Color { r: 245u8, g: 176u8, b: 65u8, a: 62u8 }
+pub const HINT_PILL_BG: Color = Color { r: 15u8, g: 19u8, b: 30u8, a: 244u8 }
+pub const HINT_PILL_BORDER: Color = Color { r: 99u8, g: 179u8, b: 255u8, a: 185u8 }
+pub const PREVIEW_BG: Color = Color { r: 18u8, g: 21u8, b: 30u8, a: 245u8 }
+pub const PREVIEW_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 44u8 }
+pub const MEDIA_STAGE_BG: Color = Color { r: 11u8, g: 13u8, b: 19u8, a: 242u8 }
+pub const MEDIA_STAGE_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 26u8 }
+pub const MEDIA_FLOAT_BTN_BG: Color = Color { r: 14u8, g: 17u8, b: 26u8, a: 216u8 }
+pub const MEDIA_FLOAT_BTN_HOVER_BG: Color = Color { r: 34u8, g: 46u8, b: 72u8, a: 242u8 }
+pub const VIDEO_BADGE_BG: Color = Color { r: 10u8, g: 12u8, b: 18u8, a: 208u8 }
+pub const VIDEO_BADGE_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 84u8 }
+pub const DISABLED_PILL_BG: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 10u8 }
+pub const DISABLED_PILL_BORDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 18u8 }
+pub const DISABLED_TEXT: Color = Color { r: 120u8, g: 128u8, b: 146u8, a: 150u8 }
+
+pub const DOCK_RADIUS: f32 = 24.0f32
+pub const TILE_RADIUS: f32 = 20.0f32
+pub const PANEL_RADIUS: f32 = 20.0f32
+pub const ITEM_RADIUS: f32 = 12.0f32
+pub const THUMB_MINI_RADIUS: f32 = 6.0f32
+pub const THUMB_ITEM_RADIUS: f32 = 10.0f32
+pub const PREVIEW_RADIUS: f32 = 16.0f32
+pub const MEDIA_STAGE_RADIUS: f32 = 14.0f32
+
+@derive(Eq, Show)
+pub struct PositionedGlyph {
+    pub x: i32,
+    pub y: i32,
+    pub width: u64,
+    pub height: u64,
+    pub bitmap: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Theme {
+    pub dock_bg: Color,
+    pub dock_border: Color,
+    pub tile_bg: Color,
+    pub tile_hover_bg: Color,
+    pub tile_active_bg: Color,
+    pub tile_border: Color,
+    pub panel_bg: Color,
+    pub panel_border: Color,
+    pub item_hover_bg: Color,
+    pub accent: Color,
+    pub text_primary: Color,
+    pub text_muted: Color,
+}
+
+priv fn sanitize_font_size(size_px: f32) -> f32 {
+    if std.f32.is_finite(size_px) {
+        std.f32.clamp(size_px, 1.0f32, 256.0f32)
+    } else {
+        12.0f32
+    }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n = 0u64
+    for _ch in s.chars() {
+        n = n + 1u64
+    }
+    n
+}
+
+priv fn split_whitespace_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let current = ""
+    for ch in text.chars() {
+        let is_ws = ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 || ch == 11u32 || ch == 12u32
+        if is_ws {
+            if !current.is_empty() {
+                words.push(current.clone())
+                current = ""
+            }
+        } else {
+            std.text.push_scalar(mut current, ch)
+        }
+    }
+    if !current.is_empty() {
+        words.push(current)
+    }
+    words
+}
+
+priv fn join_words(words: Vec<str>, from_idx: u64) -> str {
+    let out = ""
+    for i in from_idx..words.len() {
+        if i > from_idx {
+            out.push(" ")
+        }
+        out.push(words[i])
+    }
+    out
+}
+
+pub fn Theme.default_dark() -> Theme {
+    Theme {
+        dock_bg: Color.rgba(20u8, 22u8, 29u8, 204u8),
+        dock_border: Color.rgba(255u8, 255u8, 255u8, 36u8),
+        tile_bg: Color.rgba(255u8, 255u8, 255u8, 20u8),
+        tile_hover_bg: Color.rgba(255u8, 255u8, 255u8, 38u8),
+        tile_active_bg: Color.rgba(99u8, 179u8, 255u8, 44u8),
+        tile_border: Color.rgba(255u8, 255u8, 255u8, 36u8),
+        panel_bg: Color.rgba(22u8, 25u8, 34u8, 237u8),
+        panel_border: Color.rgba(255u8, 255u8, 255u8, 38u8),
+        item_hover_bg: Color.rgba(255u8, 255u8, 255u8, 28u8),
+        accent: Color.rgba(99u8, 179u8, 255u8, 255u8),
+        text_primary: Color.rgba(246u8, 248u8, 252u8, 255u8),
+        text_muted: Color.rgba(168u8, 176u8, 194u8, 255u8),
+    }
+}
+
+pub fn Theme.without_fonts() -> Theme {
+    Theme.default_dark()
+}
+
+pub fn Theme.line_height(_theme: Theme, size_px: f32, _semibold: bool) -> f32 {
+    sanitize_font_size(size_px) * 1.28f32
+}
+
+pub fn Theme.ascent(_theme: Theme, size_px: f32, _semibold: bool) -> f32 {
+    sanitize_font_size(size_px) * 0.82f32
+}
+
+pub fn Theme.measure_text(_theme: Theme, text: str, size_px: f32, _semibold: bool) -> f32 {
+    if text.is_empty() {
+        return 0.0f32
+    }
+    let eff = sanitize_font_size(size_px)
+    count_chars(text).to_f32() * eff * 0.56f32
+}
+
+pub fn Theme.truncate_single_line(
+    theme: Theme,
+    text: str,
+    max_width: f32,
+    size_px: f32,
+    semibold: bool,
+) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || !std.f32.is_finite(max_width) || max_width <= 0.0f32 {
+        return ""
+    }
+    let eff = sanitize_font_size(size_px)
+    if theme.measure_text(trimmed, eff, semibold) <= max_width {
+        return trimmed
+    }
+    let ellipsis = "\u{2026}"
+    let ellipsis_w = theme.measure_text(ellipsis, eff, semibold)
+    if ellipsis_w >= max_width {
+        return ellipsis
+    }
+    let out = ""
+    for ch in trimmed.chars() {
+        let cand = out.clone()
+        std.text.push_scalar(mut cand, ch)
+        if theme.measure_text(cand, eff, semibold) + ellipsis_w > max_width {
+            break
+        }
+        out = cand
+    }
+    let clean = out.trim_end()
+    clean.push(ellipsis)
+    clean
+}
+
+priv fn split_token_to_width(
+    theme: Theme,
+    token: str,
+    max_width: f32,
+    size_px: f32,
+    semibold: bool,
+) -> (str, str) {
+    let head = ""
+    let tail = ""
+    let taking_head = true
+    for ch in token.chars() {
+        if taking_head {
+            let cand = head.clone()
+            std.text.push_scalar(mut cand, ch)
+            if theme.measure_text(cand, size_px, semibold) > max_width && !head.is_empty() {
+                taking_head = false
+                std.text.push_scalar(mut tail, ch)
+            } else {
+                head = cand
+            }
+        } else {
+            std.text.push_scalar(mut tail, ch)
+        }
+    }
+    (head, tail)
+}
+
+pub fn Theme.wrap_two_lines(
+    theme: Theme,
+    text: str,
+    max_width: f32,
+    size_px: f32,
+    semibold: bool,
+) -> Vec<str> {
+    let words = split_whitespace_words(text)
+    if words.is_empty() || !std.f32.is_finite(max_width) || max_width <= 0.0f32 {
+        return []
+    }
+    let normalized = join_words(words, 0u64)
+    let eff = sanitize_font_size(size_px)
+    if theme.measure_text(normalized, eff, semibold) <= max_width {
+        return [normalized]
+    }
+    let line1 = ""
+    let idx = 0u64
+    loop () {
+        if idx >= words.len() {
+            break
+        }
+        let word = words[idx]
+        let cand = if line1.is_empty() {
+            word.clone()
+        } else {
+            "$line1 $word"
+        }
+        if theme.measure_text(cand, eff, semibold) <= max_width {
+            line1 = cand
+            idx = idx + 1u64
+            continue()
+        } else if line1.is_empty() {
+            let split = split_token_to_width(theme, word, max_width, eff, semibold)
+            line1 = split.0
+            let remainder = split.1
+            if idx + 1u64 < words.len() {
+                if !remainder.is_empty() {
+                    remainder.push(" ")
+                }
+                remainder.push(join_words(words, idx + 1u64))
+            }
+            let line2 = theme.truncate_single_line(remainder, max_width, eff, semibold)
+            if line2.is_empty() {
+                return [line1]
+            } else {
+                return [line1, line2]
+            }
+        } else {
+            break
+        }
+    }
+    if idx >= words.len() {
+        return [line1]
+    }
+    let rest = join_words(words, idx)
+    let line2 = theme.truncate_single_line(rest, max_width, eff, semibold)
+    if line2.is_empty() {
+        [line1]
+    } else {
+        [line1, line2]
+    }
+}
+
+pub fn Theme.rasterize_line(
+    theme: Theme,
+    text: str,
+    size_px: f32,
+    semibold: bool,
+) -> (f32, f32, Vec<PositionedGlyph>) {
+    let eff = sanitize_font_size(size_px)
+    let line_h = theme.line_height(eff, semibold)
+    if text.is_empty() {
+        return (0.0f32, line_h, [])
+    }
+    let w = theme.measure_text(text, eff, semibold)
+    (w, line_h, [])
+}

@@ -1,0 +1,2283 @@
+namespace tiledock.core
+
+pub const BAR_GRID_PX: i32 = 24i32
+pub const BAR_SNAP_THRESHOLD_PX: i32 = 16i32
+pub const BAR_EDGE_MARGIN_PX: i32 = 12i32
+
+pub const TILE_PREVIEW_SIZE: f32 = 84.0f32
+pub const TILE_WIDTH: f32 = 92.0f32
+pub const TILE_HEIGHT: f32 = 114.0f32
+pub const ADD_CATEGORY_H_WIDTH: f32 = 58.0f32
+pub const ADD_CATEGORY_V_HEIGHT: f32 = 54.0f32
+pub const DOCK_HANDLE_LOCKED_W: f32 = 24.0f32
+pub const DOCK_HANDLE_UNLOCKED_W: f32 = 48.0f32
+pub const DOCK_HANDLE_V_HEIGHT: f32 = 26.0f32
+pub const DOCK_SCROLL_BTN_SIZE: f32 = 26.0f32
+pub const TILE_GAP_H: f32 = 10.0f32
+pub const TILE_GAP_V: f32 = 8.0f32
+pub const DOCK_INNER_PAD_X: f32 = 12.0f32
+pub const DOCK_INNER_PAD_Y: f32 = 12.0f32
+pub const DOCK_SHADOW_X: f32 = 16.0f32
+pub const DOCK_SHADOW_TOP: f32 = 14.0f32
+pub const DOCK_SHADOW_BOTTOM: f32 = 18.0f32
+
+pub const PANEL_COLS: u64 = 4u64
+pub const PANEL_MAX_VISIBLE_ROWS: u64 = 4u64
+pub const PANEL_ITEM_W: f32 = 92.0f32
+pub const PANEL_ITEM_H: f32 = 102.0f32
+pub const PANEL_ITEM_GAP_X: f32 = 8.0f32
+pub const PANEL_ITEM_GAP_Y: f32 = 8.0f32
+pub const PANEL_PAD_X: f32 = 16.0f32
+pub const PANEL_PAD_TOP: f32 = 10.0f32
+pub const PANEL_PAD_BOTTOM: f32 = 14.0f32
+pub const PANEL_HEADER_H: f32 = 42.0f32
+pub const PANEL_HEADER_GAP: f32 = 10.0f32
+pub const PANEL_VIEWPORT_PAD_Y: f32 = 4.0f32
+pub const PANEL_GAP: f32 = 10.0f32
+pub const PANEL_SHADOW_X: f32 = 18.0f32
+pub const PANEL_SHADOW_TOP: f32 = 14.0f32
+pub const PANEL_SHADOW_BOTTOM: f32 = 22.0f32
+
+pub const EXPLORER_COLS: u64 = 5u64
+pub const EXPLORER_MAX_VISIBLE_ROWS: u64 = 4u64
+pub const EXPLORER_ITEM_W: f32 = 120.0f32
+pub const EXPLORER_ITEM_H: f32 = 106.0f32
+pub const EXPLORER_ITEM_GAP_X: f32 = 10.0f32
+pub const EXPLORER_ITEM_GAP_Y: f32 = 8.0f32
+pub const EXPLORER_PAD_X: f32 = 18.0f32
+pub const EXPLORER_HEADER_H: f32 = 70.0f32
+
+pub const MEDIA_VIEWER_MAX_W: f32 = 720.0f32
+pub const MEDIA_VIEWER_MAX_H: f32 = 540.0f32
+pub const MEDIA_VIEWER_HEADER_H: f32 = 40.0f32
+pub const MEDIA_VIEWER_FOOTER_H: f32 = 38.0f32
+pub const MEDIA_VIEWER_PAD_X: f32 = 16.0f32
+
+pub const PREVIEW_MAX_MEDIA_PX: f32 = 380.0f32
+pub const PREVIEW_MIN_CARD_W: f32 = 210.0f32
+pub const PREVIEW_PAD: f32 = 10.0f32
+pub const PREVIEW_CAPTION_H: f32 = 32.0f32
+pub const PREVIEW_SHADOW_X: f32 = 16.0f32
+pub const PREVIEW_SHADOW_TOP: f32 = 12.0f32
+pub const PREVIEW_SHADOW_BOTTOM: f32 = 20.0f32
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if hi < lo {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if hi < lo {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if hi < lo {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+priv fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 || d == 0u64 {
+        0u64
+    } else {
+        (n - 1u64) / d + 1u64
+    }
+}
+
+priv fn sat_abs_i32(x: i32) -> i32 {
+    if x == std.i32.MIN {
+        std.i32.MAX
+    } else if x < 0i32 {
+        -x
+    } else {
+        x
+    }
+}
+
+priv fn round_i32(x: f32) -> i32 {
+    if std.f32.is_finite(x) {
+        std.f32.to_i32_sat(std.f32.round(x))
+    } else {
+        0i32
+    }
+}
+
+priv fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
+    if std.f32.is_finite(dpi_scale) {
+        clamp_f32(dpi_scale, 0.5f32, 8.0f32)
+    } else {
+        1.0f32
+    }
+}
+
+priv fn sanitize_scroll(offset: f32, max_scroll: f32) -> f32 {
+    let max_s = if std.f32.is_finite(max_scroll) {
+        std.f32.max(max_scroll, 0.0f32)
+    } else {
+        0.0f32
+    }
+    if std.f32.is_finite(offset) {
+        clamp_f32(offset, 0.0f32, max_s)
+    } else {
+        0.0f32
+    }
+}
+
+priv fn rect_is_finite(r: Rect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+}
+
+pub fn preview_icon_px(dpi_scale: f32) -> u32 {
+    let px = std.f32.to_u32_sat(std.f32.round(32.0f32 * sanitize_dpi_scale(dpi_scale)))
+    if px > 16u32 { px } else { 16u32 }
+}
+
+pub fn item_icon_px(dpi_scale: f32) -> u32 {
+    let px = std.f32.to_u32_sat(std.f32.round(48.0f32 * sanitize_dpi_scale(dpi_scale)))
+    if px > 24u32 { px } else { 24u32 }
+}
+
+@derive(Eq, Show)
+pub struct SnapResult {
+    pub monitor_name: str,
+    pub monitor_idx: u64,
+    pub rel_pos: (i32, i32),
+    pub inferred_edge: DockEdge,
+    pub snapped_x: Option<SnapGuide>,
+    pub snapped_y: Option<SnapGuide>,
+    pub hint_label: str,
+}
+
+priv fn select_target_monitor_idx(
+    desired_screen_xy: (i32, i32),
+    bar_size_logical: (f32, f32),
+    monitors: [MonitorInfo],
+) -> u64 {
+    let bw = if std.f32.is_finite(bar_size_logical.0) {
+        std.f32.max(bar_size_logical.0, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let bh = if std.f32.is_finite(bar_size_logical.1) {
+        std.f32.max(bar_size_logical.1, 1.0f32)
+    } else {
+        1.0f32
+    }
+
+    for idx in 0..monitors.len() {
+        let mon = monitors[idx]
+        let scale = sanitize_dpi_scale(mon.dpi_scale())
+        let cx = std.i32.saturating_add(desired_screen_xy.0, round_i32(bw * 0.5f32 * scale))
+        let cy = std.i32.saturating_add(desired_screen_xy.1, round_i32(bh * 0.5f32 * scale))
+        if mon.bounds.contains(cx, cy) {
+            return idx
+        }
+    }
+
+    for idx in 0..monitors.len() {
+        let mon = monitors[idx]
+        if mon.bounds.contains(desired_screen_xy.0, desired_screen_xy.1) {
+            return idx
+        }
+    }
+
+    let best_idx = 0u64
+    let best_dist = std.f64.INFINITY
+    for idx in 0..monitors.len() {
+        let mon = monitors[idx]
+        let scale = sanitize_dpi_scale(mon.dpi_scale())
+        let cx = desired_screen_xy.0.to_f64() + (bw * 0.5f32 * scale).to_f64()
+        let cy = desired_screen_xy.1.to_f64() + (bh * 0.5f32 * scale).to_f64()
+        let min_x = mon.work_area.left.to_f64()
+        let max_x = if mon.work_area.right.to_f64() > min_x {
+            mon.work_area.right.to_f64()
+        } else {
+            min_x
+        }
+        let min_y = mon.work_area.top.to_f64()
+        let max_y = if mon.work_area.bottom.to_f64() > min_y {
+            mon.work_area.bottom.to_f64()
+        } else {
+            min_y
+        }
+        let near_x = clamp_f64(cx, min_x, max_x)
+        let near_y = clamp_f64(cy, min_y, max_y)
+        let dx = cx - near_x
+        let dy = cy - near_y
+        let dist = dx * dx + dy * dy
+        if dist < best_dist {
+            best_dist = dist
+            best_idx = idx
+        }
+    }
+    best_idx
+}
+
+priv fn snap_axis(clamped_in: i32, min_v: i32, center_v: i32, max_in: i32) -> (i32, Option<SnapGuide>) {
+    let max_v = max_i32(max_in, min_v)
+    let clamped = clamp_i32(clamped_in, min_v, max_v)
+    let c_clamped = clamp_i32(center_v, min_v, max_v)
+
+    let cand_targets = [min_v, c_clamped, max_v]
+    let cand_guides = [SnapGuide.EdgeStart, SnapGuide.Center, SnapGuide.EdgeEnd]
+
+    let has_best = false
+    let best_d = 0i32
+    let best_target = 0i32
+    let best_guide = SnapGuide.EdgeStart
+
+    for i in 0..3u64 {
+        let target = cand_targets[i]
+        let guide = cand_guides[i]
+        let d = sat_abs_i32(std.i32.saturating_sub(clamped, target))
+        if d <= BAR_SNAP_THRESHOLD_PX && (!has_best || d < best_d) {
+            has_best = true
+            best_d = d
+            best_target = target
+            best_guide = guide
+        }
+    }
+
+    if has_best {
+        return (clamp_i32(best_target, min_v, max_v), .Some(best_guide))
+    }
+
+    let grid = max_i32(BAR_GRID_PX, 1i32)
+    let stepped = std.i32.saturating_mul(round_i32(clamped.to_f32() / grid.to_f32()), grid)
+    (clamp_i32(stepped, min_v, max_v), .Some(SnapGuide.Grid))
+}
+
+priv fn format_snap_hint(
+    display_short: str,
+    rel_pos: (i32, i32),
+    snapped_x: Option<SnapGuide>,
+    snapped_y: Option<SnapGuide>,
+) -> str {
+    let rx = rel_pos.0
+    let ry = rel_pos.1
+    let label = match (snapped_y, snapped_x) {
+        (.Some(.EdgeStart), .Some(.Center)) => "Top Center",
+        (.Some(.EdgeStart), .Some(.EdgeStart)) => "Top Left",
+        (.Some(.EdgeStart), .Some(.EdgeEnd)) => "Top Right",
+        (.Some(.EdgeEnd), .Some(.Center)) => "Bottom Center",
+        (.Some(.EdgeEnd), .Some(.EdgeStart)) => "Bottom Left",
+        (.Some(.EdgeEnd), .Some(.EdgeEnd)) => "Bottom Right",
+        (.Some(.Center), .Some(.EdgeStart)) => "Left Center",
+        (.Some(.Center), .Some(.EdgeEnd)) => "Right Center",
+        (.Some(.Center), .Some(.Center)) => "Center",
+        (.Some(.EdgeStart), _) => "Top \u{00b7} Grid $rx, $ry",
+        (.Some(.EdgeEnd), _) => "Bottom \u{00b7} Grid $rx, $ry",
+        (_, .Some(.EdgeStart)) => "Left \u{00b7} Grid $rx, $ry",
+        (_, .Some(.EdgeEnd)) => "Right \u{00b7} Grid $rx, $ry",
+        _ => "Grid $rx, $ry",
+    }
+    "$display_short \u{00b7} $label"
+}
+
+pub fn snap_bar_position(
+    desired_screen_xy: (i32, i32),
+    bar_size_logical: (f32, f32),
+    monitors: [MonitorInfo],
+) -> SnapResult {
+    let raw_bar_w = if std.f32.is_finite(bar_size_logical.0) {
+        std.f32.max(bar_size_logical.0, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let raw_bar_h = if std.f32.is_finite(bar_size_logical.1) {
+        std.f32.max(bar_size_logical.1, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let is_vertical = raw_bar_h > raw_bar_w * 1.1f32
+
+    let monitor_idx = if monitors.len() == 0u64 {
+        0u64
+    } else {
+        select_target_monitor_idx(desired_screen_xy, (raw_bar_w, raw_bar_h), monitors)
+    }
+    let monitor = if monitors.len() == 0u64 {
+        MonitorInfo.fallback_primary()
+    } else {
+        monitors[monitor_idx].clone()
+    }
+
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let wa_w = std.f32.max(wa.width().to_f32() / scale, 1.0f32)
+    let wa_h = std.f32.max(wa.height().to_f32() / scale, 1.0f32)
+
+    let bar_w = std.f32.min(raw_bar_w, wa_w)
+    let bar_h = std.f32.min(raw_bar_h, wa_h)
+
+    let margin_x = std.f32.min(BAR_EDGE_MARGIN_PX.to_f32(), std.f32.max((wa_w - bar_w) * 0.5f32, 0.0f32))
+    let margin_y = std.f32.min(BAR_EDGE_MARGIN_PX.to_f32(), std.f32.max((wa_h - bar_h) * 0.5f32, 0.0f32))
+
+    let min_x = round_i32(margin_x)
+    let max_x = max_i32(round_i32(wa_w - bar_w - margin_x), min_x)
+    let min_y = round_i32(margin_y)
+    let max_y = max_i32(round_i32(wa_h - bar_h - margin_y), min_y)
+
+    let center_x = clamp_i32(round_i32((wa_w - bar_w) * 0.5f32), min_x, max_x)
+    let center_y = clamp_i32(round_i32((wa_h - bar_h) * 0.5f32), min_y, max_y)
+
+    let raw_x = round_i32(std.i32.saturating_sub(desired_screen_xy.0, wa.left).to_f32() / scale)
+    let raw_y = round_i32(std.i32.saturating_sub(desired_screen_xy.1, wa.top).to_f32() / scale)
+
+    let clamped_x = clamp_i32(raw_x, min_x, max_x)
+    let clamped_y = clamp_i32(raw_y, min_y, max_y)
+
+    let sx = snap_axis(clamped_x, min_x, center_x, max_x)
+    let sy = snap_axis(clamped_y, min_y, center_y, max_y)
+    let snapped_x_val = sx.0
+    let snapped_x = sx.1
+    let snapped_y_val = sy.0
+    let snapped_y = sy.1
+
+    let bar_center_x = snapped_x_val.to_f32() + bar_w * 0.5f32
+    let bar_center_y = snapped_y_val.to_f32() + bar_h * 0.5f32
+    let inferred_edge = if is_vertical {
+        if bar_center_x <= wa_w * 0.5f32 {
+            DockEdge.Left
+        } else {
+            DockEdge.Right
+        }
+    } else if bar_center_y <= wa_h * 0.5f32 {
+        DockEdge.Top
+    } else {
+        DockEdge.Bottom
+    }
+
+    let hint_label = format_snap_hint(
+        monitor.short_name(),
+        (snapped_x_val, snapped_y_val),
+        snapped_x,
+        snapped_y,
+    )
+
+    SnapResult {
+        monitor_name: monitor.name,
+        monitor_idx,
+        rel_pos: (snapped_x_val, snapped_y_val),
+        inferred_edge,
+        snapped_x,
+        snapped_y,
+        hint_label,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DockLayout {
+    pub screen_rect: ScreenRect,
+    pub width: f32,
+    pub height: f32,
+    pub container_rect: Rect,
+    pub is_horizontal: bool,
+    pub drag_handle_rect: Rect,
+    pub lock_toggle_rect: Option<Rect>,
+    pub tile_viewport_rect: Rect,
+    pub tile_viewport_screen: Rect,
+    pub scroll_prev_rect: Option<Rect>,
+    pub scroll_next_rect: Option<Rect>,
+    pub is_scrollable: bool,
+    pub tile_scroll_offset: f32,
+    pub max_tile_scroll: f32,
+    pub tile_rects: Vec<Rect>,
+    pub tile_screen_rects: Vec<Rect>,
+    pub preview_rects: Vec<Rect>,
+    pub add_category_rect: Rect,
+    pub hint_pill_rect: Option<Rect>,
+}
+
+pub fn DockLayout.container_screen_rect(dock: DockLayout, dpi_scale: f32) -> Rect {
+    let scale = sanitize_dpi_scale(dpi_scale)
+    Rect.new(
+        dock.screen_rect.left.to_f32() + dock.container_rect.x * scale,
+        dock.screen_rect.top.to_f32() + dock.container_rect.y * scale,
+        dock.container_rect.w * scale,
+        dock.container_rect.h * scale,
+    )
+}
+
+pub fn DockLayout.add_category_screen_rect(dock: DockLayout, dpi_scale: f32) -> Rect {
+    let scale = sanitize_dpi_scale(dpi_scale)
+    Rect.new(
+        dock.screen_rect.left.to_f32() + dock.add_category_rect.x * scale,
+        dock.screen_rect.top.to_f32() + dock.add_category_rect.y * scale,
+        dock.add_category_rect.w * scale,
+        dock.add_category_rect.h * scale,
+    )
+}
+
+@derive(Eq, Show)
+pub struct BreadcrumbRect {
+    pub rect: Rect,
+    pub index: u64,
+    pub label: str,
+}
+
+@derive(Eq, Show)
+pub struct PanelLayout {
+    pub screen_rect: ScreenRect,
+    pub width: f32,
+    pub height: f32,
+    pub container_rect: Rect,
+    pub header_rect: Rect,
+    pub edit_toggle_rect: Rect,
+    pub add_items_button_rect: Option<Rect>,
+    pub back_button_rect: Option<Rect>,
+    pub forward_button_rect: Option<Rect>,
+    pub open_explorer_button_rect: Option<Rect>,
+    pub breadcrumb_rects: Vec<BreadcrumbRect>,
+    pub viewport_rect: Rect,
+    pub item_rects: Vec<Rect>,
+    pub is_explorer: bool,
+    pub is_media_viewer: bool,
+    pub media_stage_rect: Option<Rect>,
+    pub media_back_rect: Option<Rect>,
+    pub media_open_external_rect: Option<Rect>,
+    pub media_prev_rect: Option<Rect>,
+    pub media_next_rect: Option<Rect>,
+    pub media_footer_rect: Option<Rect>,
+    pub media_footer_prev_rect: Option<Rect>,
+    pub media_play_pause_rect: Option<Rect>,
+    pub media_toggle_mute_rect: Option<Rect>,
+    pub media_footer_next_rect: Option<Rect>,
+    pub cols: u64,
+    pub rows: u64,
+    pub max_scroll: f32,
+    pub hover_bridge_screen: Rect,
+}
+
+pub fn PanelLayout.item_height(layout: PanelLayout) -> f32 {
+    if layout.is_explorer {
+        EXPLORER_ITEM_H
+    } else {
+        PANEL_ITEM_H
+    }
+}
+
+pub fn PanelLayout.item_gap_y(layout: PanelLayout) -> f32 {
+    if layout.is_explorer {
+        EXPLORER_ITEM_GAP_Y
+    } else {
+        PANEL_ITEM_GAP_Y
+    }
+}
+
+pub fn PanelLayout.content_height(layout: PanelLayout) -> f32 {
+    let rows = max_u64(layout.rows, 1u64)
+    PANEL_VIEWPORT_PAD_Y * 2.0f32
+        + rows.to_f32() * layout.item_height()
+        + sat_sub_u64(rows, 1u64).to_f32() * layout.item_gap_y()
+}
+
+pub fn PanelLayout.scrollbar_track_rect(layout: PanelLayout) -> Option<Rect> {
+    if layout.is_media_viewer
+        || !std.f32.is_finite(layout.max_scroll)
+        || layout.max_scroll <= 0.5f32
+    {
+        return .None
+    }
+    let track_w = 4.0f32
+    let track_x = std.f32.max(layout.container_rect.right() - 8.0f32, layout.viewport_rect.right() + 2.0f32)
+    let track_y = layout.viewport_rect.y + 4.0f32
+    let track_h = std.f32.max(layout.viewport_rect.h - 8.0f32, 16.0f32)
+    .Some(Rect.new(track_x, track_y, track_w, track_h))
+}
+
+pub fn PanelLayout.scrollbar_thumb_rect(layout: PanelLayout, scroll_offset: f32) -> Option<Rect> {
+    let .Some(track) = layout.scrollbar_track_rect() else {
+        return .None
+    }
+    let vp_h = if std.f32.is_finite(layout.viewport_rect.h) {
+        std.f32.max(layout.viewport_rect.h, 0.0f32)
+    } else {
+        0.0f32
+    }
+    let content_h = std.f32.max(layout.content_height(), std.f32.max(vp_h, 1.0f32))
+    let ratio = if content_h > 0.0f32 && std.f32.is_finite(content_h) {
+        clamp_f32(vp_h / content_h, 0.15f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    let thumb_h = std.f32.min(std.f32.max(track.h * ratio, 24.0f32), track.h)
+    let progress = if layout.max_scroll > 0.0f32 && std.f32.is_finite(layout.max_scroll) {
+        let safe_scroll = sanitize_scroll(scroll_offset, layout.max_scroll)
+        clamp_f32(safe_scroll / layout.max_scroll, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let thumb_y = track.y + (track.h - thumb_h) * progress
+    .Some(Rect.new(track.x, thumb_y, track.w, thumb_h))
+}
+
+pub fn PanelLayout.container_screen_rect(layout: PanelLayout, dpi_scale: f32) -> Rect {
+    let scale = sanitize_dpi_scale(dpi_scale)
+    Rect.new(
+        layout.screen_rect.left.to_f32() + layout.container_rect.x * scale,
+        layout.screen_rect.top.to_f32() + layout.container_rect.y * scale,
+        layout.container_rect.w * scale,
+        layout.container_rect.h * scale,
+    )
+}
+
+pub fn PanelLayout.item_screen_rect(layout: PanelLayout, idx: u64, dpi_scale: f32) -> Option<Rect> {
+    if idx >= layout.item_rects.len() {
+        return .None
+    }
+    let r = layout.item_rects[idx]
+    let scale = sanitize_dpi_scale(dpi_scale)
+    .Some(Rect.new(
+        layout.screen_rect.left.to_f32() + r.x * scale,
+        layout.screen_rect.top.to_f32() + r.y * scale,
+        r.w * scale,
+        r.h * scale,
+    ))
+}
+
+@derive(Copy, Eq, Show)
+pub struct PreviewLayout {
+    pub window_width: u32,
+    pub window_height: u32,
+    pub screen_rect: ScreenRect,
+    pub card_rect: Rect,
+    pub media_rect: Rect,
+    pub dpi_scale: f32,
+}
+
+priv fn effective_flyout_edge(dock: DockLayout, dock_edge: DockEdge, monitor: MonitorInfo) -> DockEdge {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let dock_pill = dock.container_screen_rect(scale)
+    if !dock.is_horizontal {
+        if !dock_edge.is_horizontal() {
+            dock_edge
+        } else {
+            let mid_x = wa.left.to_f32() + wa.width().to_f32() * 0.5f32
+            if dock_pill.center().x <= mid_x {
+                DockEdge.Left
+            } else {
+                DockEdge.Right
+            }
+        }
+    } else if dock_edge.is_horizontal() {
+        dock_edge
+    } else {
+        let mid_y = wa.top.to_f32() + wa.height().to_f32() * 0.5f32
+        if dock_pill.center().y <= mid_y {
+            DockEdge.Top
+        } else {
+            DockEdge.Bottom
+        }
+    }
+}
+
+priv fn clamp_window_to_work_area(
+    desired_x: i32,
+    desired_y: i32,
+    win_w: i32,
+    win_h: i32,
+    wa: ScreenRect,
+) -> ScreenRect {
+    let max_w = max_i32(wa.width(), 1i32)
+    let max_h = max_i32(wa.height(), 1i32)
+    let clamped_w = max_i32(min_i32(win_w, max_w), 1i32)
+    let clamped_h = max_i32(min_i32(win_h, max_h), 1i32)
+
+    let max_x = max_i32(std.i32.saturating_sub(wa.right, clamped_w), wa.left)
+    let max_y = max_i32(std.i32.saturating_sub(wa.bottom, clamped_h), wa.top)
+    let x = clamp_i32(desired_x, wa.left, max_x)
+    let y = clamp_i32(desired_y, wa.top, max_y)
+
+    ScreenRect.new(x, y, std.i32.saturating_add(x, clamped_w), std.i32.saturating_add(y, clamped_h))
+}
+
+pub fn compute_dock_layout(
+    bar: DockBarConfig,
+    monitor: MonitorInfo,
+    tile_scroll_offset: f32,
+    drag_state: Option<view BarDragState>,
+) -> DockLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let wa_w = std.f32.max(wa.width().to_f32() / scale, 240.0f32)
+    let wa_h = std.f32.max(wa.height().to_f32() / scale, 240.0f32)
+
+    let max_logical_w = std.f32.max(wa_w - 24.0f32, 240.0f32)
+    let max_logical_h = std.f32.max(wa_h - 24.0f32, 240.0f32)
+    let max_container_w = std.f32.max(max_logical_w - DOCK_SHADOW_X * 2.0f32, 200.0f32)
+    let max_container_h = std.f32.max(max_logical_h - DOCK_SHADOW_TOP - DOCK_SHADOW_BOTTOM, 120.0f32)
+
+    let count = bar.categories.len()
+    let horizontal = bar.orientation.is_horizontal()
+    let unlocked = !bar.locked
+
+    let container_w = 0.0f32
+    let container_h = 0.0f32
+    let drag_handle_rect = Rect.default()
+    let lock_toggle_rect: Option<Rect> = .None
+    let tile_viewport_rect = Rect.default()
+    let scroll_prev_rect: Option<Rect> = .None
+    let scroll_next_rect: Option<Rect> = .None
+    let is_scrollable = false
+    let clamped_scroll = 0.0f32
+    let max_tile_scroll = 0.0f32
+    let tile_rects: Vec<Rect> = []
+    let preview_rects: Vec<Rect> = []
+    let add_category_rect = Rect.default()
+
+    if horizontal {
+        let gap = TILE_GAP_H
+        let pad_x = DOCK_INNER_PAD_X
+        let pad_y = DOCK_INNER_PAD_Y
+        let cx = DOCK_SHADOW_X
+        let cy = DOCK_SHADOW_TOP
+
+        if count == 0u64 {
+            container_h = std.f32.min(68.0f32, max_container_h)
+            let leading_w = if unlocked { 26.0f32 + 6.0f32 + 46.0f32 } else { DOCK_HANDLE_LOCKED_W }
+            container_w = std.f32.min(if unlocked { 316.0f32 } else { 268.0f32 }, max_container_w)
+            drag_handle_rect = Rect.new(
+                cx + pad_x,
+                cy + (container_h - 40.0f32) * 0.5f32,
+                if unlocked { 26.0f32 } else { DOCK_HANDLE_LOCKED_W },
+                40.0f32,
+            )
+            if unlocked {
+                lock_toggle_rect = .Some(Rect.new(
+                    drag_handle_rect.right() + 6.0f32,
+                    cy + (container_h - 26.0f32) * 0.5f32,
+                    46.0f32,
+                    26.0f32,
+                ))
+            }
+            let add_w = 46.0f32
+            let add_h = std.f32.min(44.0f32, container_h - 12.0f32)
+            add_category_rect = Rect.new(
+                cx + container_w - pad_x - add_w,
+                cy + (container_h - add_h) * 0.5f32,
+                add_w,
+                add_h,
+            )
+            let vp_x = cx + pad_x + leading_w + 8.0f32
+            let vp_w = std.f32.max(add_category_rect.x - 8.0f32 - vp_x, 0.0f32)
+            tile_viewport_rect = Rect.new(vp_x, cy + 6.0f32, vp_w, std.f32.max(container_h - 12.0f32, 1.0f32))
+        } else {
+            container_h = std.f32.min(pad_y * 2.0f32 + TILE_HEIGHT, max_container_h)
+            let leading_w = if unlocked { DOCK_HANDLE_UNLOCKED_W } else { DOCK_HANDLE_LOCKED_W }
+            let leading_gap = 8.0f32
+            let trailing_gap = 8.0f32
+            let add_w = ADD_CATEGORY_H_WIDTH
+
+            let tiles_content_w = count.to_f32() * TILE_WIDTH + sat_sub_u64(count, 1u64).to_f32() * gap
+            let fixed_chrome_w = pad_x * 2.0f32 + leading_w + leading_gap + trailing_gap + add_w
+            let needed_cw = fixed_chrome_w + tiles_content_w
+
+            let scroll_btn_reserve = 0.0f32
+            if needed_cw <= max_container_w {
+                container_w = needed_cw
+                is_scrollable = false
+                scroll_btn_reserve = 0.0f32
+            } else {
+                container_w = max_container_w
+                is_scrollable = true
+                scroll_btn_reserve = (DOCK_SCROLL_BTN_SIZE + 6.0f32) * 2.0f32
+            }
+
+            if unlocked {
+                drag_handle_rect = Rect.new(cx + pad_x, cy + pad_y + 4.0f32, DOCK_HANDLE_UNLOCKED_W, 58.0f32)
+                lock_toggle_rect = .Some(Rect.new(
+                    cx + pad_x,
+                    drag_handle_rect.bottom() + 8.0f32,
+                    DOCK_HANDLE_UNLOCKED_W,
+                    24.0f32,
+                ))
+            } else {
+                drag_handle_rect = Rect.new(cx + pad_x, cy + pad_y + 4.0f32, DOCK_HANDLE_LOCKED_W, TILE_PREVIEW_SIZE)
+            }
+
+            let after_leading_x = cx + pad_x + leading_w + leading_gap
+            let vp_x = after_leading_x
+            let vp_w = tiles_content_w
+            if is_scrollable {
+                let prev_r = Rect.new(after_leading_x, cy + pad_y + 4.0f32, DOCK_SCROLL_BTN_SIZE, TILE_PREVIEW_SIZE)
+                vp_x = prev_r.right() + 6.0f32
+                vp_w = std.f32.max(
+                    container_w - fixed_chrome_w - scroll_btn_reserve,
+                    std.f32.min(TILE_WIDTH, container_w * 0.45f32),
+                )
+                let next_r = Rect.new(vp_x + vp_w + 6.0f32, cy + pad_y + 4.0f32, DOCK_SCROLL_BTN_SIZE, TILE_PREVIEW_SIZE)
+                scroll_prev_rect = .Some(prev_r)
+                scroll_next_rect = .Some(next_r)
+            }
+
+            max_tile_scroll = if is_scrollable {
+                std.f32.max(tiles_content_w - vp_w, 0.0f32)
+            } else {
+                0.0f32
+            }
+            clamped_scroll = sanitize_scroll(tile_scroll_offset, max_tile_scroll)
+            tile_viewport_rect = Rect.new(vp_x, cy + pad_y - 4.0f32, vp_w, TILE_HEIGHT + 8.0f32)
+
+            for i in 0..count {
+                let tx = vp_x + i.to_f32() * (TILE_WIDTH + gap) - clamped_scroll
+                let ty = cy + pad_y
+                tile_rects.push(Rect.new(tx, ty, TILE_WIDTH, TILE_HEIGHT))
+                preview_rects.push(Rect.new(
+                    tx + (TILE_WIDTH - TILE_PREVIEW_SIZE) * 0.5f32,
+                    ty + 4.0f32,
+                    TILE_PREVIEW_SIZE,
+                    TILE_PREVIEW_SIZE,
+                ))
+            }
+
+            let add_x = match scroll_next_rect {
+                .Some(nr) => nr.right() + trailing_gap,
+                .None => vp_x + vp_w + trailing_gap,
+            }
+            add_category_rect = Rect.new(add_x, cy + pad_y, add_w, TILE_HEIGHT)
+        }
+    } else {
+        let gap = TILE_GAP_V
+        let pad_x = DOCK_INNER_PAD_X
+        let pad_y = 10.0f32
+        container_w = std.f32.min(pad_x * 2.0f32 + TILE_WIDTH, max_container_w)
+        let cx = DOCK_SHADOW_X
+        let cy = DOCK_SHADOW_TOP
+
+        let leading_h = 0.0f32
+        if unlocked {
+            drag_handle_rect = Rect.new(cx + pad_x, cy + pad_y, 40.0f32, DOCK_HANDLE_V_HEIGHT)
+            lock_toggle_rect = .Some(Rect.new(
+                drag_handle_rect.right() + 6.0f32,
+                cy + pad_y,
+                std.f32.max(TILE_WIDTH - 46.0f32, 40.0f32),
+                DOCK_HANDLE_V_HEIGHT,
+            ))
+            leading_h = DOCK_HANDLE_V_HEIGHT + 8.0f32
+        } else {
+            drag_handle_rect = Rect.new(cx + pad_x, cy + pad_y, TILE_WIDTH, 22.0f32)
+            leading_h = 22.0f32 + 8.0f32
+        }
+
+        if count == 0u64 {
+            let add_h = 44.0f32
+            container_h = std.f32.min(pad_y + leading_h + 26.0f32 + add_h + pad_y, max_container_h)
+            add_category_rect = Rect.new(cx + pad_x, cy + container_h - pad_y - add_h, TILE_WIDTH, add_h)
+            tile_viewport_rect = Rect.new(
+                cx + pad_x,
+                cy + pad_y + leading_h,
+                TILE_WIDTH,
+                std.f32.max(add_category_rect.y - (cy + pad_y + leading_h), 1.0f32),
+            )
+        } else {
+            let add_h = ADD_CATEGORY_V_HEIGHT
+            let trailing_gap = 8.0f32
+            let tiles_content_h = count.to_f32() * TILE_HEIGHT + sat_sub_u64(count, 1u64).to_f32() * gap
+            let fixed_chrome_h = pad_y + leading_h + trailing_gap + add_h + pad_y
+            let needed_ch = fixed_chrome_h + tiles_content_h
+
+            let scroll_btn_reserve = 0.0f32
+            if needed_ch <= max_container_h {
+                container_h = needed_ch
+                is_scrollable = false
+                scroll_btn_reserve = 0.0f32
+            } else {
+                container_h = max_container_h
+                is_scrollable = true
+                scroll_btn_reserve = (DOCK_SCROLL_BTN_SIZE + 6.0f32) * 2.0f32
+            }
+
+            let after_leading_y = cy + pad_y + leading_h
+            let vp_y = after_leading_y
+            let vp_h = tiles_content_h
+            if is_scrollable {
+                let prev_r = Rect.new(cx + pad_x, after_leading_y, TILE_WIDTH, DOCK_SCROLL_BTN_SIZE)
+                vp_y = prev_r.bottom() + 6.0f32
+                vp_h = std.f32.max(
+                    container_h - fixed_chrome_h - scroll_btn_reserve,
+                    std.f32.min(TILE_HEIGHT, container_h * 0.45f32),
+                )
+                let next_r = Rect.new(cx + pad_x, vp_y + vp_h + 6.0f32, TILE_WIDTH, DOCK_SCROLL_BTN_SIZE)
+                scroll_prev_rect = .Some(prev_r)
+                scroll_next_rect = .Some(next_r)
+            }
+
+            max_tile_scroll = if is_scrollable {
+                std.f32.max(tiles_content_h - vp_h, 0.0f32)
+            } else {
+                0.0f32
+            }
+            clamped_scroll = sanitize_scroll(tile_scroll_offset, max_tile_scroll)
+            tile_viewport_rect = Rect.new(cx + pad_x - 4.0f32, vp_y, TILE_WIDTH + 8.0f32, vp_h)
+
+            for i in 0..count {
+                let tx = cx + pad_x
+                let ty = vp_y + i.to_f32() * (TILE_HEIGHT + gap) - clamped_scroll
+                tile_rects.push(Rect.new(tx, ty, TILE_WIDTH, TILE_HEIGHT))
+                preview_rects.push(Rect.new(
+                    tx + (TILE_WIDTH - TILE_PREVIEW_SIZE) * 0.5f32,
+                    ty + 4.0f32,
+                    TILE_PREVIEW_SIZE,
+                    TILE_PREVIEW_SIZE,
+                ))
+            }
+
+            let add_y = match scroll_next_rect {
+                .Some(nr) => nr.bottom() + trailing_gap,
+                .None => vp_y + vp_h + trailing_gap,
+            }
+            add_category_rect = Rect.new(cx + pad_x, add_y, TILE_WIDTH, add_h)
+        }
+    }
+
+    let width = container_w + DOCK_SHADOW_X * 2.0f32
+    let height = container_h + DOCK_SHADOW_TOP + DOCK_SHADOW_BOTTOM
+    let container_rect = Rect.new(DOCK_SHADOW_X, DOCK_SHADOW_TOP, container_w, container_h)
+
+    let win_w = max_i32(round_i32(width * scale), 1i32)
+    let win_h = max_i32(round_i32(height * scale), 1i32)
+
+    let desired_xy = match drag_state {
+        .Some(drag) => (
+            std.i32.saturating_add(wa.left, round_i32(drag.snapped_rel_pos.0.to_f32() * scale)),
+            std.i32.saturating_add(wa.top, round_i32(drag.snapped_rel_pos.1.to_f32() * scale)),
+        ),
+        .None => match bar.position {
+            .Some(pos) => (
+                std.i32.saturating_add(wa.left, round_i32(pos.0.to_f32() * scale)),
+                std.i32.saturating_add(wa.top, round_i32(pos.1.to_f32() * scale)),
+            ),
+            .None => match bar.dock_edge {
+                .Top => (
+                    std.i32.saturating_add(wa.left, std.i32.saturating_sub(wa.width(), win_w) / 2i32),
+                    wa.top,
+                ),
+                .Bottom => (
+                    std.i32.saturating_add(wa.left, std.i32.saturating_sub(wa.width(), win_w) / 2i32),
+                    std.i32.saturating_sub(wa.bottom, win_h),
+                ),
+                .Left => (
+                    wa.left,
+                    std.i32.saturating_add(wa.top, std.i32.saturating_sub(wa.height(), win_h) / 2i32),
+                ),
+                .Right => (
+                    std.i32.saturating_sub(wa.right, win_w),
+                    std.i32.saturating_add(wa.top, std.i32.saturating_sub(wa.height(), win_h) / 2i32),
+                ),
+            },
+        },
+    }
+
+    let screen_rect = clamp_window_to_work_area(desired_xy.0, desired_xy.1, win_w, win_h, wa)
+
+    let tile_viewport_screen = Rect.new(
+        screen_rect.left.to_f32() + tile_viewport_rect.x * scale,
+        screen_rect.top.to_f32() + tile_viewport_rect.y * scale,
+        tile_viewport_rect.w * scale,
+        tile_viewport_rect.h * scale,
+    )
+
+    let tile_screen_rects: Vec<Rect> = []
+    for tile in tile_rects {
+        tile_screen_rects.push(Rect.new(
+            screen_rect.left.to_f32() + tile.x * scale,
+            screen_rect.top.to_f32() + tile.y * scale,
+            tile.w * scale,
+            tile.h * scale,
+        ))
+    }
+
+    let hint_pill_rect: Option<Rect> = match drag_state {
+        .Some(_) => {
+            let pill_w = clamp_f32(container_w - 24.0f32, 112.0f32, 236.0f32)
+            let pill_h = 22.0f32
+            .Some(Rect.new(
+                container_rect.center().x - pill_w * 0.5f32,
+                std.f32.min(container_rect.bottom() - 10.0f32, height - pill_h - 2.0f32),
+                pill_w,
+                pill_h,
+            ))
+        },
+        .None => .None,
+    }
+
+    DockLayout {
+        screen_rect,
+        width,
+        height,
+        container_rect,
+        is_horizontal: horizontal,
+        drag_handle_rect,
+        lock_toggle_rect,
+        tile_viewport_rect,
+        tile_viewport_screen,
+        scroll_prev_rect,
+        scroll_next_rect,
+        is_scrollable,
+        tile_scroll_offset: clamped_scroll,
+        max_tile_scroll,
+        tile_rects,
+        tile_screen_rects,
+        preview_rects,
+        add_category_rect,
+        hint_pill_rect,
+    }
+}
+
+pub fn hover_bridge_rect(tile_screen_rect: Rect, panel_screen_rect: Rect) -> Rect {
+    if !rect_is_finite(tile_screen_rect) || !rect_is_finite(panel_screen_rect) {
+        return Rect.default()
+    }
+    let tc = tile_screen_rect.center()
+    let pc = panel_screen_rect.center()
+    let dx = pc.x - tc.x
+    let dy = pc.y - tc.y
+    let margin = 12.0f32
+    let overlap = 8.0f32
+
+    let gap_below = panel_screen_rect.y - tile_screen_rect.bottom()
+    let gap_above = tile_screen_rect.y - panel_screen_rect.bottom()
+    let gap_right = panel_screen_rect.x - tile_screen_rect.right()
+    let gap_left = tile_screen_rect.x - panel_screen_rect.right()
+
+    let vertical_sep = std.f32.max(gap_below, gap_above)
+    let horizontal_sep = std.f32.max(gap_right, gap_left)
+
+    if vertical_sep >= horizontal_sep && vertical_sep > -24.0f32 {
+        let left = std.f32.min(tile_screen_rect.x, panel_screen_rect.x) - margin
+        let right = std.f32.max(tile_screen_rect.right(), panel_screen_rect.right()) + margin
+        if dy >= 0.0f32 {
+            let top = tile_screen_rect.bottom() - overlap
+            let bottom = std.f32.max(panel_screen_rect.y + overlap * 2.0f32, top + overlap * 2.0f32)
+            Rect.new(left, top, std.f32.max(right - left, 0.0f32), std.f32.max(bottom - top, 0.0f32))
+        } else {
+            let bottom = tile_screen_rect.y + overlap
+            let top = std.f32.min(panel_screen_rect.bottom() - overlap * 2.0f32, bottom - overlap * 2.0f32)
+            Rect.new(left, top, std.f32.max(right - left, 0.0f32), std.f32.max(bottom - top, 0.0f32))
+        }
+    } else if horizontal_sep > -24.0f32 {
+        let top = std.f32.min(tile_screen_rect.y, panel_screen_rect.y) - margin
+        let bottom = std.f32.max(tile_screen_rect.bottom(), panel_screen_rect.bottom()) + margin
+        if dx >= 0.0f32 {
+            let left = tile_screen_rect.right() - overlap
+            let right = std.f32.max(panel_screen_rect.x + overlap * 2.0f32, left + overlap * 2.0f32)
+            Rect.new(left, top, std.f32.max(right - left, 0.0f32), std.f32.max(bottom - top, 0.0f32))
+        } else {
+            let right = tile_screen_rect.x + overlap
+            let left = std.f32.min(panel_screen_rect.right() - overlap * 2.0f32, right - overlap * 2.0f32)
+            Rect.new(left, top, std.f32.max(right - left, 0.0f32), std.f32.max(bottom - top, 0.0f32))
+        }
+    } else {
+        tile_screen_rect.union(panel_screen_rect).inflate(margin)
+    }
+}
+
+priv fn position_panel_window(
+    dock: DockLayout,
+    category_idx: u64,
+    dock_edge: DockEdge,
+    container_rect: Rect,
+    width: f32,
+    height: f32,
+    monitor: MonitorInfo,
+) -> (ScreenRect, Rect) {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let dock_pill = dock.container_screen_rect(scale)
+    let raw_anchor = if category_idx < dock.tile_screen_rects.len()
+        && rect_is_finite(dock.tile_screen_rects[category_idx])
+    {
+        dock.tile_screen_rects[category_idx]
+    } else {
+        dock_pill
+    }
+
+    let anchor_tile = if dock.is_scrollable
+        && rect_is_finite(dock.tile_viewport_screen)
+        && dock.tile_viewport_screen.w > 0.0f32
+        && dock.tile_viewport_screen.h > 0.0f32
+    {
+        let max_x = std.f32.max(dock.tile_viewport_screen.right() - raw_anchor.w, dock.tile_viewport_screen.x)
+        let max_y = std.f32.max(dock.tile_viewport_screen.bottom() - raw_anchor.h, dock.tile_viewport_screen.y)
+        let clamped_x = clamp_f32(raw_anchor.x, dock.tile_viewport_screen.x, max_x)
+        let clamped_y = clamp_f32(raw_anchor.y, dock.tile_viewport_screen.y, max_y)
+        Rect.new(clamped_x, clamped_y, raw_anchor.w, raw_anchor.h)
+    } else {
+        raw_anchor
+    }
+
+    let gap_px = PANEL_GAP * scale
+    let container_w = std.f32.max(container_rect.w, 1.0f32)
+    let container_h = std.f32.max(container_rect.h, 1.0f32)
+    let panel_w_px = container_w * scale
+    let panel_h_px = container_h * scale
+
+    let effective_edge = effective_flyout_edge(dock, dock_edge, monitor)
+    match effective_edge {
+        .Left => {
+            let space_right = wa.right.to_f32() - (dock_pill.right() + gap_px)
+            let space_left = (dock_pill.x - gap_px) - wa.left.to_f32()
+            if space_right < panel_w_px && space_left > space_right {
+                effective_edge = DockEdge.Right
+            }
+        },
+        .Right => {
+            let space_left = (dock_pill.x - gap_px) - wa.left.to_f32()
+            let space_right = wa.right.to_f32() - (dock_pill.right() + gap_px)
+            if space_left < panel_w_px && space_right > space_left {
+                effective_edge = DockEdge.Left
+            }
+        },
+        .Top => {
+            let space_below = wa.bottom.to_f32() - (dock_pill.bottom() + gap_px)
+            let space_above = (dock_pill.y - gap_px) - wa.top.to_f32()
+            if space_below < panel_h_px && space_above > space_below {
+                effective_edge = DockEdge.Bottom
+            }
+        },
+        .Bottom => {
+            let space_above = (dock_pill.y - gap_px) - wa.top.to_f32()
+            let space_below = wa.bottom.to_f32() - (dock_pill.bottom() + gap_px)
+            if space_above < panel_h_px && space_below > space_above {
+                effective_edge = DockEdge.Top
+            }
+        },
+    }
+
+    let desired_pill = match effective_edge {
+        .Top => (anchor_tile.center().x - panel_w_px * 0.5f32, dock_pill.bottom() + gap_px),
+        .Bottom => (anchor_tile.center().x - panel_w_px * 0.5f32, dock_pill.y - gap_px - panel_h_px),
+        .Left => (dock_pill.right() + gap_px, anchor_tile.center().y - panel_h_px * 0.5f32),
+        .Right => (dock_pill.x - gap_px - panel_w_px, anchor_tile.center().y - panel_h_px * 0.5f32),
+    }
+
+    let desired_win_x = round_i32(desired_pill.0 - PANEL_SHADOW_X * scale)
+    let desired_win_y = round_i32(desired_pill.1 - PANEL_SHADOW_TOP * scale)
+    let win_w = max_i32(round_i32(width * scale), 1i32)
+    let win_h = max_i32(round_i32(height * scale), 1i32)
+
+    let screen_rect = clamp_window_to_work_area(desired_win_x, desired_win_y, win_w, win_h, wa)
+
+    let panel_pill_screen = Rect.new(
+        screen_rect.left.to_f32() + container_rect.x * scale,
+        screen_rect.top.to_f32() + container_rect.y * scale,
+        container_rect.w * scale,
+        container_rect.h * scale,
+    )
+    let bridge = hover_bridge_rect(anchor_tile, panel_pill_screen)
+    (screen_rect, bridge)
+}
+
+pub fn compute_panel_layout(
+    category: Category,
+    dock: DockLayout,
+    category_idx: u64,
+    dock_edge: DockEdge,
+    monitor: MonitorInfo,
+    scroll_offset: f32,
+) -> PanelLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let item_count = category.items.len()
+    let cols = PANEL_COLS
+    let total_rows = if item_count == 0u64 { 1u64 } else { div_ceil_u64(item_count, cols) }
+
+    let grid_w = cols.to_f32() * PANEL_ITEM_W + (cols - 1u64).to_f32() * PANEL_ITEM_GAP_X
+    let container_w = PANEL_PAD_X * 2.0f32 + grid_w
+
+    let wa_logical_h = std.f32.max(wa.height().to_f32() / scale, 200.0f32)
+    let chrome_h = PANEL_SHADOW_TOP
+        + PANEL_SHADOW_BOTTOM
+        + PANEL_PAD_TOP
+        + PANEL_HEADER_H
+        + PANEL_HEADER_GAP
+        + PANEL_VIEWPORT_PAD_Y * 2.0f32
+        + PANEL_PAD_BOTTOM
+    let fit_f = std.f32.max(
+        std.f32.floor((wa_logical_h - chrome_h + PANEL_ITEM_GAP_Y) / (PANEL_ITEM_H + PANEL_ITEM_GAP_Y)),
+        1.0f32,
+    )
+    let max_fit_rows = clamp_u64(std.f32.to_u32_sat(fit_f).to_u64(), 1u64, PANEL_MAX_VISIBLE_ROWS)
+    let visible_rows = clamp_u64(total_rows, 1u64, max_fit_rows)
+
+    let viewport_h = PANEL_VIEWPORT_PAD_Y * 2.0f32
+        + visible_rows.to_f32() * PANEL_ITEM_H
+        + sat_sub_u64(visible_rows, 1u64).to_f32() * PANEL_ITEM_GAP_Y
+    let content_h = PANEL_VIEWPORT_PAD_Y * 2.0f32
+        + total_rows.to_f32() * PANEL_ITEM_H
+        + sat_sub_u64(total_rows, 1u64).to_f32() * PANEL_ITEM_GAP_Y
+    let max_scroll = std.f32.max(content_h - viewport_h, 0.0f32)
+    let clamped_scroll = sanitize_scroll(scroll_offset, max_scroll)
+
+    let container_h = PANEL_PAD_TOP + PANEL_HEADER_H + PANEL_HEADER_GAP + viewport_h + PANEL_PAD_BOTTOM
+    let width = container_w + PANEL_SHADOW_X * 2.0f32
+    let height = container_h + PANEL_SHADOW_TOP + PANEL_SHADOW_BOTTOM
+
+    let container_rect = Rect.new(PANEL_SHADOW_X, PANEL_SHADOW_TOP, container_w, container_h)
+    let header_rect = Rect.new(
+        container_rect.x + PANEL_PAD_X,
+        container_rect.y + PANEL_PAD_TOP,
+        grid_w,
+        PANEL_HEADER_H,
+    )
+    let edit_w = 52.0f32
+    let edit_h = 24.0f32
+    let edit_toggle_rect = Rect.new(
+        header_rect.right() - edit_w,
+        header_rect.y + (header_rect.h - edit_h) * 0.5f32,
+        edit_w,
+        edit_h,
+    )
+    let add_w = 56.0f32
+    let add_h = 24.0f32
+    let add_items_button_rect = Option.Some(Rect.new(
+        edit_toggle_rect.x - 6.0f32 - add_w,
+        header_rect.y + (header_rect.h - add_h) * 0.5f32,
+        add_w,
+        add_h,
+    ))
+    let viewport_rect = Rect.new(
+        container_rect.x + PANEL_PAD_X,
+        header_rect.bottom() + PANEL_HEADER_GAP,
+        grid_w,
+        viewport_h,
+    )
+
+    let item_rects: Vec<Rect> = []
+    for i in 0..item_count {
+        let row = i / cols
+        let col = i % cols
+        let ix = viewport_rect.x + col.to_f32() * (PANEL_ITEM_W + PANEL_ITEM_GAP_X)
+        let iy = viewport_rect.y
+            + PANEL_VIEWPORT_PAD_Y
+            + row.to_f32() * (PANEL_ITEM_H + PANEL_ITEM_GAP_Y)
+            - clamped_scroll
+        item_rects.push(Rect.new(ix, iy, PANEL_ITEM_W, PANEL_ITEM_H))
+    }
+
+    let placed = position_panel_window(dock, category_idx, dock_edge, container_rect, width, height, monitor)
+
+    PanelLayout {
+        screen_rect: placed.0,
+        width,
+        height,
+        container_rect,
+        header_rect,
+        edit_toggle_rect,
+        add_items_button_rect,
+        back_button_rect: .None,
+        forward_button_rect: .None,
+        open_explorer_button_rect: .None,
+        breadcrumb_rects: [],
+        viewport_rect,
+        item_rects,
+        is_explorer: false,
+        is_media_viewer: false,
+        media_stage_rect: .None,
+        media_back_rect: .None,
+        media_open_external_rect: .None,
+        media_prev_rect: .None,
+        media_next_rect: .None,
+        media_footer_rect: .None,
+        media_footer_prev_rect: .None,
+        media_play_pause_rect: .None,
+        media_toggle_mute_rect: .None,
+        media_footer_next_rect: .None,
+        cols,
+        rows: total_rows,
+        max_scroll,
+        hover_bridge_screen: placed.1,
+    }
+}
+
+priv fn estimate_breadcrumb_pill_w(label: str) -> f32 {
+    let n = 0u64
+    for _ch in label.chars() {
+        n = n + 1u64
+    }
+    let capped = min_u64(n, 22u64).to_f32()
+    clamp_f32(capped * 6.8f32 + 18.0f32, 42.0f32, 162.0f32)
+}
+
+priv struct BreadcrumbSeg {
+    idx: u64,
+    label: str,
+    est_w: f32,
+}
+
+priv fn compute_breadcrumb_rects(
+    category_name: str,
+    folder_segments: Vec<str>,
+    start_x: f32,
+    y: f32,
+    max_w_in: f32,
+    h: f32,
+) -> Vec<BreadcrumbRect> {
+    let max_w = if std.f32.is_finite(max_w_in) {
+        std.f32.max(max_w_in, 32.0f32)
+    } else {
+        32.0f32
+    }
+    let segments: Vec<BreadcrumbSeg> = []
+    segments.push(BreadcrumbSeg {
+        idx: 0u64,
+        label: category_name.clone(),
+        est_w: estimate_breadcrumb_pill_w(category_name),
+    })
+    for i in 0..folder_segments.len() {
+        let seg = folder_segments[i]
+        segments.push(BreadcrumbSeg {
+            idx: i + 1u64,
+            label: seg.clone(),
+            est_w: estimate_breadcrumb_pill_w(seg),
+        })
+    }
+
+    let sep_w = 14.0f32
+    let ellipsis_sep_w = 28.0f32
+    let sum_w = 0.0f32
+    for s in segments {
+        sum_w = sum_w + s.est_w
+    }
+    let total_w = sum_w + sat_sub_u64(segments.len(), 1u64).to_f32() * sep_w
+
+    if total_w <= max_w || segments.len() <= 2u64 {
+        let cursor = start_x
+        let out: Vec<BreadcrumbRect> = []
+        let avail_end = start_x + max_w
+        let total_segs = segments.len()
+        for i in 0..total_segs {
+            let s = segments[i]
+            let remaining = std.f32.max(avail_end - cursor, 28.0f32)
+            let w = std.f32.min(s.est_w, remaining)
+            out.push(BreadcrumbRect {
+                rect: Rect.new(cursor, y, w, h),
+                index: s.idx,
+                label: s.label.clone(),
+            })
+            cursor = cursor + w + sep_w
+            if i + 1u64 < total_segs && cursor >= avail_end {
+                break
+            }
+        }
+        return out
+    }
+
+    let root_seg = segments[0].clone()
+    let kept_tail: Vec<BreadcrumbSeg> = []
+    let used = root_seg.est_w + ellipsis_sep_w
+    let k = segments.len()
+    loop () {
+        if k <= 1u64 {
+            break
+        }
+        k = k - 1u64
+        let seg = segments[k]
+        let needed = seg.est_w + (if kept_tail.is_empty() { 0.0f32 } else { sep_w })
+        if kept_tail.is_empty() || used + needed <= max_w {
+            used = used + needed
+            kept_tail.push(seg.clone())
+            continue()
+        } else {
+            break
+        }
+    }
+    kept_tail.reverse()
+
+    let out: Vec<BreadcrumbRect> = []
+    let cursor = start_x
+    let root_w = std.f32.min(root_seg.est_w, std.f32.max(max_w * 0.35f32, 48.0f32))
+    out.push(BreadcrumbRect {
+        rect: Rect.new(cursor, y, root_w, h),
+        index: root_seg.idx,
+        label: root_seg.label,
+    })
+    cursor = cursor + root_w + ellipsis_sep_w
+
+    let avail_end = start_x + max_w
+    for seg in kept_tail {
+        let remaining = std.f32.max(avail_end - cursor, 32.0f32)
+        let w = std.f32.min(seg.est_w, remaining)
+        out.push(BreadcrumbRect {
+            rect: Rect.new(cursor, y, w, h),
+            index: seg.idx,
+            label: seg.label.clone(),
+        })
+        cursor = cursor + w + sep_w
+    }
+    out
+}
+
+pub fn compute_explorer_panel_layout(
+    category: Category,
+    explorer: ExplorerState,
+    dock: DockLayout,
+    category_idx: u64,
+    dock_edge: DockEdge,
+    monitor: MonitorInfo,
+) -> PanelLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let effective_edge = effective_flyout_edge(dock, dock_edge, monitor)
+    let entry_count = explorer.entries.len()
+    let cols = EXPLORER_COLS
+    let total_rows = if entry_count == 0u64 { 1u64 } else { div_ceil_u64(entry_count, cols) }
+
+    let wa_logical_w = std.f32.max(wa.width().to_f32() / scale, 320.0f32)
+    let wa_logical_h = std.f32.max(wa.height().to_f32() / scale, 240.0f32)
+
+    let ideal_grid_w = cols.to_f32() * EXPLORER_ITEM_W + (cols - 1u64).to_f32() * EXPLORER_ITEM_GAP_X
+    let max_container_w = std.f32.max(wa_logical_w - PANEL_SHADOW_X * 2.0f32 - 8.0f32, 320.0f32)
+    let container_w = std.f32.min(EXPLORER_PAD_X * 2.0f32 + ideal_grid_w, max_container_w)
+    let grid_w = std.f32.max(container_w - EXPLORER_PAD_X * 2.0f32, 240.0f32)
+    let item_w = std.f32.max((grid_w - (cols - 1u64).to_f32() * EXPLORER_ITEM_GAP_X) / cols.to_f32(), 64.0f32)
+
+    let dock_pill = dock.container_screen_rect(scale)
+    let dock_clearance_h = match effective_edge {
+        .Top => std.f32.max((wa.bottom.to_f32() - dock_pill.bottom()) / scale - PANEL_GAP, 240.0f32),
+        .Bottom => std.f32.max((dock_pill.y - wa.top.to_f32()) / scale - PANEL_GAP, 240.0f32),
+        .Left | .Right => wa_logical_h,
+    }
+
+    let chrome_h = PANEL_SHADOW_TOP
+        + PANEL_SHADOW_BOTTOM
+        + PANEL_PAD_TOP
+        + EXPLORER_HEADER_H
+        + PANEL_HEADER_GAP
+        + PANEL_VIEWPORT_PAD_Y * 2.0f32
+        + PANEL_PAD_BOTTOM
+    let fit_f = std.f32.max(
+        std.f32.floor(
+            (std.f32.min(dock_clearance_h, wa_logical_h) - chrome_h + EXPLORER_ITEM_GAP_Y)
+                / (EXPLORER_ITEM_H + EXPLORER_ITEM_GAP_Y),
+        ),
+        1.0f32,
+    )
+    let max_fit_rows = clamp_u64(std.f32.to_u32_sat(fit_f).to_u64(), 1u64, EXPLORER_MAX_VISIBLE_ROWS)
+    let min_rows = min_u64(2u64, max_fit_rows)
+    let visible_rows = clamp_u64(total_rows, min_rows, max_fit_rows)
+
+    let viewport_h = PANEL_VIEWPORT_PAD_Y * 2.0f32
+        + visible_rows.to_f32() * EXPLORER_ITEM_H
+        + sat_sub_u64(visible_rows, 1u64).to_f32() * EXPLORER_ITEM_GAP_Y
+    let content_h = PANEL_VIEWPORT_PAD_Y * 2.0f32
+        + total_rows.to_f32() * EXPLORER_ITEM_H
+        + sat_sub_u64(total_rows, 1u64).to_f32() * EXPLORER_ITEM_GAP_Y
+    let max_scroll = std.f32.max(content_h - viewport_h, 0.0f32)
+    let clamped_scroll = sanitize_scroll(explorer.scroll_offset, max_scroll)
+
+    let container_h = PANEL_PAD_TOP + EXPLORER_HEADER_H + PANEL_HEADER_GAP + viewport_h + PANEL_PAD_BOTTOM
+    let width = container_w + PANEL_SHADOW_X * 2.0f32
+    let height = container_h + PANEL_SHADOW_TOP + PANEL_SHADOW_BOTTOM
+
+    let container_rect = Rect.new(PANEL_SHADOW_X, PANEL_SHADOW_TOP, container_w, container_h)
+    let header_rect = Rect.new(
+        container_rect.x + EXPLORER_PAD_X,
+        container_rect.y + PANEL_PAD_TOP,
+        grid_w,
+        EXPLORER_HEADER_H,
+    )
+
+    let row1_y = header_rect.y
+    let nav_w = 34.0f32
+    let nav_h = 26.0f32
+    let back_rect = Rect.new(header_rect.x, row1_y + 4.0f32, nav_w, nav_h)
+    let forward_rect = Rect.new(back_rect.right() + 5.0f32, row1_y + 4.0f32, nav_w, nav_h)
+
+    let open_exp_w = 94.0f32
+    let open_exp_h = 26.0f32
+    let open_explorer_button_rect = Option.Some(Rect.new(
+        header_rect.right() - open_exp_w,
+        row1_y + 4.0f32,
+        open_exp_w,
+        open_exp_h,
+    ))
+
+    let row2_y = header_rect.y + 40.0f32
+    let row2_h = 24.0f32
+    let breadcrumb_rects = compute_breadcrumb_rects(
+        category.name,
+        explorer.breadcrumbs(),
+        header_rect.x,
+        row2_y,
+        header_rect.w,
+        row2_h,
+    )
+
+    let viewport_rect = Rect.new(
+        container_rect.x + EXPLORER_PAD_X,
+        header_rect.bottom() + PANEL_HEADER_GAP,
+        grid_w,
+        viewport_h,
+    )
+
+    let item_rects: Vec<Rect> = []
+    for i in 0..entry_count {
+        let row = i / cols
+        let col = i % cols
+        let ix = viewport_rect.x + col.to_f32() * (item_w + EXPLORER_ITEM_GAP_X)
+        let iy = viewport_rect.y
+            + PANEL_VIEWPORT_PAD_Y
+            + row.to_f32() * (EXPLORER_ITEM_H + EXPLORER_ITEM_GAP_Y)
+            - clamped_scroll
+        item_rects.push(Rect.new(ix, iy, item_w, EXPLORER_ITEM_H))
+    }
+
+    let placed = position_panel_window(dock, category_idx, dock_edge, container_rect, width, height, monitor)
+
+    PanelLayout {
+        screen_rect: placed.0,
+        width,
+        height,
+        container_rect,
+        header_rect,
+        edit_toggle_rect: Rect.default(),
+        add_items_button_rect: .None,
+        back_button_rect: .Some(back_rect),
+        forward_button_rect: .Some(forward_rect),
+        open_explorer_button_rect,
+        breadcrumb_rects,
+        viewport_rect,
+        item_rects,
+        is_explorer: true,
+        is_media_viewer: false,
+        media_stage_rect: .None,
+        media_back_rect: .None,
+        media_open_external_rect: .None,
+        media_prev_rect: .None,
+        media_next_rect: .None,
+        media_footer_rect: .None,
+        media_footer_prev_rect: .None,
+        media_play_pause_rect: .None,
+        media_toggle_mute_rect: .None,
+        media_footer_next_rect: .None,
+        cols,
+        rows: total_rows,
+        max_scroll,
+        hover_bridge_screen: placed.1,
+    }
+}
+
+pub fn compute_media_viewer_layout(
+    viewer: MediaViewerState,
+    dock: DockLayout,
+    category_idx: u64,
+    dock_edge: DockEdge,
+    monitor: MonitorInfo,
+) -> PanelLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let effective_edge = effective_flyout_edge(dock, dock_edge, monitor)
+    let wa_logical_w = std.f32.max(wa.width().to_f32() / scale, 320.0f32)
+    let wa_logical_h = std.f32.max(wa.height().to_f32() / scale, 260.0f32)
+
+    let max_container_w = std.f32.max(wa_logical_w - PANEL_SHADOW_X * 2.0f32 - 16.0f32, 320.0f32)
+    let max_container_h = std.f32.max(wa_logical_h - PANEL_SHADOW_TOP - PANEL_SHADOW_BOTTOM - 16.0f32, 240.0f32)
+
+    let dock_pill = dock.container_screen_rect(scale)
+    let preferred_h = match effective_edge {
+        .Top => {
+            let below = (wa.bottom.to_f32() - dock_pill.bottom()) / scale
+                - PANEL_GAP
+                - PANEL_SHADOW_TOP
+                - PANEL_SHADOW_BOTTOM
+                - 8.0f32
+            if below >= 360.0f32 { below } else { max_container_h }
+        },
+        .Bottom => {
+            let above = (dock_pill.y - wa.top.to_f32()) / scale
+                - PANEL_GAP
+                - PANEL_SHADOW_TOP
+                - PANEL_SHADOW_BOTTOM
+                - 8.0f32
+            if above >= 360.0f32 { above } else { max_container_h }
+        },
+        .Left | .Right => max_container_h,
+    }
+
+    let container_w = std.f32.min(MEDIA_VIEWER_MAX_W, max_container_w)
+    let container_h = std.f32.min(std.f32.min(MEDIA_VIEWER_MAX_H, max_container_h), std.f32.max(preferred_h, 240.0f32))
+    let width = container_w + PANEL_SHADOW_X * 2.0f32
+    let height = container_h + PANEL_SHADOW_TOP + PANEL_SHADOW_BOTTOM
+
+    let container_rect = Rect.new(PANEL_SHADOW_X, PANEL_SHADOW_TOP, container_w, container_h)
+    let inner_x = container_rect.x + MEDIA_VIEWER_PAD_X
+    let inner_w = std.f32.max(container_w - MEDIA_VIEWER_PAD_X * 2.0f32, 240.0f32)
+
+    let header_rect = Rect.new(
+        inner_x,
+        container_rect.y + PANEL_PAD_TOP,
+        inner_w,
+        MEDIA_VIEWER_HEADER_H,
+    )
+
+    let back_w = 72.0f32
+    let btn_h = 28.0f32
+    let btn_y = header_rect.y + (header_rect.h - btn_h) * 0.5f32
+    let media_back_rect = Rect.new(header_rect.x, btn_y, back_w, btn_h)
+
+    let open_w = 84.0f32
+    let media_open_external_rect = Rect.new(header_rect.right() - open_w, btn_y, open_w, btn_h)
+
+    let footer_rect = Rect.new(
+        inner_x,
+        container_rect.bottom() - 12.0f32 - MEDIA_VIEWER_FOOTER_H,
+        inner_w,
+        MEDIA_VIEWER_FOOTER_H,
+    )
+
+    let stage_y = header_rect.bottom() + 10.0f32
+    let stage_h = std.f32.max(footer_rect.y - 10.0f32 - stage_y, 120.0f32)
+    let stage_rect = Rect.new(inner_x, stage_y, inner_w, stage_h)
+
+    let has_playlist = viewer.playlist.len() > 1u64
+    let is_video = match viewer.current() {
+        .Some(m) => m.kind.is_video(),
+        .None => false,
+    }
+
+    let media_prev_rect: Option<Rect> = .None
+    let media_next_rect: Option<Rect> = .None
+    if has_playlist {
+        let sz = 38.0f32
+        let cy = stage_rect.center().y - sz * 0.5f32
+        media_prev_rect = .Some(Rect.new(stage_rect.x + 12.0f32, cy, sz, sz))
+        media_next_rect = .Some(Rect.new(stage_rect.right() - 12.0f32 - sz, cy, sz, sz))
+    }
+
+    let fbtn_h = 30.0f32
+    let fbtn_y = footer_rect.y + (footer_rect.h - fbtn_h) * 0.5f32
+    let gap = 8.0f32
+
+    let media_footer_prev_rect: Option<Rect> = .None
+    let media_play_pause_rect: Option<Rect> = .None
+    let media_toggle_mute_rect: Option<Rect> = .None
+    let media_footer_next_rect: Option<Rect> = .None
+
+    let slot_kinds: Vec<u8> = []
+    let slot_widths: Vec<f32> = []
+    if has_playlist {
+        slot_kinds.push(0u8)
+        slot_widths.push(76.0f32)
+    }
+    if is_video {
+        slot_kinds.push(1u8)
+        slot_widths.push(86.0f32)
+        slot_kinds.push(2u8)
+        slot_widths.push(96.0f32)
+    }
+    if has_playlist {
+        slot_kinds.push(3u8)
+        slot_widths.push(76.0f32)
+    }
+
+    if !slot_kinds.is_empty() {
+        let total_w = 0.0f32
+        for w in slot_widths {
+            total_w = total_w + w
+        }
+        total_w = total_w + sat_sub_u64(slot_kinds.len(), 1u64).to_f32() * gap
+        let cx = footer_rect.center().x - total_w * 0.5f32
+        for i in 0..slot_kinds.len() {
+            let k = slot_kinds[i]
+            let w = slot_widths[i]
+            let r = Rect.new(cx, fbtn_y, w, fbtn_h)
+            if k == 0u8 {
+                media_footer_prev_rect = .Some(r)
+            } else if k == 1u8 {
+                media_play_pause_rect = .Some(r)
+            } else if k == 2u8 {
+                media_toggle_mute_rect = .Some(r)
+            } else if k == 3u8 {
+                media_footer_next_rect = .Some(r)
+            }
+            cx = cx + w + gap
+        }
+    }
+
+    let placed = position_panel_window(dock, category_idx, dock_edge, container_rect, width, height, monitor)
+
+    PanelLayout {
+        screen_rect: placed.0,
+        width,
+        height,
+        container_rect,
+        header_rect,
+        edit_toggle_rect: Rect.default(),
+        add_items_button_rect: .None,
+        back_button_rect: .None,
+        forward_button_rect: .None,
+        open_explorer_button_rect: .None,
+        breadcrumb_rects: [],
+        viewport_rect: stage_rect,
+        item_rects: [],
+        is_explorer: false,
+        is_media_viewer: true,
+        media_stage_rect: .Some(stage_rect),
+        media_back_rect: .Some(media_back_rect),
+        media_open_external_rect: .Some(media_open_external_rect),
+        media_prev_rect,
+        media_next_rect,
+        media_footer_rect: .Some(footer_rect),
+        media_footer_prev_rect,
+        media_play_pause_rect,
+        media_toggle_mute_rect,
+        media_footer_next_rect,
+        cols: 1u64,
+        rows: 1u64,
+        max_scroll: 0.0f32,
+        hover_bridge_screen: placed.1,
+    }
+}
+
+pub fn compute_panel_layout_for_state(
+    category: Category,
+    dock: DockLayout,
+    category_idx: u64,
+    dock_edge: DockEdge,
+    monitor: MonitorInfo,
+    ui: UiState,
+) -> PanelLayout {
+    if ui.media_viewer is .Some(viewer) {
+        compute_media_viewer_layout(viewer, dock, category_idx, dock_edge, monitor)
+    } else if ui.explorer is .Some(explorer) {
+        compute_explorer_panel_layout(category, explorer, dock, category_idx, dock_edge, monitor)
+    } else {
+        compute_panel_layout(category, dock, category_idx, dock_edge, monitor, ui.scroll_offset)
+    }
+}
+
+pub fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+pub fn compute_preview_layout(
+    raw_item_screen_rect: Rect,
+    panel_screen_rect: ScreenRect,
+    media_dims: (u32, u32),
+    monitor: MonitorInfo,
+) -> PreviewLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let item_screen_rect = if rect_is_finite(raw_item_screen_rect) {
+        Rect.new(
+            raw_item_screen_rect.x,
+            raw_item_screen_rect.y,
+            std.f32.max(raw_item_screen_rect.w, 0.0f32),
+            std.f32.max(raw_item_screen_rect.h, 0.0f32),
+        )
+    } else {
+        Rect.new(wa.left.to_f32(), wa.top.to_f32(), 1.0f32, 1.0f32)
+    }
+    let wa_w = std.f32.max(wa.width().to_f32() / scale, 200.0f32)
+    let wa_h = std.f32.max(wa.height().to_f32() / scale, 200.0f32)
+
+    let max_media_w = std.f32.min(
+        PREVIEW_MAX_MEDIA_PX,
+        std.f32.max(wa_w - PREVIEW_SHADOW_X * 2.0f32 - PREVIEW_PAD * 2.0f32 - 24.0f32, 120.0f32),
+    )
+    let max_media_h = std.f32.min(
+        PREVIEW_MAX_MEDIA_PX,
+        std.f32.max(
+            wa_h
+                - PREVIEW_SHADOW_TOP
+                - PREVIEW_SHADOW_BOTTOM
+                - PREVIEW_PAD * 2.0f32
+                - PREVIEW_CAPTION_H
+                - 24.0f32,
+            100.0f32,
+        ),
+    )
+
+    let media_sz = if media_dims.0 == 0u32 || media_dims.1 == 0u32 {
+        (std.f32.min(300.0f32, max_media_w), std.f32.min(220.0f32, max_media_h))
+    } else {
+        let sw = media_dims.0.to_f32()
+        let sh = media_dims.1.to_f32()
+        let fit = std.f32.min(max_media_w / sw, max_media_h / sh)
+        let eff_scale_raw = if sw < max_media_w && sh < max_media_h {
+            let up_cap = std.f32.min(260.0f32 / sw, 260.0f32 / sh)
+            std.f32.min(fit, std.f32.max(up_cap, 1.0f32))
+        } else {
+            fit
+        }
+        let eff_scale = if !std.f32.is_finite(eff_scale_raw) || eff_scale_raw <= 0.0f32 {
+            1.0f32
+        } else {
+            eff_scale_raw
+        }
+        let raw_mw = sw * eff_scale
+        let raw_mh = sh * eff_scale
+        let mw = if std.f32.is_finite(raw_mw) {
+            clamp_f32(raw_mw, 64.0f32, std.f32.max(max_media_w, 64.0f32))
+        } else {
+            std.f32.max(max_media_w, 64.0f32)
+        }
+        let mh = if std.f32.is_finite(raw_mh) {
+            clamp_f32(raw_mh, 64.0f32, std.f32.max(max_media_h, 64.0f32))
+        } else {
+            std.f32.max(max_media_h, 64.0f32)
+        }
+        (mw, mh)
+    }
+    let media_w = media_sz.0
+    let media_h = media_sz.1
+
+    let card_w = std.f32.min(
+        std.f32.max(media_w + PREVIEW_PAD * 2.0f32, PREVIEW_MIN_CARD_W),
+        max_media_w + PREVIEW_PAD * 2.0f32,
+    )
+    let card_h = PREVIEW_PAD + media_h + 6.0f32 + PREVIEW_CAPTION_H + PREVIEW_PAD * 0.6f32
+
+    let win_logical_w = card_w + PREVIEW_SHADOW_X * 2.0f32
+    let win_logical_h = card_h + PREVIEW_SHADOW_TOP + PREVIEW_SHADOW_BOTTOM
+
+    let card_rect = Rect.new(PREVIEW_SHADOW_X, PREVIEW_SHADOW_TOP, card_w, card_h)
+    let media_rect = Rect.new(
+        card_rect.x + (card_w - media_w) * 0.5f32,
+        card_rect.y + PREVIEW_PAD,
+        media_w,
+        media_h,
+    )
+
+    let win_w = max_i32(round_i32(win_logical_w * scale), 1i32)
+    let win_h = max_i32(round_i32(win_logical_h * scale), 1i32)
+    let gap_px = round_i32(10.0f32 * scale)
+    let shadow_x_px = round_i32(PREVIEW_SHADOW_X * scale)
+    let shadow_top_px = round_i32(PREVIEW_SHADOW_TOP * scale)
+    let card_w_px = round_i32(card_w * scale)
+    let card_h_px = round_i32(card_h * scale)
+
+    let panel_vis_left = std.i32.saturating_add(panel_screen_rect.left, round_i32(PANEL_SHADOW_X * scale))
+    let panel_vis_right = std.i32.saturating_sub(panel_screen_rect.right, round_i32(PANEL_SHADOW_X * scale))
+    let panel_vis_top = std.i32.saturating_add(panel_screen_rect.top, round_i32(PANEL_SHADOW_TOP * scale))
+    let panel_vis_bottom = std.i32.saturating_sub(panel_screen_rect.bottom, round_i32(PANEL_SHADOW_BOTTOM * scale))
+
+    let ideal_y = round_i32(item_screen_rect.center().y - (card_rect.y + card_rect.h * 0.5f32) * scale)
+    let ideal_x = round_i32(item_screen_rect.center().x - (card_rect.x + card_rect.w * 0.5f32) * scale)
+
+    let candidates: [(i32, i32); 8] = [
+        (std.i32.saturating_sub(std.i32.saturating_add(panel_vis_right, gap_px), shadow_x_px), ideal_y),
+        (
+            std.i32.saturating_sub(
+                std.i32.saturating_sub(std.i32.saturating_sub(panel_vis_left, gap_px), shadow_x_px),
+                card_w_px,
+            ),
+            ideal_y,
+        ),
+        (
+            std.i32.saturating_sub(std.i32.saturating_add(round_i32(item_screen_rect.right()), gap_px), shadow_x_px),
+            ideal_y,
+        ),
+        (
+            std.i32.saturating_sub(
+                std.i32.saturating_sub(std.i32.saturating_sub(round_i32(item_screen_rect.x), gap_px), shadow_x_px),
+                card_w_px,
+            ),
+            ideal_y,
+        ),
+        (ideal_x, std.i32.saturating_sub(std.i32.saturating_add(panel_vis_bottom, gap_px), shadow_top_px)),
+        (
+            ideal_x,
+            std.i32.saturating_sub(
+                std.i32.saturating_sub(std.i32.saturating_sub(panel_vis_top, gap_px), shadow_top_px),
+                card_h_px,
+            ),
+        ),
+        (
+            ideal_x,
+            std.i32.saturating_sub(std.i32.saturating_add(round_i32(item_screen_rect.bottom()), gap_px), shadow_top_px),
+        ),
+        (
+            ideal_x,
+            std.i32.saturating_sub(
+                std.i32.saturating_sub(std.i32.saturating_sub(round_i32(item_screen_rect.y), gap_px), shadow_top_px),
+                card_h_px,
+            ),
+        ),
+    ]
+
+    let chosen: Option<ScreenRect> = .None
+    for i in 0..8u64 {
+        let cx = candidates[i].0
+        let cy = candidates[i].1
+        let fits_x = cx >= wa.left && std.i32.saturating_add(cx, win_w) <= wa.right
+        let fits_y = cy >= wa.top && std.i32.saturating_add(cy, win_h) <= wa.bottom
+        let clamped = clamp_window_to_work_area(cx, cy, win_w, win_h, wa)
+        let card_screen = Rect.new(
+            clamped.left.to_f32() + card_rect.x * scale,
+            clamped.top.to_f32() + card_rect.y * scale,
+            card_rect.w * scale,
+            card_rect.h * scale,
+        )
+        if (fits_x || fits_y) && !rects_overlap(card_screen, item_screen_rect) {
+            chosen = .Some(clamped)
+            break
+        }
+    }
+
+    if chosen.is_none() {
+        for i in 0..8u64 {
+            let cx = candidates[i].0
+            let cy = candidates[i].1
+            let clamped = clamp_window_to_work_area(cx, cy, win_w, win_h, wa)
+            let card_screen = Rect.new(
+                clamped.left.to_f32() + card_rect.x * scale,
+                clamped.top.to_f32() + card_rect.y * scale,
+                card_rect.w * scale,
+                card_rect.h * scale,
+            )
+            if !rects_overlap(card_screen, item_screen_rect) {
+                chosen = .Some(clamped)
+                break
+            }
+        }
+    }
+
+    let screen_rect = match chosen {
+        .Some(sr) => sr,
+        .None => clamp_window_to_work_area(candidates[0].0, candidates[0].1, win_w, win_h, wa),
+    }
+
+    PreviewLayout {
+        window_width: max_i32(screen_rect.width(), 1i32).to_u32(),
+        window_height: max_i32(screen_rect.height(), 1i32).to_u32(),
+        screen_rect,
+        card_rect,
+        media_rect,
+        dpi_scale: scale,
+    }
+}
+
+pub fn hit_test_dock(layout: DockLayout, logical_pt: Point) -> DockHit {
+    if layout.drag_handle_rect.contains(logical_pt) {
+        return DockHit.DragHandle
+    }
+    if layout.lock_toggle_rect is .Some(lock_r) {
+        if lock_r.contains(logical_pt) {
+            return DockHit.LockToggle
+        }
+    }
+    if layout.scroll_prev_rect is .Some(prev_r) {
+        if prev_r.contains(logical_pt) {
+            return DockHit.ScrollPrev
+        }
+    }
+    if layout.scroll_next_rect is .Some(next_r) {
+        if next_r.contains(logical_pt) {
+            return DockHit.ScrollNext
+        }
+    }
+    if layout.add_category_rect.contains(logical_pt) {
+        return DockHit.AddCategory
+    }
+    if layout.tile_viewport_rect.contains(logical_pt) {
+        for idx in 0..layout.tile_rects.len() {
+            if layout.tile_rects[idx].contains(logical_pt) {
+                return DockHit.Tile(idx)
+            }
+        }
+    }
+    if layout.container_rect.contains(logical_pt) {
+        DockHit.Background
+    } else {
+        DockHit.None
+    }
+}
+
+pub fn hit_test_panel(layout: PanelLayout, logical_pt: Point) -> PanelHit {
+    if layout.is_media_viewer {
+        if layout.media_back_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaBack
+            }
+        }
+        if layout.media_open_external_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaOpenExternal
+            }
+        }
+        if layout.media_prev_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaPrev
+            }
+        }
+        if layout.media_next_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaNext
+            }
+        }
+        if layout.media_footer_prev_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaPrev
+            }
+        }
+        if layout.media_footer_next_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaNext
+            }
+        }
+        if layout.media_play_pause_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaPlayPause
+            }
+        }
+        if layout.media_toggle_mute_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaToggleMute
+            }
+        }
+        if layout.media_stage_rect is .Some(r) {
+            if r.contains(logical_pt) {
+                return PanelHit.MediaStage
+            }
+        }
+        if layout.header_rect.contains(logical_pt) {
+            return PanelHit.Header
+        }
+        if layout.container_rect.contains(logical_pt) {
+            PanelHit.Background
+        } else {
+            PanelHit.None
+        }
+    } else if layout.is_explorer {
+        if layout.back_button_rect is .Some(back) {
+            if back.contains(logical_pt) {
+                return PanelHit.BackButton
+            }
+        }
+        if layout.forward_button_rect is .Some(fwd) {
+            if fwd.contains(logical_pt) {
+                return PanelHit.ForwardButton
+            }
+        }
+        if layout.open_explorer_button_rect is .Some(open_exp) {
+            if open_exp.contains(logical_pt) {
+                return PanelHit.OpenInExplorerButton
+            }
+        }
+        for bc in layout.breadcrumb_rects {
+            if bc.rect.contains(logical_pt) {
+                return PanelHit.Breadcrumb(bc.index)
+            }
+        }
+        if layout.header_rect.contains(logical_pt) {
+            return PanelHit.Header
+        }
+        if layout.scrollbar_track_rect() is .Some(track) {
+            if track.inflate(6.0f32).contains(logical_pt) {
+                return PanelHit.ScrollTrack
+            }
+        }
+        if layout.viewport_rect.contains(logical_pt) {
+            for idx in 0..layout.item_rects.len() {
+                if layout.item_rects[idx].contains(logical_pt) {
+                    return PanelHit.ExplorerEntry(idx)
+                }
+            }
+        }
+        if layout.container_rect.contains(logical_pt) {
+            PanelHit.Background
+        } else {
+            PanelHit.None
+        }
+    } else {
+        if layout.edit_toggle_rect.contains(logical_pt) {
+            return PanelHit.EditToggle
+        }
+        if layout.add_items_button_rect is .Some(add_btn) {
+            if add_btn.contains(logical_pt) {
+                return PanelHit.AddItemsButton
+            }
+        }
+        if layout.header_rect.contains(logical_pt) {
+            return PanelHit.Header
+        }
+        if layout.scrollbar_track_rect() is .Some(track) {
+            if track.inflate(6.0f32).contains(logical_pt) {
+                return PanelHit.ScrollTrack
+            }
+        }
+        if layout.viewport_rect.contains(logical_pt) {
+            for idx in 0..layout.item_rects.len() {
+                if layout.item_rects[idx].contains(logical_pt) {
+                    return PanelHit.Item(idx)
+                }
+            }
+        }
+        if layout.container_rect.contains(logical_pt) {
+            PanelHit.Background
+        } else {
+            PanelHit.None
+        }
+    }
+}
+
+pub fn is_cursor_in_hover_zone(
+    screen_pt: Point,
+    dock: DockLayout,
+    panel: PanelLayout,
+    active_cat: u64,
+) -> bool {
+    let in_tile = if active_cat < dock.tile_screen_rects.len() {
+        dock.tile_screen_rects[active_cat].inflate(6.0f32).contains(screen_pt)
+    } else {
+        false
+    }
+    let in_panel = panel.screen_rect.to_rect().inflate(4.0f32).contains(screen_pt)
+    let in_bridge = panel.hover_bridge_screen.contains(screen_pt)
+    in_tile || in_panel || in_bridge
+}
+
+priv fn sat_add_signed_u64(base: u64, delta: i32) -> u64 {
+    if delta >= 0i32 {
+        let step = delta.to_u64()
+        if step > std.u64.MAX - base {
+            std.u64.MAX
+        } else {
+            base + step
+        }
+    } else {
+        let step = (-(delta.to_i64())).to_u64()
+        sat_sub_u64(base, step)
+    }
+}
+
+pub fn navigate_grid(
+    current: Option<u64>,
+    item_count: u64,
+    cols_in: u64,
+    dx: i32,
+    dy: i32,
+) -> Option<u64> {
+    if item_count == 0u64 {
+        return .None
+    }
+    let cols = max_u64(cols_in, 1u64)
+
+    let .Some(curr) = current else {
+        return if dx < 0i32 || dy < 0i32 {
+            .Some(item_count - 1u64)
+        } else {
+            .Some(0u64)
+        }
+    }
+
+    let idx = min_u64(curr, item_count - 1u64)
+
+    if dx != 0i32 && dy == 0i32 {
+        let next = min_u64(sat_add_signed_u64(idx, dx), item_count - 1u64)
+        return .Some(next)
+    }
+
+    let row = idx / cols
+    let col = idx % cols
+    let total_rows = div_ceil_u64(item_count, cols)
+
+    let new_row = min_u64(sat_add_signed_u64(row, dy), total_rows - 1u64)
+    let new_col = min_u64(sat_add_signed_u64(col, dx), cols - 1u64)
+    let candidate = if new_row > 0u64 && cols > std.u64.MAX / new_row {
+        item_count - 1u64
+    } else {
+        let prod = new_row * cols
+        if new_col > std.u64.MAX - prod {
+            item_count - 1u64
+        } else {
+            min_u64(prod + new_col, item_count - 1u64)
+        }
+    }
+    .Some(candidate)
+}
+
+pub fn move_focus(
+    current: Option<u64>,
+    item_count: u64,
+    cols: u64,
+    dx: i32,
+    dy: i32,
+) -> Option<u64> {
+    navigate_grid(current, item_count, cols, dx, dy)
+}
+
+pub fn cycle_focus(current: Option<u64>, item_count: u64, forward: bool) -> Option<u64> {
+    if item_count == 0u64 {
+        return .None
+    }
+    match current {
+        .None => .Some(if forward { 0u64 } else { item_count - 1u64 }),
+        .Some(raw_idx) => {
+            let idx = min_u64(raw_idx, item_count - 1u64)
+            if forward {
+                .Some((idx + 1u64) % item_count)
+            } else if idx == 0u64 {
+                .Some(item_count - 1u64)
+            } else {
+                .Some(idx - 1u64)
+            }
+        },
+    }
+}
+
+pub fn scroll_to_item(layout: PanelLayout, item_idx: u64, current_scroll: f32) -> f32 {
+    if !std.f32.is_finite(layout.max_scroll)
+        || layout.max_scroll <= 0.0f32
+        || layout.item_rects.is_empty()
+    {
+        return 0.0f32
+    }
+    let idx = min_u64(item_idx, layout.item_rects.len() - 1u64)
+    let cols = max_u64(layout.cols, 1u64)
+    let row = idx / cols
+
+    let item_h = layout.item_height()
+    let gap_y = layout.item_gap_y()
+    let item_top = PANEL_VIEWPORT_PAD_Y + row.to_f32() * (item_h + gap_y)
+    let item_bottom = item_top + item_h
+    let view_h = layout.viewport_rect.h
+    let pad = PANEL_VIEWPORT_PAD_Y
+
+    let scroll = sanitize_scroll(current_scroll, layout.max_scroll)
+    if item_top - pad < scroll {
+        scroll = std.f32.max(item_top - pad, 0.0f32)
+    } else if item_bottom + pad > scroll + view_h {
+        scroll = std.f32.min(item_bottom + pad - view_h, layout.max_scroll)
+    }
+    sanitize_scroll(scroll, layout.max_scroll)
+}
+
+pub fn dock_drop_tile_at_screen(layout: DockLayout, screen_pt: Point) -> Option<u64> {
+    if !layout.tile_viewport_screen.inflate(6.0f32).contains(screen_pt) {
+        return .None
+    }
+    for idx in 0..layout.tile_screen_rects.len() {
+        if layout.tile_screen_rects[idx].contains(screen_pt) {
+            return .Some(idx)
+        }
+    }
+    for idx in 0..layout.tile_screen_rects.len() {
+        if layout.tile_screen_rects[idx].inflate(6.0f32).contains(screen_pt) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+pub fn panel_drop_index(layout: PanelLayout, logical_pt: Point) -> Option<u64> {
+    if layout.item_rects.is_empty() || !layout.viewport_rect.inflate(8.0f32).contains(logical_pt) {
+        return .None
+    }
+    for idx in 0..layout.item_rects.len() {
+        if layout.item_rects[idx].contains(logical_pt) {
+            return .Some(idx)
+        }
+    }
+    let has_best = false
+    let best_idx = 0u64
+    let best_dist = 0.0f32
+    for idx in 0..layout.item_rects.len() {
+        let rect = layout.item_rects[idx]
+        if rect.bottom() < layout.viewport_rect.y || rect.y > layout.viewport_rect.bottom() {
+            continue
+        }
+        let c = rect.center()
+        let dx = c.x - logical_pt.x
+        let dy = c.y - logical_pt.y
+        let dist_sq = dx * dx + dy * dy
+        if !has_best || dist_sq < best_dist {
+            has_best = true
+            best_idx = idx
+            best_dist = dist_sq
+        }
+    }
+    if has_best {
+        .Some(best_idx)
+    } else {
+        .None
+    }
+}
+
+pub fn dock_reorder_index(layout: DockLayout, logical_pt: Point, _edge: DockEdge) -> Option<u64> {
+    if layout.tile_rects.is_empty() || !layout.container_rect.inflate(10.0f32).contains(logical_pt) {
+        return .None
+    }
+    let horizontal = layout.is_horizontal
+    let has_best = false
+    let best_idx = 0u64
+    let best_dist = 0.0f32
+    for idx in 0..layout.tile_rects.len() {
+        let c = layout.tile_rects[idx].center()
+        let dist = if horizontal {
+            std.f32.abs(c.x - logical_pt.x)
+        } else {
+            std.f32.abs(c.y - logical_pt.y)
+        }
+        if !has_best || dist < best_dist {
+            has_best = true
+            best_idx = idx
+            best_dist = dist
+        }
+    }
+    if has_best {
+        .Some(best_idx)
+    } else {
+        .None
+    }
+}

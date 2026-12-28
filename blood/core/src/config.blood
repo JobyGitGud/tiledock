@@ -1,0 +1,1233 @@
+namespace tiledock.core
+
+pub const APP_DIR_NAME: str = "TileDock"
+pub const LEGACY_APP_DIR_NAME: str = "DesktopFolders"
+pub const CONFIG_FILE_NAME: str = "config.json"
+pub const ICON_BACKUP_FILE_NAME: str = "icon_positions_backup.json"
+pub const CRASH_LOG_FILE_NAME: str = "crash.log"
+pub const EVENTS_LOG_FILE_NAME: str = "events.log"
+pub const EVENTS_LOG_MAX_BYTES: u64 = 131072u64
+pub const EVENTS_LOG_KEEP_BYTES: u64 = 65536u64
+pub const CONFIG_READ_RETRIES: u64 = 3u64
+pub const CONFIG_READ_RETRY_DELAY_NS: i64 = 50000000i64
+
+pub const CAT_GAMES: u64 = 0u64
+pub const CAT_WORK: u64 = 1u64
+pub const CAT_TOOLS: u64 = 2u64
+pub const CAT_MEDIA: u64 = 3u64
+pub const CAT_IMAGES: u64 = 4u64
+pub const CAT_FILES: u64 = 5u64
+
+priv fn push_json_tile_item(mut out: std.bytes.Bytes, entry: TileItem) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, entry.id)
+    out.push_str(",\"label\":")
+    std.json.push_str(mut out, entry.label)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out, entry.path)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, entry.kind.as_wire_str())
+    out.push_str("}")
+}
+
+priv fn push_json_category(mut out: std.bytes.Bytes, cat: Category) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, cat.id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, cat.name)
+    out.push_str(",\"items\":[")
+    for i in 0..cat.items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_tile_item(mut out, cat.items[i])
+    }
+    out.push_str("]}")
+}
+
+priv fn push_json_bar(mut out: std.bytes.Bytes, bar: DockBarConfig) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, bar.id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, bar.name)
+    out.push_str(",\"monitor_name\":")
+    match bar.monitor_name {
+        .Some(m) => std.json.push_str(mut out, m),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"dock_edge\":")
+    std.json.push_str(mut out, bar.dock_edge.as_wire_str())
+    out.push_str(",\"orientation\":")
+    std.json.push_str(mut out, bar.orientation.as_wire_str())
+    out.push_str(",\"position\":")
+    match bar.position {
+        .Some(pos) => {
+            out.push_byte(91u8)
+            out.push_i64(pos.0.to_i64())
+            out.push_byte(44u8)
+            out.push_i64(pos.1.to_i64())
+            out.push_byte(93u8)
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"locked\":")
+    if bar.locked {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"hide_monitor_icons\":")
+    if bar.hide_monitor_icons {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\"categories\":[")
+    for i in 0..bar.categories.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_category(mut out, bar.categories[i])
+    }
+    out.push_str("]}")
+}
+
+pub fn encode_config_json(cfg: AppConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"version\":")
+    out.push_u64(cfg.version.to_u64())
+    out.push_str(",\"bars\":[")
+    for i in 0..cfg.bars.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        push_json_bar(mut out, cfg.bars[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+pub fn encode_config_json_pretty(cfg: AppConfig) -> str fails { AppError } {
+    let compact = encode_config_json(cfg)
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        e => fail AppError.Json { message: e.format() },
+    }
+}
+
+priv fn strip_utf8_bom(raw: str) -> str {
+    if raw.len() >= 3u64
+        && raw.byte(0u64) == 239u8
+        && raw.byte(1u64) == 187u8
+        && raw.byte(2u64) == 191u8
+    {
+        raw[3..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn parse_dock_edge(s: str) -> DockEdge fails { AppError } {
+    if s == "top" {
+        DockEdge.Top
+    } else if s == "bottom" {
+        DockEdge.Bottom
+    } else if s == "left" {
+        DockEdge.Left
+    } else if s == "right" {
+        DockEdge.Right
+    } else {
+        fail AppError.Json { message: "unknown dock_edge value: $s" }
+    }
+}
+
+priv fn parse_bar_orientation(s: str) -> BarOrientation fails { AppError } {
+    if s == "horizontal" {
+        BarOrientation.Horizontal
+    } else if s == "vertical" {
+        BarOrientation.Vertical
+    } else {
+        fail AppError.Json { message: "unknown orientation value: $s" }
+    }
+}
+
+priv fn parse_item_kind(s: str) -> ItemKind fails { AppError } {
+    if s == "app" {
+        ItemKind.App
+    } else if s == "folder" {
+        ItemKind.Folder
+    } else if s == "image" {
+        ItemKind.Image
+    } else if s == "video" {
+        ItemKind.Video
+    } else if s == "url" {
+        ItemKind.Url
+    } else if s == "file" {
+        ItemKind.File
+    } else if s == "shell_special" {
+        ItemKind.ShellSpecial
+    } else {
+        fail AppError.Json { message: "unknown item kind value: $s" }
+    }
+}
+
+priv fn cursor_as_i32(c: std.json.Cursor) -> i32 fails { AppError } {
+    let v = try {
+        c.as_i64()?
+    } catch {
+        e => fail AppError.Json { message: e.format() },
+    }
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail AppError.Json { message: "integer out of i32 range: $v" }
+    }
+    v.to_i32()
+}
+
+priv fn cursor_as_u32(c: std.json.Cursor) -> u32 fails { AppError } {
+    let v = try {
+        c.as_u64()?
+    } catch {
+        e => fail AppError.Json { message: e.format() },
+    }
+    if v > std.u32.MAX.to_u64() {
+        fail AppError.Json { message: "integer out of u32 range: $v" }
+    }
+    v.to_u32()
+}
+
+priv fn decode_tile_item_cursor(c: std.json.Cursor) -> TileItem fails { AppError } {
+    let kind = try { c.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+    if !(kind is .Object) {
+        fail AppError.Json { message: "expected object for TileItem" }
+    }
+    let id: Option<str> = .None
+    let label: Option<str> = .None
+    let path: Option<str> = .None
+    let item_kind = ItemKind.File
+    let cur = c
+    loop () {
+        let next_f = try { cur.next_field()? } catch { e => fail AppError.Json { message: e.format() } }
+        let .Some(f) = next_f else {
+            break
+        }
+        if f.key_eq("id") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            id = .Some(s)
+        } else if f.key_eq("label") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            label = .Some(s)
+        } else if f.key_eq("path") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            path = .Some(s)
+        } else if f.key_eq("kind") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            item_kind = parse_item_kind(s)?
+        }
+        continue()
+    }
+    let .Some(id_v) = id else {
+        fail AppError.Json { message: "missing field id in TileItem" }
+    }
+    let .Some(label_v) = label else {
+        fail AppError.Json { message: "missing field label in TileItem" }
+    }
+    let .Some(path_v) = path else {
+        fail AppError.Json { message: "missing field path in TileItem" }
+    }
+    TileItem {
+        id: id_v,
+        label: label_v,
+        path: path_v,
+        kind: item_kind,
+    }
+}
+
+priv fn decode_category_cursor(c: std.json.Cursor) -> Category fails { AppError } {
+    let kind = try { c.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+    if !(kind is .Object) {
+        fail AppError.Json { message: "expected object for Category" }
+    }
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let items: Vec<TileItem> = []
+    let cur = c
+    loop () {
+        let next_f = try { cur.next_field()? } catch { e => fail AppError.Json { message: e.format() } }
+        let .Some(f) = next_f else {
+            break
+        }
+        if f.key_eq("id") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            id = .Some(s)
+        } else if f.key_eq("name") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            name = .Some(s)
+        } else if f.key_eq("items") {
+            let vk = try { f.value.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+            if !(vk is .Array) {
+                fail AppError.Json { message: "expected array for Category.items" }
+            }
+            items.clear()
+            let arr = f.value
+            loop () {
+                let next_el = try { arr.next_elem()? } catch { e => fail AppError.Json { message: e.format() } }
+                let .Some(el) = next_el else {
+                    break
+                }
+                items.push(decode_tile_item_cursor(el)?)
+                continue()
+            }
+        }
+        continue()
+    }
+    let .Some(id_v) = id else {
+        fail AppError.Json { message: "missing field id in Category" }
+    }
+    let .Some(name_v) = name else {
+        fail AppError.Json { message: "missing field name in Category" }
+    }
+    Category {
+        id: id_v,
+        name: name_v,
+        items,
+    }
+}
+
+priv fn decode_position_cursor(c: std.json.Cursor) -> Option<(i32, i32)> fails { AppError } {
+    let kind = try { c.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+    if kind is .Null {
+        return .None
+    }
+    if !(kind is .Array) {
+        fail AppError.Json { message: "expected null or [x, y] array for position" }
+    }
+    let arr = c
+    let first = try { arr.next_elem()? } catch { e => fail AppError.Json { message: e.format() } }
+    let .Some(c0) = first else {
+        fail AppError.Json { message: "position array must have 2 elements" }
+    }
+    let x = cursor_as_i32(c0)?
+    let second = try { arr.next_elem()? } catch { e => fail AppError.Json { message: e.format() } }
+    let .Some(c1) = second else {
+        fail AppError.Json { message: "position array must have 2 elements" }
+    }
+    let y = cursor_as_i32(c1)?
+    let extra = try { arr.next_elem()? } catch { e => fail AppError.Json { message: e.format() } }
+    if extra.is_some() {
+        fail AppError.Json { message: "position array must have exactly 2 elements" }
+    }
+    .Some((x, y))
+}
+
+priv fn decode_bar_cursor(c: std.json.Cursor) -> DockBarConfig fails { AppError } {
+    let kind = try { c.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+    if !(kind is .Object) {
+        fail AppError.Json { message: "expected object for DockBarConfig" }
+    }
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let monitor_name: Option<str> = .None
+    let dock_edge = DockEdge.Top
+    let orientation = BarOrientation.Horizontal
+    let position: Option<(i32, i32)> = .None
+    let locked = true
+    let hide_monitor_icons = false
+    let categories: Vec<Category> = []
+
+    let cur = c
+    loop () {
+        let next_f = try { cur.next_field()? } catch { e => fail AppError.Json { message: e.format() } }
+        let .Some(f) = next_f else {
+            break
+        }
+        if f.key_eq("id") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            id = .Some(s)
+        } else if f.key_eq("name") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            name = .Some(s)
+        } else if f.key_eq("monitor_name") {
+            let vk = try { f.value.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+            if vk is .Null {
+                monitor_name = .None
+            } else {
+                let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+                monitor_name = .Some(s)
+            }
+        } else if f.key_eq("dock_edge") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            dock_edge = parse_dock_edge(s)?
+        } else if f.key_eq("orientation") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            orientation = parse_bar_orientation(s)?
+        } else if f.key_eq("position") {
+            position = decode_position_cursor(f.value)?
+        } else if f.key_eq("locked") {
+            locked = try { f.value.as_bool()? } catch { e => fail AppError.Json { message: e.format() } }
+        } else if f.key_eq("hide_monitor_icons") {
+            hide_monitor_icons = try { f.value.as_bool()? } catch { e => fail AppError.Json { message: e.format() } }
+        } else if f.key_eq("categories") {
+            let vk = try { f.value.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+            if !(vk is .Array) {
+                fail AppError.Json { message: "expected array for DockBarConfig.categories" }
+            }
+            categories.clear()
+            let arr = f.value
+            loop () {
+                let next_el = try { arr.next_elem()? } catch { e => fail AppError.Json { message: e.format() } }
+                let .Some(el) = next_el else {
+                    break
+                }
+                categories.push(decode_category_cursor(el)?)
+                continue()
+            }
+        }
+        continue()
+    }
+    let .Some(id_v) = id else {
+        fail AppError.Json { message: "missing field id in DockBarConfig" }
+    }
+    let .Some(name_v) = name else {
+        fail AppError.Json { message: "missing field name in DockBarConfig" }
+    }
+    DockBarConfig {
+        id: id_v,
+        name: name_v,
+        monitor_name,
+        dock_edge,
+        orientation,
+        position,
+        locked,
+        hide_monitor_icons,
+        categories,
+    }
+}
+
+pub fn decode_config_json_raw(raw: str) -> AppConfig fails { AppError } {
+    let trimmed = strip_utf8_bom(raw)
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(raw_bytes)
+    let root_kind = try { root.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+    if !(root_kind is .Object) {
+        fail AppError.Json { message: "expected root JSON object for AppConfig" }
+    }
+
+    let validate = root
+    try {
+        validate.skip_value()?
+    } catch {
+        e => fail AppError.Json { message: e.format() },
+    }
+    let trailing = try { validate.next_doc()? } catch { e => fail AppError.Json { message: e.format() } }
+    if trailing.is_some() {
+        fail AppError.Json { message: "unexpected trailing JSON data" }
+    }
+
+    let version = 3u32
+    let bars: Vec<DockBarConfig> = []
+    let dock_edge = DockEdge.Top
+    let hide_main_icons = true
+    let categories: Vec<Category> = []
+
+    let cur = root
+    loop () {
+        let next_f = try { cur.next_field()? } catch { e => fail AppError.Json { message: e.format() } }
+        let .Some(f) = next_f else {
+            break
+        }
+        if f.key_eq("version") {
+            version = cursor_as_u32(f.value)?
+        } else if f.key_eq("bars") {
+            let vk = try { f.value.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+            if !(vk is .Array) {
+                fail AppError.Json { message: "expected array for AppConfig.bars" }
+            }
+            bars.clear()
+            let arr = f.value
+            loop () {
+                let next_el = try { arr.next_elem()? } catch { e => fail AppError.Json { message: e.format() } }
+                let .Some(el) = next_el else {
+                    break
+                }
+                bars.push(decode_bar_cursor(el)?)
+                continue()
+            }
+        } else if f.key_eq("dock_edge") {
+            let s = try { f.value.as_str()? } catch { e => fail AppError.Json { message: e.format() } }
+            dock_edge = parse_dock_edge(s)?
+        } else if f.key_eq("hide_main_icons") {
+            hide_main_icons = try { f.value.as_bool()? } catch { e => fail AppError.Json { message: e.format() } }
+        } else if f.key_eq("categories") {
+            let vk = try { f.value.kind()? } catch { e => fail AppError.Json { message: e.format() } }
+            if !(vk is .Array) {
+                fail AppError.Json { message: "expected array for AppConfig.categories" }
+            }
+            categories.clear()
+            let arr = f.value
+            loop () {
+                let next_el = try { arr.next_elem()? } catch { e => fail AppError.Json { message: e.format() } }
+                let .Some(el) = next_el else {
+                    break
+                }
+                categories.push(decode_category_cursor(el)?)
+                continue()
+            }
+        }
+        continue()
+    }
+
+    AppConfig {
+        version,
+        bars,
+        dock_edge,
+        hide_main_icons,
+        categories,
+    }
+}
+
+pub fn decode_config_json(raw: str) -> AppConfig fails { AppError } {
+    let cfg = decode_config_json_raw(raw)?
+    cfg.normalize_bars()
+    cfg.dock_edge = DockEdge.Top
+    cfg.hide_main_icons = true
+    cfg
+}
+
+pub fn encode_icon_backup_json(backup: DesktopIconBackup) -> str {
+    std.json.encode<DesktopIconBackup>(backup)
+}
+
+pub fn decode_icon_backup_json(raw: str) -> DesktopIconBackup fails { AppError } {
+    let trimmed = strip_utf8_bom(raw)
+    try {
+        std.json.decode<DesktopIconBackup>(trimmed)?
+    } catch {
+        e => fail AppError.Json { message: e.format() },
+    }
+}
+
+priv fn roaming_app_data_base() -> str needs { std.sys.Env } fails { AppError } {
+    if std.sys.Env.var("APPDATA") is .Some(appdata) {
+        return appdata
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(profile) {
+        return path_join(path_join(profile, "AppData"), "Roaming")
+    }
+    fail AppError.Config {
+        message: "Neither APPDATA nor USERPROFILE environment variable is set",
+    }
+}
+
+pub fn app_data_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = roaming_app_data_base()?
+    let dir = path_join(base, APP_DIR_NAME)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { path, .. } => fail AppError.Io { message: "failed to create dir: $path" },
+    }
+    dir
+}
+
+pub fn config_path() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    path_join(app_data_dir()?, CONFIG_FILE_NAME)
+}
+
+pub fn legacy_config_path() -> str needs { std.sys.Env } fails { AppError } {
+    path_join(path_join(roaming_app_data_base()?, LEGACY_APP_DIR_NAME), CONFIG_FILE_NAME)
+}
+
+pub fn icon_backup_path() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    path_join(app_data_dir()?, ICON_BACKUP_FILE_NAME)
+}
+
+pub fn crash_log_path() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    path_join(app_data_dir()?, CRASH_LOG_FILE_NAME)
+}
+
+pub fn events_log_path() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    path_join(app_data_dir()?, EVENTS_LOG_FILE_NAME)
+}
+
+priv fn current_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    if wall.ns <= 0i64 {
+        0u64
+    } else {
+        (wall.ns / 1000000000i64).to_u64()
+    }
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10u64 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 0i64 {
+        "$n"
+    } else if n < 10i64 {
+        "000$n"
+    } else if n < 100i64 {
+        "00$n"
+    } else if n < 1000i64 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+pub fn format_utc_timestamp(epoch_secs: u64) -> str {
+    let days = (epoch_secs / 86400u64).to_i64()
+    let secs_of_day = epoch_secs % 86400u64
+    let hour = secs_of_day / 3600u64
+    let minute = (secs_of_day % 3600u64) / 60u64
+    let second = secs_of_day % 60u64
+
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = (z - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = y + (if month <= 2u64 { 1i64 } else { 0i64 })
+
+    let ys = pad4(year)
+    let ms = pad2(month)
+    let ds = pad2(day)
+    let hs = pad2(hour)
+    let mins = pad2(minute)
+    let ss = pad2(second)
+    "$ys-$ms-${ds}T$hs:$mins:${ss}Z"
+}
+
+priv fn sanitize_log_field(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        if ch == 13u32 || ch == 10u32 || ch == 0u32 {
+            out.push(" ")
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+priv fn best_effort_remove(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn best_effort_write(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path_parent(path) is .Some(parent) {
+        if !parent.is_empty() {
+            return try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    true
+}
+
+pub fn append_event_log_to(
+    path: str,
+    category: str,
+    message: str,
+    max_bytes: u64,
+    keep_bytes: u64,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = ensure_parent_dir(path)
+    let epoch = current_epoch_secs()
+    let utc = format_utc_timestamp(epoch)
+    let seed = std.sys.Fs.temp_seed(EVENTS_LOG_FILE_NAME)
+    let pid = seed.0
+    let cat = sanitize_log_field(category)
+    let msg = sanitize_log_field(message)
+    let line = "[$utc epoch=$epoch pid=$pid] [$cat] $msg\n"
+
+    let appended = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let line_bytes = std.bytes.of_str(line)
+        let write_ok = try {
+            std.sys.Fs.write_all(fd, line_bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        write_ok
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !appended {
+        return
+    }
+
+    let file_len = try {
+        let st = std.sys.Fs.stat(path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if file_len <= max_bytes {
+        return
+    }
+
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    if bytes.len() <= max_bytes {
+        return
+    }
+
+    let start = if bytes.len() > keep_bytes {
+        bytes.len() - keep_bytes
+    } else {
+        0u64
+    }
+
+    let nl_pos = loop (i: u64 = start) {
+        if i >= bytes.len() {
+            break Option.None<u64>
+        }
+        if bytes[i] == 10u8 {
+            break Option.Some(i)
+        }
+        continue(i + 1u64)
+    }
+    match nl_pos {
+        .Some(pos) => {
+            if pos + 1u64 < bytes.len() {
+                start = pos + 1u64
+            }
+        },
+        .None => {
+            start = loop (i: u64 = start) {
+                if i < bytes.len() && (bytes[i] & 192u8) == 128u8 {
+                    continue(i + 1u64)
+                }
+                break i
+            }
+        },
+    }
+
+    let tail = bytes.slice(start, bytes.len())
+    let file_name = path_file_name(path) ?? EVENTS_LOG_FILE_NAME
+    let tseed = std.sys.Fs.temp_seed(file_name)
+    let tmp_name = "$file_name.${tseed.0}.${tseed.1}.tmp"
+    let tmp_path = match path_parent(path) {
+        .Some(parent) if !parent.is_empty() => path_join(parent, tmp_name),
+        _ => tmp_name,
+    }
+
+    let wrote_tmp = best_effort_write(tmp_path, tail)
+    if wrote_tmp {
+        let renamed = try {
+            std.sys.Fs.rename(tmp_path, path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !renamed {
+            let _ = best_effort_write(path, tail)
+            let _ = best_effort_remove(tmp_path)
+        }
+    } else {
+        let _ = best_effort_remove(tmp_path)
+        let _ = best_effort_write(path, tail)
+    }
+}
+
+pub fn append_event_log(category: str, message: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let log_path: Option<str> = try {
+        .Some(events_log_path()?)
+    } catch {
+        AppError.Io { .. }
+        | AppError.Json { .. }
+        | AppError.Win32 { .. }
+        | AppError.Launch { .. }
+        | AppError.Config { .. }
+        | AppError.Media { .. } => .None,
+    }
+    if log_path is .Some(p) {
+        append_event_log_to(p, category, message, EVENTS_LOG_MAX_BYTES, EVENTS_LOG_KEEP_BYTES)
+    }
+}
+
+priv fn contains_any_keyword(haystack: str, keywords: [str]) -> bool {
+    for kw in keywords {
+        if haystack.contains(kw) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn classify_desktop_path_pure(path: str, is_dir: bool) -> u64 {
+    let kind = infer_item_kind_pure(path, is_dir)
+    let label_lower = to_ascii_lower(infer_label_pure(path, is_dir))
+    let ext_lower = match path_extension(path) {
+        .Some(e) => to_ascii_lower(e),
+        .None => "",
+    }
+    match kind {
+        .ShellSpecial => CAT_FILES,
+        .Image => CAT_IMAGES,
+        .Video => CAT_MEDIA,
+        .Url => {
+            if contains_any_keyword(label_lower, ["docs", "github", "jira", "notion", "mail"]) {
+                CAT_WORK
+            } else {
+                CAT_GAMES
+            }
+        },
+        .Folder => {
+            if contains_any_keyword(
+                label_lower,
+                ["image", "photo", "picture", "wallpaper", "screenshot", "art", "meme", "gif"],
+            ) {
+                CAT_IMAGES
+            } else if contains_any_keyword(
+                label_lower,
+                ["video", "audio", "music", "record", "stream", "clip", "media", "podcast"],
+            ) {
+                CAT_MEDIA
+            } else if contains_any_keyword(label_lower, ["game", "steam", "rom", "mod"]) {
+                CAT_GAMES
+            } else if contains_any_keyword(
+                label_lower,
+                ["work", "project", "dev", "code", "repo", "git", "client"],
+            ) {
+                CAT_WORK
+            } else {
+                CAT_FILES
+            }
+        },
+        .App => {
+            let work_kw = [
+                "visual studio", "vscode", "vs code", "code", "intellij", "pycharm",
+                "webstorm", "rider", "clion", "goland", "rustrover", "cursor", "zed",
+                "sublime", "notepad", "docker", "git", "terminal", "powershell", "wsl",
+                "slack", "teams", "zoom", "notion", "obsidian", "office", "word",
+                "excel", "outlook", "onenote", "chrome", "firefox", "edge", "brave",
+                "arc", "opera", "postman", "insomnia", "dbeaver", "figma", "bitwarden",
+                "1password", "keepass",
+            ]
+            let media_kw = [
+                "obs", "streamlabs", "spotify", "vlc", "audacity", "premiere",
+                "davinci", "resolve", "blender", "photoshop", "gimp", "krita",
+                "inkscape", "handbrake", "broadcast", "discord", "twitch", "music",
+                "video", "media", "camera", "paint", "mpv", "kodi", "capcut",
+                "after effects", "lightroom", "foobar",
+            ]
+            let game_kw = [
+                "steam", "epic games", "gog", "xbox", "riot", "valorant",
+                "league of legends", "minecraft", "roblox", "battle.net", "blizzard",
+                "ubisoft", "playnite", "retroarch", "emulator", "counter-strike",
+                "dota", "fortnite", "genshin", "cyberpunk", "elden", "game", "launcher",
+            ]
+            let tool_kw = [
+                "7-zip", "7zip", "winrar", "everything", "powertoys", "cpu-z", "gpu-z",
+                "hwinfo", "afterburner", "nvidia", "geforce", "amd", "razer",
+                "logitech", "corsair", "icue", "synapse", "sysinternals", "wireshark",
+                "fiddler", "rufus", "balena", "putty", "winscp", "filezilla",
+                "virtualbox", "vmware", "tailscale", "wireguard", "vpn", "wiztree",
+                "treesize", "sharex", "greenshot", "autohotkey", "slicer", "cura",
+                "prusa", "calc", "util", "tool", "script", "backup", "sync",
+            ]
+            if contains_any_keyword(label_lower, work_kw) {
+                CAT_WORK
+            } else if contains_any_keyword(label_lower, media_kw) {
+                CAT_MEDIA
+            } else if contains_any_keyword(label_lower, game_kw) {
+                CAT_GAMES
+            } else if contains_any_keyword(label_lower, tool_kw)
+                || ext_lower == "cmd"
+                || ext_lower == "bat"
+                || ext_lower == "ps1"
+            {
+                CAT_TOOLS
+            } else {
+                CAT_TOOLS
+            }
+        },
+        .File => {
+            if ext_lower == "mp3"
+                || ext_lower == "wav"
+                || ext_lower == "flac"
+                || ext_lower == "ogg"
+                || ext_lower == "m4a"
+                || ext_lower == "aac"
+                || ext_lower == "opus"
+                || ext_lower == "wma"
+            {
+                CAT_MEDIA
+            } else {
+                CAT_FILES
+            }
+        },
+    }
+}
+
+pub fn classify_desktop_path(path: str) -> u64 needs { std.sys.Fs } {
+    let is_dir = try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    classify_desktop_path_pure(path, is_dir)
+}
+
+pub fn default_config_from_dirs(dirs: Vec<str>) -> AppConfig needs { std.sys.Fs } {
+    let primary_bar = DockBarConfig {
+        id: "main",
+        name: "Main",
+        monitor_name: .None,
+        dock_edge: DockEdge.Top,
+        orientation: BarOrientation.Horizontal,
+        position: .None,
+        locked: true,
+        hide_monitor_icons: true,
+        categories: [
+            Category { id: "games", name: "Games", items: [] },
+            Category { id: "work", name: "Work", items: [] },
+            Category { id: "tools", name: "Tools", items: [] },
+            Category { id: "media", name: "Media", items: [] },
+            Category { id: "images", name: "Images", items: [] },
+            Category { id: "files", name: "Files", items: [] },
+        ],
+    }
+    let cfg = AppConfig {
+        version: 3u32,
+        bars: [primary_bar],
+        dock_edge: DockEdge.Top,
+        hide_main_icons: true,
+        categories: [],
+    }
+    let discovered = scan_deduplicated_desktop_dirs(dirs)
+    for path in discovered {
+        let cat_idx = classify_desktop_path(path)
+        let _ = add_path_in_bar(mut cfg, 0u64, cat_idx, path)
+    }
+    cfg.bars[0].categories[CAT_FILES].items.push(TileItem {
+        id: "files-recycle-bin",
+        label: "Recycle Bin",
+        path: "shell:RecycleBinFolder",
+        kind: ItemKind.ShellSpecial,
+    })
+    cfg
+}
+
+pub fn default_config() -> AppConfig needs { std.sys.Env, std.sys.Fs } {
+    let dirs = desktop_scan_dirs()
+    default_config_from_dirs(dirs)
+}
+
+priv fn read_file_with_retries(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    loop (attempt: u64 = 0u64) {
+        let res: Result<Vec<u8>, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { kind, path: ep } => .Err(std.sys.IoError { kind, path: ep }),
+        }
+        match res {
+            .Ok(bytes) => {
+                let text = try {
+                    std.text.from_utf8_slice(bytes)?
+                } catch {
+                    std.Malformed { .. } => fail AppError.Config { message: "invalid UTF-8 in $path" },
+                }
+                break text
+            },
+            .Err(err) => {
+                if (err.kind is .NotFound) || attempt >= CONFIG_READ_RETRIES {
+                    fail AppError.Io { message: "failed to read $path" }
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: CONFIG_READ_RETRY_DELAY_NS })
+                continue(attempt + 1u64)
+            },
+        }
+    }
+}
+
+priv fn backup_corrupt_config(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let epoch = current_epoch_secs()
+    let parent = match path_parent(path) {
+        .Some(p) if !p.is_empty() => p,
+        _ => ".",
+    }
+    let candidate = path_join(parent, "config.corrupt.$epoch.json")
+    let exists_cand = try { std.sys.Fs.exists(candidate)? } catch { std.sys.IoError { .. } => false }
+    if exists_cand {
+        candidate = loop (seq: u64 = 1u64) {
+            let next_c = path_join(parent, "config.corrupt.$epoch.$seq.json")
+            let ex = try { std.sys.Fs.exists(next_c)? } catch { std.sys.IoError { .. } => false }
+            if !ex {
+                break next_c
+            }
+            continue(seq + 1u64)
+        }
+    }
+    try {
+        let data = std.sys.Fs.read(path)?
+        std.sys.Fs.write(candidate, data)?
+        .Some(candidate)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn log_config_event(events_log: Option<str>, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    if events_log is .Some(log_path) {
+        append_event_log_to(
+            log_path,
+            "config",
+            message,
+            EVENTS_LOG_MAX_BYTES,
+            EVENTS_LOG_KEEP_BYTES,
+        )
+    }
+}
+
+pub fn load_config_from(path: str) -> AppConfig needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let raw = read_file_with_retries(path)?
+    decode_config_json(raw)?
+}
+
+pub fn save_config_to(cfg: AppConfig, path: str) needs { std.sys.Fs } fails { AppError } {
+    if path_parent(path) is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { path: p, .. } => fail AppError.Io { message: "failed to create dir: $p" },
+            }
+        }
+    }
+    let json = encode_config_json_pretty(cfg)?
+    let payload = "$json\n"
+    let file_name = path_file_name(path) ?? CONFIG_FILE_NAME
+    let seed = std.sys.Fs.temp_seed(file_name)
+    let tmp_name = "$file_name.${seed.0}.${seed.1}.tmp"
+    let tmp_path = match path_parent(path) {
+        .Some(parent) if !parent.is_empty() => path_join(parent, tmp_name),
+        _ => tmp_name,
+    }
+    let write_ok = try {
+        std.sys.write_text(tmp_path, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !write_ok {
+        let _ = best_effort_remove(tmp_path)
+        fail AppError.Io { message: "failed to write temp config $tmp_path" }
+    }
+    let renamed = try {
+        std.sys.Fs.rename(tmp_path, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        let copied = try {
+            let data = std.sys.Fs.read(tmp_path)?
+            std.sys.Fs.write(path, data)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = best_effort_remove(tmp_path)
+        if !copied {
+            fail AppError.Io { message: "atomic replace failed for $path" }
+        }
+    }
+}
+
+pub fn save_config(cfg: AppConfig) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let path = config_path()?
+    save_config_to(cfg, path)?
+}
+
+pub fn load_or_create_config_at(
+    primary_path: str,
+    legacy_path: Option<str>,
+    default_scan_dirs: Option<Vec<str>>,
+    events_log: Option<str>,
+) -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let primary_exists = try {
+        std.sys.Fs.exists(primary_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if primary_exists {
+        return try {
+            load_config_from(primary_path)?
+        } catch {
+            AppError.Json { message: parse_err } => {
+                let backup = backup_corrupt_config(primary_path)
+                let backup_label = match backup {
+                    .Some(bp) => path_file_name(bp) ?? "<backup failed>",
+                    .None => "<backup failed>",
+                }
+                let msg = "config.json failed JSON parsing ($parse_err); preserved backup as $backup_label without overwriting config.json"
+                log_config_event(events_log, msg)
+                fail AppError.Config { message: msg }
+            },
+            err => {
+                let disp = err.display()
+                let msg = "config.json failed to read after $CONFIG_READ_RETRIES retries ($disp); preserving existing file"
+                log_config_event(events_log, msg)
+                fail err
+            },
+        }
+    }
+
+    if legacy_path is .Some(legacy) {
+        let legacy_exists = try {
+            std.sys.Fs.exists(legacy)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if legacy_exists {
+            return try {
+                let cfg = load_config_from(legacy)?
+                save_config_to(cfg, primary_path)?
+                cfg
+            } catch {
+                AppError.Json { message: parse_err } => {
+                    let backup = backup_corrupt_config(legacy)
+                    let backup_label = match backup {
+                        .Some(bp) => path_file_name(bp) ?? "<backup failed>",
+                        .None => "<backup failed>",
+                    }
+                    let msg = "legacy config.json failed JSON parsing ($parse_err); preserved backup as $backup_label"
+                    log_config_event(events_log, msg)
+                    fail AppError.Config { message: msg }
+                },
+                err => {
+                    let disp = err.display()
+                    log_config_event(events_log, "legacy config.json failed to read ($disp)")
+                    fail err
+                },
+            }
+        }
+    }
+
+    let cfg = match default_scan_dirs {
+        .Some(dirs) => default_config_from_dirs(dirs),
+        .None => default_config(),
+    }
+    save_config_to(cfg, primary_path)?
+    cfg
+}
+
+pub fn load_or_create_config_safe_at(
+    primary_path: str,
+    legacy_path: Option<str>,
+    default_scan_dirs: Option<Vec<str>>,
+    events_log: Option<str>,
+) -> (AppConfig, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    try {
+        let cfg = load_or_create_config_at(
+            primary_path,
+            legacy_path,
+            default_scan_dirs,
+            events_log,
+        )?
+        (cfg, .None)
+    } catch {
+        err => {
+            let cfg = match default_scan_dirs {
+                .Some(dirs) => default_config_from_dirs(dirs),
+                .None => default_config(),
+            }
+            (cfg, .Some(err.display()))
+        },
+    }
+}
+
+priv fn optional_legacy_config_path() -> Option<str> needs { std.sys.Env } {
+    try {
+        .Some(legacy_config_path()?)
+    } catch {
+        AppError.Config { .. }
+        | AppError.Io { .. }
+        | AppError.Json { .. }
+        | AppError.Win32 { .. }
+        | AppError.Launch { .. }
+        | AppError.Media { .. } => .None,
+    }
+}
+
+priv fn optional_events_log_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        .Some(events_log_path()?)
+    } catch {
+        AppError.Config { .. }
+        | AppError.Io { .. }
+        | AppError.Json { .. }
+        | AppError.Win32 { .. }
+        | AppError.Launch { .. }
+        | AppError.Media { .. } => .None,
+    }
+}
+
+priv fn optional_config_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        .Some(config_path()?)
+    } catch {
+        AppError.Config { .. }
+        | AppError.Io { .. }
+        | AppError.Json { .. }
+        | AppError.Win32 { .. }
+        | AppError.Launch { .. }
+        | AppError.Media { .. } => .None,
+    }
+}
+
+pub fn load_or_create_config() -> AppConfig needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let path = config_path()?
+    let legacy = optional_legacy_config_path()
+    let events = optional_events_log_path()
+    load_or_create_config_at(path, legacy, .None, events)?
+}
+
+pub fn load_or_create_config_safe() -> (AppConfig, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path_opt = optional_config_path()
+    let .Some(path) = path_opt else {
+        let msg = "failed to resolve TileDock config path; using in-memory defaults"
+        append_event_log("config", msg)
+        return (default_config(), .Some(msg))
+    }
+    let legacy = optional_legacy_config_path()
+    let events = optional_events_log_path()
+    load_or_create_config_safe_at(path, legacy, .None, events)
+}

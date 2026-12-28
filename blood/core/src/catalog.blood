@@ -1,0 +1,800 @@
+namespace tiledock.core
+
+pub fn normalize_path_key(path: str) -> str {
+    let s = to_ascii_lower(path.replace("/", "\\"))
+    let end = loop (e: u64 = s.len()) {
+        if e <= 3u64 {
+            break e
+        }
+        if s.byte(e - 1u64) == 92u8 {
+            continue(e - 1u64)
+        }
+        break e
+    }
+    s[0..end].clone()
+}
+
+pub fn is_ignored_desktop_file(name: str) -> bool {
+    let lower = to_ascii_lower(name)
+    lower == "desktop.ini" || lower == "thumbs.db"
+}
+
+priv fn is_dir_on_fs(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cmp_str_ci(a: str, b: str) -> std.Ordering {
+    let al = to_ascii_lower(a)
+    let bl = to_ascii_lower(b)
+    let c = std.text.cmp(al, bl)
+    if c is .Equal {
+        std.text.cmp(a, b)
+    } else {
+        c
+    }
+}
+
+pub fn scan_deduplicated_desktop_dirs(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let seen_names = Set.new<str>()
+    let seen_paths = Set.new<str>()
+    let out: Vec<str> = []
+
+    for dir in dirs {
+        let listed: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(dir)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(entries) = listed else {
+            continue
+        }
+
+        let names: Vec<str> = []
+        for entry in entries {
+            if !entry.name.is_empty() && !is_ignored_desktop_file(entry.name) {
+                names.push(entry.name.clone())
+            }
+        }
+        names.sort_by { (a: str, b: str) -> std.Ordering => cmp_str_ci(a, b) }
+
+        for name in names {
+            let full_path = path_join(dir, name)
+            let name_key = to_ascii_lower(name)
+            let path_key = normalize_path_key(full_path)
+            let inserted_name = seen_names.insert(move name_key)
+            if inserted_name {
+                let inserted_path = seen_paths.insert(move path_key)
+                if inserted_path {
+                    out.push(move full_path)
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub fn desktop_scan_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("USERPROFILE") is .Some(user_profile) {
+        dirs.push(path_join(user_profile, "Desktop"))
+    }
+    if std.sys.Env.var("PUBLIC") is .Some(public_dir) {
+        let pub_desktop = path_join(public_dir, "Desktop")
+        let pub_key = normalize_path_key(pub_desktop)
+        let already = false
+        for d in dirs {
+            if normalize_path_key(d) == pub_key {
+                already = true
+            }
+        }
+        if !already {
+            dirs.push(move pub_desktop)
+        }
+    }
+    dirs
+}
+
+priv fn is_ascii_alnum(ch: u32) -> bool {
+    (ch >= 48u32 && ch <= 57u32)
+        || (ch >= 65u32 && ch <= 90u32)
+        || (ch >= 97u32 && ch <= 122u32)
+}
+
+pub fn slugify(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let prev_dash = false
+    for ch in input.chars() {
+        if is_ascii_alnum(ch) {
+            let b = ch.to_u8()
+            let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lower)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    let end = loop (e: u64 = s.len()) {
+        if e == 0u64 {
+            break 0u64
+        }
+        if s.byte(e - 1u64) == 45u8 {
+            continue(e - 1u64)
+        }
+        break e
+    }
+    let trimmed = s[0..end].clone()
+    if trimmed.is_empty() {
+        "item"
+    } else {
+        trimmed
+    }
+}
+
+priv fn bar_id_exists(cfg: AppConfig, candidate: str) -> bool {
+    for b in cfg.bars {
+        if b.id == candidate {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unique_bar_id(cfg: AppConfig, name: str) -> str {
+    let base = slugify(name)
+    if !bar_id_exists(cfg, base) {
+        return base
+    }
+    loop (n: u64 = 2u64) {
+        let cand = "$base-$n"
+        if !bar_id_exists(cfg, cand) {
+            break cand
+        }
+        continue(n + 1u64)
+    }
+}
+
+priv fn item_id_exists(cfg: AppConfig, candidate: str) -> bool {
+    for b in cfg.bars {
+        for c in b.categories {
+            for item in c.items {
+                if item.id == candidate {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn unique_item_id(cfg: AppConfig, cat_id: str, label: str) -> str {
+    let c_slug = slugify(cat_id)
+    let l_slug = slugify(label)
+    let base = "$c_slug-$l_slug"
+    if !item_id_exists(cfg, base) {
+        return base
+    }
+    loop (n: u64 = 2u64) {
+        let cand = "$base-$n"
+        if !item_id_exists(cfg, cand) {
+            break cand
+        }
+        continue(n + 1u64)
+    }
+}
+
+priv fn category_id_exists(cfg: AppConfig, candidate: str) -> bool {
+    for b in cfg.bars {
+        for c in b.categories {
+            if c.id == candidate {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn unique_category_id(cfg: AppConfig, name: str) -> str {
+    let base = slugify(name)
+    if !category_id_exists(cfg, base) {
+        return base
+    }
+    loop (n: u64 = 2u64) {
+        let cand = "$base-$n"
+        if !category_id_exists(cfg, cand) {
+            break cand
+        }
+        continue(n + 1u64)
+    }
+}
+
+pub fn infer_item_kind_pure(path: str, is_dir: bool) -> ItemKind {
+    let lower = to_ascii_lower(path)
+    if lower.starts_with("shell:") || lower.starts_with("::{") {
+        return ItemKind.ShellSpecial
+    }
+    if is_dir {
+        return ItemKind.Folder
+    }
+    if path_extension(path) is .Some(ext) {
+        let e = to_ascii_lower(ext)
+        if e == "lnk"
+            || e == "exe"
+            || e == "cmd"
+            || e == "bat"
+            || e == "ps1"
+            || e == "com"
+            || e == "msi"
+            || e == "appref-ms"
+        {
+            return ItemKind.App
+        }
+        if e == "url" {
+            return ItemKind.Url
+        }
+        if e == "png"
+            || e == "jpg"
+            || e == "jpeg"
+            || e == "webp"
+            || e == "gif"
+            || e == "bmp"
+            || e == "ico"
+            || e == "tif"
+            || e == "tiff"
+            || e == "avif"
+        {
+            return ItemKind.Image
+        }
+        if e == "mp4"
+            || e == "webm"
+            || e == "mkv"
+            || e == "mov"
+            || e == "avi"
+            || e == "m4v"
+            || e == "wmv"
+            || e == "flv"
+            || e == "ogv"
+        {
+            return ItemKind.Video
+        }
+    }
+    ItemKind.File
+}
+
+pub fn infer_item_kind(path: str) -> ItemKind needs { std.sys.Fs } {
+    infer_item_kind_pure(path, is_dir_on_fs(path))
+}
+
+priv fn strip_known_suffix(name: str, suffixes: Vec<str>) -> str {
+    let lower = to_ascii_lower(name)
+    for suffix in suffixes {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            let split = name.len() - suffix.len()
+            if name.is_char_boundary(split) {
+                return name[0..split].clone()
+            }
+        }
+    }
+    name.clone()
+}
+
+pub fn infer_label_pure(path: str, is_dir: bool) -> str {
+    let lower = to_ascii_lower(path)
+    if lower == "shell:recyclebinfolder"
+        || lower == "::{645ff040-5081-101b-9f08-00aa002f954e}"
+    {
+        return "Recycle Bin"
+    }
+    if lower.starts_with("shell:") && path.len() > 6u64 {
+        return path[6..path.len()].clone()
+    }
+    let .Some(file_name) = path_file_name(path) else {
+        return path.clone()
+    }
+    if file_name.is_empty() {
+        return path.clone()
+    }
+    if is_dir {
+        return file_name
+    }
+    let after_shortcut = strip_known_suffix(file_name, [".lnk", ".url", ".appref-ms"])
+    let after_exec = strip_known_suffix(
+        after_shortcut,
+        [".cmd", ".bat", ".exe", ".ps1", ".com", ".msi"],
+    )
+    if after_exec != file_name {
+        return after_exec
+    }
+    if path_file_stem(path) is .Some(stem) {
+        if !stem.is_empty() {
+            return stem
+        }
+    }
+    file_name
+}
+
+pub fn infer_label(path: str) -> str needs { std.sys.Fs } {
+    infer_label_pure(path, is_dir_on_fs(path))
+}
+
+pub fn add_bar(
+    mut cfg: AppConfig,
+    name: str,
+    monitor_name: Option<str>,
+    edge: DockEdge,
+) -> u64 {
+    let trimmed = name.trim()
+    let final_name = if trimmed.is_empty() {
+        let next_num = cfg.bars.len() + 1u64
+        "Bar $next_num"
+    } else {
+        trimmed
+    }
+    let id = unique_bar_id(cfg, final_name)
+    let bar = DockBarConfig {
+        id,
+        name: final_name,
+        monitor_name: monitor_name.clone(),
+        dock_edge: edge,
+        orientation: BarOrientation.from_edge(edge),
+        position: .None,
+        locked: true,
+        hide_monitor_icons: false,
+        categories: [],
+    }
+    cfg.bars.push(move bar)
+    cfg.bars.len() - 1u64
+}
+
+pub fn delete_bar(mut cfg: AppConfig, bar_idx: u64) -> Option<DockBarConfig> {
+    if cfg.bars.len() <= 1u64 || bar_idx >= cfg.bars.len() {
+        return .None
+    }
+    cfg.bars.try_remove(bar_idx)
+}
+
+pub fn add_category_in_bar(mut cfg: AppConfig, bar_idx: u64, name: str) -> Option<u64> {
+    if bar_idx >= cfg.bars.len() {
+        return .None
+    }
+    let trimmed = name.trim()
+    let final_name = if trimmed.is_empty() {
+        "New Folder"
+    } else {
+        trimmed
+    }
+    let id = unique_category_id(cfg, final_name)
+    let cat = Category {
+        id,
+        name: final_name,
+        items: [],
+    }
+    cfg.bars[bar_idx].categories.push(move cat)
+    .Some(cfg.bars[bar_idx].categories.len() - 1u64)
+}
+
+pub fn delete_category_in_bar(mut cfg: AppConfig, bar_idx: u64, cat_idx: u64) -> Option<Category> {
+    if bar_idx >= cfg.bars.len() || cat_idx >= cfg.bars[bar_idx].categories.len() {
+        return .None
+    }
+    cfg.bars[bar_idx].categories.try_remove(cat_idx)
+}
+
+pub fn rename_category_in_bar(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    cat_idx: u64,
+    new_name: str,
+) -> bool {
+    let trimmed = new_name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if bar_idx >= cfg.bars.len() || cat_idx >= cfg.bars[bar_idx].categories.len() {
+        return false
+    }
+    cfg.bars[bar_idx].categories[cat_idx].name = trimmed
+    true
+}
+
+pub fn reorder_category_in_bar(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    from_idx: u64,
+    to_idx: u64,
+) -> bool {
+    if bar_idx >= cfg.bars.len() {
+        return false
+    }
+    let len = cfg.bars[bar_idx].categories.len()
+    if from_idx >= len || to_idx >= len || from_idx == to_idx {
+        return false
+    }
+    let .Some(cat) = cfg.bars[bar_idx].categories.try_remove(from_idx) else {
+        return false
+    }
+    try {
+        cfg.bars[bar_idx].categories.insert(to_idx, move cat)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+}
+
+priv fn checked_step_index(idx: u64, len: u64, delta: i64) -> Option<u64> {
+    if delta == 0i64 || idx >= len {
+        return .None
+    }
+    if delta > 0i64 {
+        let step = delta.to_u64()
+        if step >= len - idx {
+            return .None
+        }
+        .Some(idx + step)
+    } else {
+        if delta == std.i64.MIN {
+            return .None
+        }
+        let step = (-delta).to_u64()
+        if step > idx {
+            return .None
+        }
+        .Some(idx - step)
+    }
+}
+
+pub fn move_category_step_in_bar(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    cat_idx: u64,
+    delta: i64,
+) -> Option<u64> {
+    if bar_idx >= cfg.bars.len() {
+        return .None
+    }
+    let len = cfg.bars[bar_idx].categories.len()
+    let .Some(to_idx) = checked_step_index(cat_idx, len, delta) else {
+        return .None
+    }
+    if reorder_category_in_bar(mut cfg, bar_idx, cat_idx, to_idx) {
+        .Some(to_idx)
+    } else {
+        .None
+    }
+}
+
+pub fn add_path_in_bar_with_meta(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    cat_idx: u64,
+    path: str,
+    is_dir: bool,
+) -> Option<u64> {
+    if bar_idx >= cfg.bars.len() || cat_idx >= cfg.bars[bar_idx].categories.len() {
+        return .None
+    }
+    let key = normalize_path_key(path)
+    for i in 0..cfg.bars[bar_idx].categories[cat_idx].items.len() {
+        if normalize_path_key(cfg.bars[bar_idx].categories[cat_idx].items[i].path) == key {
+            return .Some(i)
+        }
+    }
+    let label = infer_label_pure(path, is_dir)
+    let kind = infer_item_kind_pure(path, is_dir)
+    let cat_id = cfg.bars[bar_idx].categories[cat_idx].id.clone()
+    let id = unique_item_id(cfg, cat_id, label)
+    let entry = TileItem {
+        id,
+        label,
+        path: path.clone(),
+        kind,
+    }
+    cfg.bars[bar_idx].categories[cat_idx].items.push(move entry)
+    .Some(cfg.bars[bar_idx].categories[cat_idx].items.len() - 1u64)
+}
+
+pub fn add_path_in_bar(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    cat_idx: u64,
+    path: str,
+) -> Option<u64> needs { std.sys.Fs } {
+    add_path_in_bar_with_meta(mut cfg, bar_idx, cat_idx, path, is_dir_on_fs(path))
+}
+
+pub fn remove_item_in_bar(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    cat_idx: u64,
+    item_idx: u64,
+) -> Option<TileItem> {
+    if bar_idx >= cfg.bars.len() || cat_idx >= cfg.bars[bar_idx].categories.len() {
+        return .None
+    }
+    if item_idx >= cfg.bars[bar_idx].categories[cat_idx].items.len() {
+        return .None
+    }
+    cfg.bars[bar_idx].categories[cat_idx].items.try_remove(item_idx)
+}
+
+pub fn move_item_across_bars(
+    mut cfg: AppConfig,
+    from_bar: u64,
+    from_cat: u64,
+    item_idx: u64,
+    to_bar: u64,
+    to_cat: u64,
+) -> Option<u64> {
+    if from_bar == to_bar && from_cat == to_cat {
+        return .None
+    }
+    if from_bar >= cfg.bars.len() || from_cat >= cfg.bars[from_bar].categories.len() {
+        return .None
+    }
+    if item_idx >= cfg.bars[from_bar].categories[from_cat].items.len() {
+        return .None
+    }
+    if to_bar >= cfg.bars.len() || to_cat >= cfg.bars[to_bar].categories.len() {
+        return .None
+    }
+    let .Some(moved) = cfg.bars[from_bar].categories[from_cat].items.try_remove(item_idx) else {
+        return .None
+    }
+    let key = normalize_path_key(moved.path)
+    for i in 0..cfg.bars[to_bar].categories[to_cat].items.len() {
+        if normalize_path_key(cfg.bars[to_bar].categories[to_cat].items[i].path) == key {
+            return .Some(i)
+        }
+    }
+    cfg.bars[to_bar].categories[to_cat].items.push(move moved)
+    .Some(cfg.bars[to_bar].categories[to_cat].items.len() - 1u64)
+}
+
+pub fn reorder_item_in_bar(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    cat_idx: u64,
+    from_idx: u64,
+    to_idx: u64,
+) -> bool {
+    if bar_idx >= cfg.bars.len() || cat_idx >= cfg.bars[bar_idx].categories.len() {
+        return false
+    }
+    let len = cfg.bars[bar_idx].categories[cat_idx].items.len()
+    if from_idx >= len || to_idx >= len || from_idx == to_idx {
+        return false
+    }
+    let .Some(moved) = cfg.bars[bar_idx].categories[cat_idx].items.try_remove(from_idx) else {
+        return false
+    }
+    try {
+        cfg.bars[bar_idx].categories[cat_idx].items.insert(to_idx, move moved)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+}
+
+pub fn move_item_step_in_bar(
+    mut cfg: AppConfig,
+    bar_idx: u64,
+    cat_idx: u64,
+    item_idx: u64,
+    delta: i64,
+) -> Option<u64> {
+    if bar_idx >= cfg.bars.len() || cat_idx >= cfg.bars[bar_idx].categories.len() {
+        return .None
+    }
+    let len = cfg.bars[bar_idx].categories[cat_idx].items.len()
+    let .Some(to_idx) = checked_step_index(item_idx, len, delta) else {
+        return .None
+    }
+    if reorder_item_in_bar(mut cfg, bar_idx, cat_idx, item_idx, to_idx) {
+        .Some(to_idx)
+    } else {
+        .None
+    }
+}
+
+pub fn categorized_desktop_names(cfg: AppConfig) -> Set<str> {
+    let names = Set.new<str>()
+    for bar in cfg.bars {
+        for cat in bar.categories {
+            for item in cat.items {
+                let raw_lower = to_ascii_lower(item.path)
+                if item.kind == ItemKind.ShellSpecial
+                    || raw_lower.starts_with("shell:")
+                    || raw_lower.starts_with("::{")
+                {
+                    if raw_lower == "shell:recyclebinfolder"
+                        || raw_lower == "::{645ff040-5081-101b-9f08-00aa002f954e}"
+                        || raw_lower == "shell:::{645ff040-5081-101b-9f08-00aa002f954e}"
+                    {
+                        let _ = names.insert("recycle bin")
+                    }
+                    let label_lower = to_ascii_lower(item.label.trim())
+                    if !label_lower.is_empty() {
+                        let _ = names.insert(move label_lower)
+                    }
+                    continue
+                }
+                if path_file_name(item.path) is .Some(file_name) {
+                    let trimmed = file_name.trim()
+                    if !trimmed.is_empty() {
+                        let lower_name = to_ascii_lower(trimmed)
+                        let _ = names.insert(move lower_name)
+
+                        let without_shortcut = strip_known_suffix(
+                            trimmed,
+                            [".lnk", ".url", ".appref-ms"],
+                        )
+                        if !without_shortcut.is_empty() {
+                            let ws_lower = to_ascii_lower(without_shortcut)
+                            let _ = names.insert(move ws_lower)
+                        }
+
+                        if item.kind != ItemKind.Folder {
+                            if path_file_stem(item.path) is .Some(stem) {
+                                let stem_trimmed = stem.trim()
+                                if !stem_trimmed.is_empty() {
+                                    let stem_lower = to_ascii_lower(stem_trimmed)
+                                    let _ = names.insert(move stem_lower)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+pub fn add_path(mut cfg: AppConfig, category_idx: u64, path: str) -> Option<u64> needs { std.sys.Fs } {
+    add_path_in_bar(mut cfg, 0u64, category_idx, path)
+}
+
+pub fn remove_item(mut cfg: AppConfig, category_idx: u64, item_idx: u64) -> Option<TileItem> {
+    remove_item_in_bar(mut cfg, 0u64, category_idx, item_idx)
+}
+
+pub fn move_item_to_category(
+    mut cfg: AppConfig,
+    from_cat: u64,
+    item_idx: u64,
+    to_cat: u64,
+) -> bool {
+    move_item_across_bars(mut cfg, 0u64, from_cat, item_idx, 0u64, to_cat).is_some()
+}
+
+pub fn reorder_item(mut cfg: AppConfig, category_idx: u64, from_idx: u64, to_idx: u64) -> bool {
+    reorder_item_in_bar(mut cfg, 0u64, category_idx, from_idx, to_idx)
+}
+
+pub fn move_item_step(
+    mut cfg: AppConfig,
+    category_idx: u64,
+    item_idx: u64,
+    delta: i64,
+) -> Option<u64> {
+    move_item_step_in_bar(mut cfg, 0u64, category_idx, item_idx, delta)
+}
+
+pub fn reorder_category(mut cfg: AppConfig, from_idx: u64, to_idx: u64) -> bool {
+    reorder_category_in_bar(mut cfg, 0u64, from_idx, to_idx)
+}
+
+pub fn move_category_step(mut cfg: AppConfig, category_idx: u64, delta: i64) -> Option<u64> {
+    move_category_step_in_bar(mut cfg, 0u64, category_idx, delta)
+}
+
+pub fn rename_category(mut cfg: AppConfig, category_idx: u64, new_name: str) -> bool {
+    rename_category_in_bar(mut cfg, 0u64, category_idx, new_name)
+}
+
+pub fn add_category(mut cfg: AppConfig, name: str) -> u64 {
+    if cfg.bars.is_empty() {
+        cfg.bars.push(DockBarConfig.default())
+    }
+    add_category_in_bar(mut cfg, 0u64, name) ?? 0u64
+}
+
+pub fn delete_category(mut cfg: AppConfig, cat_idx: u64) -> Option<Category> {
+    delete_category_in_bar(mut cfg, 0u64, cat_idx)
+}
+
+pub fn list_directory_entries(dir: str) -> Vec<ExplorerEntry> needs { std.sys.Fs } fails { AppError } {
+    let raw_entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path, .. } => fail AppError.Io { message: "failed to read directory: $path" },
+    }
+    let entries: Vec<ExplorerEntry> = []
+    for entry in raw_entries {
+        if entry.name.is_empty() || is_ignored_desktop_file(entry.name) {
+            continue
+        }
+        let full_path = path_join(dir, entry.name)
+        let stat_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(full_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let is_dir = match stat_opt {
+            .Some(st) => st.kind is .Dir,
+            .None => entry.kind is .Dir,
+        }
+        let kind = if is_dir {
+            ItemKind.Folder
+        } else {
+            infer_item_kind_pure(full_path, false)
+        }
+        let size_bytes: Option<u64> = if is_dir {
+            .None
+        } else {
+            match stat_opt {
+                .Some(st) => .Some(st.len),
+                .None => .None,
+            }
+        }
+        entries.push(ExplorerEntry {
+            name: entry.name.clone(),
+            path: full_path,
+            kind,
+            is_dir,
+            size_bytes,
+        })
+    }
+    entries.sort_by { (a: ExplorerEntry, b: ExplorerEntry) -> std.Ordering =>
+        if a.is_dir && !b.is_dir {
+            std.Ordering.Less
+        } else if !a.is_dir && b.is_dir {
+            std.Ordering.Greater
+        } else {
+            cmp_str_ci(a.name, b.name)
+        }
+    }
+    entries
+}
+
+pub fn find_uncategorized_in_dirs(cfg: AppConfig, dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let existing = Set.new<str>()
+    for bar in cfg.bars {
+        for cat in bar.categories {
+            for item in cat.items {
+                let k = normalize_path_key(item.path)
+                let _ = existing.insert(move k)
+            }
+        }
+    }
+    let scanned = scan_deduplicated_desktop_dirs(dirs)
+    let uncat: Vec<str> = []
+    for p in scanned {
+        if !existing.contains(normalize_path_key(p)) {
+            uncat.push(p.clone())
+        }
+    }
+    uncat.sort_by { (a: str, b: str) -> std.Ordering =>
+        let an = to_ascii_lower(path_file_name(a) ?? "")
+        let bn = to_ascii_lower(path_file_name(b) ?? "")
+        let c = std.text.cmp(an, bn)
+        if c is .Equal {
+            std.text.cmp(normalize_path_key(a), normalize_path_key(b))
+        } else {
+            c
+        }
+    }
+    uncat
+}
+
+pub fn find_uncategorized_desktop_items(cfg: AppConfig) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = desktop_scan_dirs()
+    find_uncategorized_in_dirs(cfg, dirs)
+}

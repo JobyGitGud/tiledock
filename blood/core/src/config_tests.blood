@@ -1,0 +1,417 @@
+namespace tiledock.core
+
+test "default config scans and auto categorizes portable desktop including videos" {
+    provide { std.sys.MemFs } {
+        let user_desk = "/tmp/autocat/UserDesktop"
+        let pub_desk = "/tmp/autocat/PublicDesktop"
+        std.sys.Fs.make_dir_all(user_desk)?
+        std.sys.Fs.make_dir_all(pub_desk)?
+
+        std.sys.write_text(path_join(user_desk, "desktop.ini"), "ignored")?
+        std.sys.write_text(path_join(user_desk, "Thumbs.db"), "ignored")?
+        std.sys.write_text(path_join(user_desk, "Space Quest.url"), "[InternetShortcut]")?
+        std.sys.write_text(path_join(user_desk, "Visual Studio Code.lnk"), "lnk")?
+        std.sys.write_text(path_join(user_desk, "OBS Studio.lnk"), "lnk")?
+        std.sys.write_text(path_join(user_desk, "Highlight.mp4"), "mp4")?
+        std.sys.write_text(path_join(user_desk, "Replay.webm"), "webm")?
+        std.sys.write_text(path_join(user_desk, "PowerToys.lnk"), "lnk")?
+        std.sys.write_text(path_join(user_desk, "Wallpaper.png"), "img")?
+        std.sys.Fs.make_dir_all(path_join(user_desk, "Documents"))?
+
+        std.sys.write_text(path_join(pub_desk, "PowerToys.lnk"), "public-dup")?
+        std.sys.write_text(path_join(pub_desk, "Steam.lnk"), "public-game")?
+
+        let cfg = default_config_from_dirs([user_desk.clone(), pub_desk.clone()])
+        assert cfg.version == 3u32
+        assert cfg.bars.len() == 1u64
+        let bar = cfg.bars[0]
+        assert bar.name == "Main"
+        assert bar.dock_edge == DockEdge.Top
+        assert bar.orientation == BarOrientation.Horizontal
+        assert bar.locked
+        assert bar.hide_monitor_icons
+
+        let names: Vec<str> = []
+        for c in bar.categories {
+            names.push(c.name.clone())
+        }
+        assert names == ["Games", "Work", "Tools", "Media", "Images", "Files"]
+
+        assert bar.categories[CAT_GAMES].items.len() == 2u64
+        assert bar.categories[CAT_WORK].items.len() == 1u64
+        assert bar.categories[CAT_WORK].items[0].label == "Visual Studio Code"
+        assert bar.categories[CAT_TOOLS].items.len() == 1u64
+        assert bar.categories[CAT_TOOLS].items[0].path == path_join(user_desk, "PowerToys.lnk")
+        assert bar.categories[CAT_MEDIA].items.len() == 3u64
+        let video_count = 0u64
+        for it in bar.categories[CAT_MEDIA].items {
+            if it.kind == ItemKind.Video {
+                video_count = video_count + 1u64
+            }
+        }
+        assert video_count == 2u64
+        assert bar.categories[CAT_IMAGES].items.len() == 1u64
+        assert bar.categories[CAT_FILES].items.len() == 2u64
+        let found_recycle = false
+        for it in bar.categories[CAT_FILES].items {
+            if it.kind == ItemKind.ShellSpecial && it.path == "shell:RecycleBinFolder" {
+                found_recycle = true
+            }
+        }
+        assert found_recycle
+    }
+}
+
+test "default config returns clean v3 bar on empty desktop" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/empty-desktop"
+        std.sys.Fs.make_dir_all(dir)?
+        let cfg = default_config_from_dirs([dir])
+        assert cfg.version == 3u32
+        assert cfg.bars.len() == 1u64
+        assert cfg.bars[0].categories.len() == 6u64
+        let has_special = false
+        for it in cfg.bars[0].categories[CAT_FILES].items {
+            if it.kind == ItemKind.ShellSpecial {
+                has_special = true
+            }
+        }
+        assert has_special
+    }
+}
+
+test "seamless migration from legacy desktop folders v1 config" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        let legacy_file = "/tmp/migrate/DesktopFolders/config.json"
+        let primary_file = "/tmp/migrate/TileDock/config.json"
+        let events_file = "/tmp/migrate/TileDock/events.log"
+        std.sys.Fs.make_dir_all("/tmp/migrate/DesktopFolders")?
+
+        let legacy_json = r#"{
+            "version": 1,
+            "dock_edge": "bottom",
+            "hide_main_icons": false,
+            "categories": [
+                {
+                    "id": "games",
+                    "name": "Games",
+                    "items": [
+                        {
+                            "id": "games-demo",
+                            "label": "Demo Quest",
+                            "path": "C:\\Demo\\Demo Quest.lnk",
+                            "kind": "app"
+                        }
+                    ]
+                }
+            ]
+        }"#
+        std.sys.write_text(legacy_file, legacy_json)?
+
+        assert !std.sys.Fs.exists(primary_file)?
+        let migrated = load_or_create_config_at(
+            primary_file,
+            .Some(legacy_file),
+            .Some([]),
+            .Some(events_file),
+        )?
+        assert std.sys.Fs.exists(primary_file)?
+        assert migrated.version == 3u32
+        assert migrated.bars.len() == 1u64
+        assert migrated.bars[0].dock_edge == DockEdge.Bottom
+        assert migrated.bars[0].orientation == BarOrientation.Horizontal
+        assert !migrated.bars[0].hide_monitor_icons
+        assert migrated.bars[0].locked
+        assert migrated.bars[0].categories.len() == 1u64
+        assert migrated.bars[0].categories[0].items[0].label == "Demo Quest"
+
+        let reloaded = load_config_from(primary_file)?
+        assert migrated == reloaded
+    }
+}
+
+test "config round trip atomic save and reload" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let tmp_dir = "/tmp/roundtrip"
+        let cfg_file = path_join(tmp_dir, "config.json")
+
+        let cfg = default_config_from_dirs([])
+        save_config_to(cfg, cfg_file)?
+        let loaded = load_config_from(cfg_file)?
+        assert cfg == loaded
+
+        cfg.bars[0].dock_edge = DockEdge.Right
+        cfg.bars[0].orientation = BarOrientation.Vertical
+        cfg.bars[0].hide_monitor_icons = false
+        cfg.bars[0].position = .Some((24i32, 96i32))
+        cfg.bars[0].categories[0].name = "Gaming"
+        let _ = add_bar(mut cfg, "Secondary", .Some("\\\\.\\DISPLAY2"), DockEdge.Bottom)
+
+        save_config_to(cfg, cfg_file)?
+        let reloaded = load_config_from(cfg_file)?
+        assert cfg == reloaded
+
+        let entries = std.sys.Fs.list(tmp_dir)?
+        for e in entries {
+            assert !e.name.ends_with(".tmp")
+        }
+    }
+}
+
+test "real v030 config json exact wire format round trip" {
+    let live_v030_json = r#"{
+  "version": 3,
+  "bars": [
+    {
+      "id": "main",
+      "name": "Main",
+      "monitor_name": "\\\\.\\DISPLAY1",
+      "dock_edge": "top",
+      "orientation": "horizontal",
+      "position": [
+        24,
+        12
+      ],
+      "locked": true,
+      "hide_monitor_icons": true,
+      "categories": [
+        {
+          "id": "all-kinds",
+          "name": "All Kinds",
+          "items": [
+            {
+              "id": "k-app",
+              "label": "VS Code",
+              "path": "C:\\Users\\Joe\\Desktop\\Visual Studio Code.lnk",
+              "kind": "app"
+            },
+            {
+              "id": "k-folder",
+              "label": "Projects",
+              "path": "C:\\Users\\Joe\\Desktop\\Projects",
+              "kind": "folder"
+            },
+            {
+              "id": "k-image",
+              "label": "Aurora",
+              "path": "C:\\Users\\Joe\\Desktop\\Aurora.png",
+              "kind": "image"
+            },
+            {
+              "id": "k-video",
+              "label": "Clip",
+              "path": "C:\\Users\\Joe\\Desktop\\Clip.mp4",
+              "kind": "video"
+            },
+            {
+              "id": "k-url",
+              "label": "Steam Game",
+              "path": "C:\\Users\\Joe\\Desktop\\Game.url",
+              "kind": "url"
+            },
+            {
+              "id": "k-file",
+              "label": "Notes",
+              "path": "C:\\Users\\Joe\\Desktop\\Notes.txt",
+              "kind": "file"
+            },
+            {
+              "id": "k-special",
+              "label": "Recycle Bin",
+              "path": "shell:RecycleBinFolder",
+              "kind": "shell_special"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "side",
+      "name": "Side Bar",
+      "monitor_name": null,
+      "dock_edge": "right",
+      "orientation": "vertical",
+      "position": null,
+      "locked": false,
+      "hide_monitor_icons": false,
+      "categories": []
+    }
+  ]
+}"#
+
+    let cfg = decode_config_json(live_v030_json)?
+    assert cfg.version == 3u32
+    assert cfg.bars.len() == 2u64
+    assert cfg.bars[0].monitor_name == .Some("\\\\.\\DISPLAY1")
+    assert cfg.bars[0].position == .Some((24i32, 12i32))
+    assert cfg.bars[0].categories[0].items.len() == 7u64
+    assert cfg.bars[0].categories[0].items[0].kind == ItemKind.App
+    assert cfg.bars[0].categories[0].items[1].kind == ItemKind.Folder
+    assert cfg.bars[0].categories[0].items[2].kind == ItemKind.Image
+    assert cfg.bars[0].categories[0].items[3].kind == ItemKind.Video
+    assert cfg.bars[0].categories[0].items[4].kind == ItemKind.Url
+    assert cfg.bars[0].categories[0].items[5].kind == ItemKind.File
+    assert cfg.bars[0].categories[0].items[6].kind == ItemKind.ShellSpecial
+
+    assert cfg.bars[1].monitor_name == .None
+    assert cfg.bars[1].position == .None
+    assert cfg.bars[1].dock_edge == DockEdge.Right
+    assert cfg.bars[1].orientation == BarOrientation.Vertical
+    assert !cfg.bars[1].locked
+    assert !cfg.bars[1].hide_monitor_icons
+
+    let pretty = encode_config_json_pretty(cfg)?
+    assert pretty.contains("\"position\": [")
+    assert pretty.contains("\"monitor_name\": null")
+    assert pretty.contains("\"kind\": \"shell_special\"")
+    assert !pretty.contains("\"hide_main_icons\"")
+    let reparsed = decode_config_json(pretty)?
+    assert reparsed == cfg
+}
+
+test "config loads with utf8 bom" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg_file = "/tmp/bom/bom.json"
+        std.sys.Fs.make_dir_all("/tmp/bom")?
+        let cfg = default_config_from_dirs([])
+        let body = encode_config_json_pretty(cfg)?
+        let bom_bytes = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+        bom_bytes.push_byte(239u8)
+        bom_bytes.push_byte(187u8)
+        bom_bytes.push_byte(191u8)
+        bom_bytes.push_str(body)
+        std.sys.Fs.write(cfg_file, std.bytes.Bytes.into_vec(move bom_bytes))?
+
+        let loaded = load_config_from(cfg_file)?
+        assert cfg == loaded
+    }
+}
+
+test "app data paths point to tiledock" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("APPDATA", "/users/joe/AppData/Roaming")
+        let cfg_p = config_path()?
+        assert path_ends_with_components(cfg_p, ["TileDock", "config.json"])
+
+        let legacy_p = legacy_config_path()?
+        assert path_ends_with_components(legacy_p, ["DesktopFolders", "config.json"])
+
+        let bak_p = icon_backup_path()?
+        assert path_ends_with_components(bak_p, ["TileDock", "icon_positions_backup.json"])
+
+        let crash_p = crash_log_path()?
+        assert path_ends_with_components(crash_p, ["TileDock", "crash.log"])
+
+        let events_p = events_log_path()?
+        assert path_ends_with_components(events_p, ["TileDock", "events.log"])
+    }
+}
+
+test "events log appends timestamps and rotates under 128 kib cap" {
+    assert format_utc_timestamp(0u64) == "1970-01-01T00:00:00Z"
+    assert format_utc_timestamp(1796774400u64) == "2026-12-09T00:00:00Z"
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let log_file = "/tmp/events-log/events.log"
+        let payload = std.text.repeat("x", 200u64)
+        for i in 0..700u64 {
+            let tag = if i < 10u64 {
+                "000$i"
+            } else if i < 100u64 {
+                "00$i"
+            } else {
+                "0$i"
+            }
+            append_event_log_to(
+                log_file,
+                "lifecycle",
+                "event-$tag $payload\nwith-newline",
+                EVENTS_LOG_MAX_BYTES,
+                EVENTS_LOG_KEEP_BYTES,
+            )
+        }
+
+        let st = std.sys.Fs.stat(log_file)?
+        assert st.len <= EVENTS_LOG_MAX_BYTES
+        assert st.len >= EVENTS_LOG_KEEP_BYTES / 2u64
+
+        let contents = std.sys.Fs.read_text(log_file)?
+        assert contents.contains("event-0699")
+        assert !contents.contains("event-0000")
+        for line in contents.lines() {
+            if !line.is_empty() {
+                assert line.starts_with("[")
+                assert line.contains("pid=")
+                assert line.contains("[lifecycle]")
+            }
+        }
+    }
+}
+
+test "corrupt config is backed up logged and never silently overwritten" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        let tmp_dir = "/tmp/corrupt-cfg"
+        let cfg_file = path_join(tmp_dir, "config.json")
+        let events_file = path_join(tmp_dir, "events.log")
+        std.sys.Fs.make_dir_all(tmp_dir)?
+
+        let corrupt_bytes = "{ \"version\": 3, \"bars\": [ BROKEN JSON "
+        std.sys.write_text(cfg_file, corrupt_bytes)?
+
+        let err_is_config = try {
+            let _ = load_or_create_config_at(cfg_file, .None, .Some([]), .Some(events_file.clone()))?
+            false
+        } catch {
+            AppError.Config { .. } => true,
+            AppError.Io { .. }
+            | AppError.Json { .. }
+            | AppError.Win32 { .. }
+            | AppError.Launch { .. }
+            | AppError.Media { .. } => false,
+        }
+        assert err_is_config
+        assert std.sys.Fs.read_text(cfg_file)? == corrupt_bytes
+
+        let entries = std.sys.Fs.list(tmp_dir)?
+        let backup_count = 0u64
+        let backup_name = ""
+        for e in entries {
+            if e.name.starts_with("config.corrupt.") && e.name.ends_with(".json") {
+                backup_count = backup_count + 1u64
+                backup_name = e.name.clone()
+            }
+        }
+        assert backup_count == 1u64
+        assert std.sys.Fs.read_text(path_join(tmp_dir, backup_name))? == corrupt_bytes
+
+        let log_contents = std.sys.Fs.read_text(events_file)?
+        assert log_contents.contains("[config]")
+        assert log_contents.contains("config.corrupt.")
+
+        let safe = load_or_create_config_safe_at(cfg_file, .None, .Some([]), .Some(events_file))
+        assert safe.0.version == 3u32
+        let .Some(warn) = safe.1 else {
+            assert false
+            return
+        }
+        assert warn.contains("config.corrupt.")
+        assert std.sys.Fs.read_text(cfg_file)? == corrupt_bytes
+    }
+}
+
+test "icon backup json round trip" {
+    let backup = DesktopIconBackup {
+        virtual_origin_x: -1920i32,
+        virtual_origin_y: 0i32,
+        main_monitor: ScreenRect.new(0i32, 0i32, 1920i32, 1080i32),
+        stashed: true,
+        had_snap_to_grid: true,
+        icons: [
+            DesktopIconPos { name: "Recycle Bin", lv_x: 24i32, lv_y: 32i32 },
+            DesktopIconPos { name: "Projects", lv_x: 120i32, lv_y: 32i32 },
+        ],
+    }
+    let json = encode_icon_backup_json(backup)
+    let decoded = decode_icon_backup_json(json)?
+    assert decoded == backup
+}

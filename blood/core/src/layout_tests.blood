@@ -1,0 +1,527 @@
+namespace tiledock.core
+
+priv fn sample_bar(edge: DockEdge, num_categories: u64, items_per_cat: u64) -> DockBarConfig {
+    let names = [
+        "Games", "Work", "Creative", "Media", "Photos", "Files", "Tools", "Audio", "Video",
+        "Notes", "Code", "Archive", "Docs", "Design", "Music", "Cloud", "Utils", "Misc",
+        "Extras", "Library",
+    ]
+    let categories: Vec<Category> = []
+    for c in 0..num_categories {
+        let name = if c < names.len() { names[c].clone() } else { "Group $c" }
+        let items: Vec<TileItem> = []
+        for i in 0..items_per_cat {
+            let kind = if c == 4u64 {
+                ItemKind.Image
+            } else if c == 3u64 {
+                ItemKind.Video
+            } else {
+                ItemKind.App
+            }
+            items.push(TileItem {
+                id: "cat$c-item$i",
+                label: "Item $i",
+                path: "C:\\Demo\\item_${c}_${i}.lnk",
+                kind,
+            })
+        }
+        categories.push(Category {
+            id: "cat-$c",
+            name,
+            items,
+        })
+    }
+    DockBarConfig {
+        id: "main",
+        name: "Main Bar",
+        monitor_name: .None,
+        dock_edge: edge,
+        orientation: BarOrientation.from_edge(edge),
+        position: .None,
+        locked: true,
+        hide_monitor_icons: true,
+        categories,
+    }
+}
+
+priv fn is_strictly_inside(inner: ScreenRect, outer: ScreenRect) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+test "dock top centered and keeps center wallpaper clear" {
+    let mon = MonitorInfo.fallback_primary()
+    let bar = sample_bar(DockEdge.Top, 6u64, 4u64)
+    let dock = compute_dock_layout(bar, mon, 0.0f32, .None)
+
+    assert is_strictly_inside(dock.screen_rect, mon.work_area)
+    assert dock.tile_rects.len() == 6u64
+    assert dock.preview_rects.len() == 6u64
+    assert !dock.is_scrollable
+    assert dock.lock_toggle_rect.is_none()
+
+    let dock_center_x = (dock.screen_rect.left + dock.screen_rect.right).to_f32() * 0.5f32
+    let mon_center_x = (mon.work_area.left + mon.work_area.right).to_f32() * 0.5f32
+    assert std.f32.abs(dock_center_x - mon_center_x) <= 1.0f32
+
+    let pill = dock.container_screen_rect(mon.dpi_scale())
+    assert std.f32.abs(pill.y - 14.0f32) < 0.01f32
+
+    let mon_center = Point.new(960.0f32, 516.0f32)
+    assert !dock.screen_rect.to_rect().contains(mon_center)
+
+    for p in dock.preview_rects {
+        assert p.w == 84.0f32
+        assert p.h == 84.0f32
+    }
+}
+
+test "zero spillover pagination triggers when categories overflow monitor" {
+    let mon = MonitorInfo.fallback_primary()
+    let bar = sample_bar(DockEdge.Top, 24u64, 3u64)
+    let dock = compute_dock_layout(bar, mon, 0.0f32, .None)
+
+    assert is_strictly_inside(dock.screen_rect, mon.work_area)
+    assert dock.width <= 1920.0f32 - 24.0f32 + 0.5f32
+    assert dock.is_scrollable
+    assert dock.max_tile_scroll > 0.0f32
+    let .Some(prev) = dock.scroll_prev_rect else {
+        assert false
+        return
+    }
+    let .Some(next) = dock.scroll_next_rect else {
+        assert false
+        return
+    }
+    assert hit_test_dock(dock, prev.center()) == DockHit.ScrollPrev
+    assert hit_test_dock(dock, next.center()) == DockHit.ScrollNext
+
+    assert hit_test_dock(dock, dock.tile_rects[0].center()) == DockHit.Tile(0u64)
+    assert hit_test_dock(dock, dock.tile_rects[23].center()) != DockHit.Tile(23u64)
+
+    let scrolled = compute_dock_layout(bar, mon, dock.max_tile_scroll, .None)
+    assert is_strictly_inside(scrolled.screen_rect, mon.work_area)
+    assert hit_test_dock(scrolled, scrolled.tile_rects[23].center()) == DockHit.Tile(23u64)
+    assert hit_test_dock(scrolled, scrolled.tile_rects[0].center()) != DockHit.Tile(0u64)
+
+    let vbar = sample_bar(DockEdge.Left, 15u64, 2u64)
+    let vdock = compute_dock_layout(vbar, mon, 0.0f32, .None)
+    assert is_strictly_inside(vdock.screen_rect, mon.work_area)
+    assert vdock.is_scrollable
+    assert vdock.scroll_prev_rect.is_some()
+    assert vdock.scroll_next_rect.is_some()
+}
+
+test "unlocked bar exposes drag handle and lock toggle and hint pill" {
+    let mon = MonitorInfo.fallback_primary()
+    let bar = sample_bar(DockEdge.Top, 4u64, 2u64)
+    bar.locked = false
+    let drag = BarDragState {
+        bar_idx: 0u64,
+        grab_offset_px: Point.new(20.0f32, 20.0f32),
+        target_monitor_name: mon.name.clone(),
+        snapped_rel_pos: (240i32, 12i32),
+        inferred_edge: DockEdge.Top,
+        snapped_x: .Some(SnapGuide.Grid),
+        snapped_y: .Some(SnapGuide.EdgeStart),
+        hint_label: "DISPLAY1 \u{00b7} Top \u{00b7} Grid 240, 12",
+    }
+
+    let dock = compute_dock_layout(bar, mon, 0.0f32, .Some(drag))
+    assert is_strictly_inside(dock.screen_rect, mon.work_area)
+    assert hit_test_dock(dock, dock.drag_handle_rect.center()) == DockHit.DragHandle
+    let .Some(lock_r) = dock.lock_toggle_rect else {
+        assert false
+        return
+    }
+    assert hit_test_dock(dock, lock_r.center()) == DockHit.LockToggle
+    assert dock.hint_pill_rect.is_some()
+    assert dock.screen_rect.left == 240i32
+    assert dock.screen_rect.top == 12i32
+}
+
+test "snap bar position handles multi monitor magnetic and grid snapping" {
+    let mon_left = MonitorInfo {
+        name: "\\\\.\\DISPLAY3",
+        bounds: ScreenRect.new(-1920i32, 0i32, 0i32, 1080i32),
+        work_area: ScreenRect.new(-1920i32, 0i32, 0i32, 1040i32),
+        dpi: 96u32,
+        is_primary: false,
+    }
+    let mon_main = MonitorInfo.fallback_primary()
+    let mon_right = MonitorInfo {
+        name: "\\\\.\\DISPLAY2",
+        bounds: ScreenRect.new(1920i32, 0i32, 3840i32, 1080i32),
+        work_area: ScreenRect.new(1920i32, 0i32, 3840i32, 1040i32),
+        dpi: 96u32,
+        is_primary: false,
+    }
+    let monitors = [mon_left, mon_main, mon_right]
+    let bar_sz = (600.0f32, 160.0f32)
+
+    let snap_top_center = snap_bar_position((665i32, 18i32), bar_sz, monitors)
+    assert snap_top_center.monitor_idx == 1u64
+    assert snap_top_center.snapped_x == .Some(SnapGuide.Center)
+    assert snap_top_center.snapped_y == .Some(SnapGuide.EdgeStart)
+    assert snap_top_center.rel_pos == (660i32, 12i32)
+    assert snap_top_center.inferred_edge == DockEdge.Top
+    assert snap_top_center.hint_label.contains("Top Center")
+
+    let snap_neg = snap_bar_position((-1930i32, 868i32), bar_sz, monitors)
+    assert snap_neg.monitor_idx == 0u64
+    assert snap_neg.monitor_name == "\\\\.\\DISPLAY3"
+    assert snap_neg.rel_pos.0 == 12i32
+    assert snap_neg.snapped_x == .Some(SnapGuide.EdgeStart)
+    assert snap_neg.snapped_y == .Some(SnapGuide.EdgeEnd)
+    assert snap_neg.inferred_edge == DockEdge.Bottom
+
+    let snap_grid = snap_bar_position((1920i32 + 250i32, 200i32), bar_sz, monitors)
+    assert snap_grid.monitor_idx == 2u64
+    assert snap_grid.snapped_x == .Some(SnapGuide.Grid)
+    assert snap_grid.snapped_y == .Some(SnapGuide.Grid)
+    assert snap_grid.rel_pos.0 % BAR_GRID_PX == 0i32
+    assert snap_grid.rel_pos.1 % BAR_GRID_PX == 0i32
+
+    let snap_right_vert = snap_bar_position((3840i32 - 140i32, 300i32), (140.0f32, 480.0f32), monitors)
+    assert snap_right_vert.monitor_idx == 2u64
+    assert snap_right_vert.inferred_edge == DockEdge.Right
+}
+
+test "dock all four edges and panel clamping on 1920x1032" {
+    let mon = MonitorInfo.fallback_primary()
+    let mon_center = Point.new(960.0f32, 516.0f32)
+    let edges = [DockEdge.Top, DockEdge.Bottom, DockEdge.Left, DockEdge.Right]
+
+    for edge in edges {
+        let bar = sample_bar(edge, 6u64, 18u64)
+        let dock = compute_dock_layout(bar, mon, 0.0f32, .None)
+        assert is_strictly_inside(dock.screen_rect, mon.work_area)
+        assert !dock.screen_rect.to_rect().contains(mon_center)
+
+        for cat_idx in 0..bar.categories.len() {
+            let panel = compute_panel_layout(bar.categories[cat_idx], dock, cat_idx, edge, mon, 0.0f32)
+            assert is_strictly_inside(panel.screen_rect, mon.work_area)
+            assert panel.cols == 4u64
+            assert panel.rows == 5u64
+            assert panel.max_scroll > 0.0f32
+
+            let dock_pill = dock.container_screen_rect(mon.dpi_scale())
+            let panel_pill = panel.container_screen_rect(mon.dpi_scale())
+            match edge {
+                .Top => assert panel_pill.y >= dock_pill.bottom(),
+                .Bottom => assert panel_pill.bottom() <= dock_pill.y,
+                .Left => assert panel_pill.x >= dock_pill.right(),
+                .Right => assert panel_pill.right() <= dock_pill.x,
+            }
+        }
+    }
+}
+
+test "explorer panel has back and forward buttons and breadcrumbs" {
+    let mon = MonitorInfo.fallback_primary()
+    let bar = sample_bar(DockEdge.Top, 6u64, 4u64)
+    let dock = compute_dock_layout(bar, mon, 0.0f32, .None)
+
+    let entries: Vec<ExplorerEntry> = []
+    for i in 0..12u64 {
+        let tag = if i < 10u64 { "0$i" } else { "$i" }
+        entries.push(ExplorerEntry {
+            name: "Clip_$tag.mp4",
+            path: "C:\\Demo\\Media\\Clip_$tag.mp4",
+            kind: ItemKind.Video,
+            is_dir: false,
+            size_bytes: .Some(1500000u64),
+        })
+    }
+
+    let explorer = ExplorerState.new(0u64, 5u64, "C:\\Demo\\Projects", move entries)
+    explorer.navigate_to("C:\\Demo\\Projects\\Design Assets")
+
+    let ui = UiState.default()
+    ui.explorer = .Some(explorer)
+
+    let panel = compute_panel_layout_for_state(bar.categories[5], dock, 5u64, DockEdge.Top, mon, ui)
+    assert is_strictly_inside(panel.screen_rect, mon.work_area)
+    assert panel.is_explorer
+    assert !panel.is_media_viewer
+
+    let .Some(back) = panel.back_button_rect else {
+        assert false
+        return
+    }
+    let .Some(fwd) = panel.forward_button_rect else {
+        assert false
+        return
+    }
+    assert fwd.x > back.right()
+    assert hit_test_panel(panel, back.center()) == PanelHit.BackButton
+    assert hit_test_panel(panel, fwd.center()) == PanelHit.ForwardButton
+    assert panel.breadcrumb_rects.len() == 3u64
+    assert hit_test_panel(panel, panel.breadcrumb_rects[0].rect.center()) == PanelHit.Breadcrumb(0u64)
+    assert hit_test_panel(panel, panel.breadcrumb_rects[2].rect.center()) == PanelHit.Breadcrumb(2u64)
+}
+
+test "media viewer layout clamps and hit tests all controls" {
+    let mon = MonitorInfo.fallback_primary()
+    let bar = sample_bar(DockEdge.Top, 4u64, 4u64)
+    let dock = compute_dock_layout(bar, mon, 0.0f32, .None)
+
+    let viewer = MediaViewerState {
+        origin: MediaViewerOrigin.Category { bar_idx: 0u64, category_idx: 2u64 },
+        playlist: [
+            MediaItemRef { label: "DemoClip.mp4", path: "C:\\Demo\\DemoClip.mp4", kind: ItemKind.Video },
+            MediaItemRef { label: "Wallpaper.png", path: "C:\\Demo\\Wallpaper.png", kind: ItemKind.Image },
+        ],
+        current_idx: 0u64,
+        muted: false,
+        paused: false,
+    }
+
+    let ui = UiState.default()
+    ui.media_viewer = .Some(viewer)
+    let panel = compute_panel_layout_for_state(bar.categories[2], dock, 2u64, DockEdge.Top, mon, ui)
+
+    assert is_strictly_inside(panel.screen_rect, mon.work_area)
+    assert panel.is_media_viewer
+    assert !panel.is_explorer
+    assert panel.container_rect.w <= MEDIA_VIEWER_MAX_W + 0.5f32
+    assert panel.container_rect.h <= MEDIA_VIEWER_MAX_H + 0.5f32
+
+    let .Some(mb) = panel.media_back_rect else { assert false; return }
+    let .Some(mo) = panel.media_open_external_rect else { assert false; return }
+    let .Some(mp) = panel.media_prev_rect else { assert false; return }
+    let .Some(mn) = panel.media_next_rect else { assert false; return }
+    let .Some(mpp) = panel.media_play_pause_rect else { assert false; return }
+    let .Some(mm) = panel.media_toggle_mute_rect else { assert false; return }
+    let .Some(ms) = panel.media_stage_rect else { assert false; return }
+
+    assert hit_test_panel(panel, mb.center()) == PanelHit.MediaBack
+    assert hit_test_panel(panel, mo.center()) == PanelHit.MediaOpenExternal
+    assert hit_test_panel(panel, mp.center()) == PanelHit.MediaPrev
+    assert hit_test_panel(panel, mn.center()) == PanelHit.MediaNext
+    assert hit_test_panel(panel, mpp.center()) == PanelHit.MediaPlayPause
+    assert hit_test_panel(panel, mm.center()) == PanelHit.MediaToggleMute
+    assert hit_test_panel(panel, ms.center()) == PanelHit.MediaStage
+}
+
+test "preview layout preserves aspect avoids hovered item and clamps to monitor" {
+    let mon = MonitorInfo.fallback_primary()
+    let panel_sr = ScreenRect.new(720i32, 170i32, 1180i32, 620i32)
+    let item_sr = Rect.new(840.0f32, 260.0f32, 92.0f32, 102.0f32)
+
+    let pl = compute_preview_layout(item_sr, panel_sr, (1920u32, 1080u32), mon)
+    assert is_strictly_inside(pl.screen_rect, mon.work_area)
+    assert pl.media_rect.w <= PREVIEW_MAX_MEDIA_PX + 0.5f32
+    assert pl.media_rect.h <= PREVIEW_MAX_MEDIA_PX + 0.5f32
+    let aspect = pl.media_rect.w / pl.media_rect.h
+    assert std.f32.abs(aspect - (16.0f32 / 9.0f32)) < 0.05f32
+
+    let card_screen = Rect.new(
+        pl.screen_rect.left.to_f32() + pl.card_rect.x * pl.dpi_scale,
+        pl.screen_rect.top.to_f32() + pl.card_rect.y * pl.dpi_scale,
+        pl.card_rect.w * pl.dpi_scale,
+        pl.card_rect.h * pl.dpi_scale,
+    )
+    assert !rects_overlap(card_screen, item_sr)
+
+    let right_panel_sr = ScreenRect.new(1460i32, 170i32, 1916i32, 620i32)
+    let right_item_sr = Rect.new(1600.0f32, 260.0f32, 92.0f32, 102.0f32)
+    let pl_left = compute_preview_layout(right_item_sr, right_panel_sr, (1080u32, 1920u32), mon)
+    assert is_strictly_inside(pl_left.screen_rect, mon.work_area)
+    assert pl_left.screen_rect.right <= right_panel_sr.left + 28i32
+    let left_card = Rect.new(
+        pl_left.screen_rect.left.to_f32() + pl_left.card_rect.x * pl_left.dpi_scale,
+        pl_left.screen_rect.top.to_f32() + pl_left.card_rect.y * pl_left.dpi_scale,
+        pl_left.card_rect.w * pl_left.dpi_scale,
+        pl_left.card_rect.h * pl_left.dpi_scale,
+    )
+    assert !rects_overlap(left_card, right_item_sr)
+}
+
+test "keyboard 2d navigation and scroll to item" {
+    assert navigate_grid(.None, 0u64, 4u64, 1i32, 0i32) == .None
+    assert navigate_grid(.None, 6u64, 4u64, 1i32, 0i32) == .Some(0u64)
+    assert navigate_grid(.None, 6u64, 4u64, -1i32, 0i32) == .Some(5u64)
+    assert move_focus(.Some(0u64), 6u64, 4u64, 1i32, 0i32) == .Some(1u64)
+    assert move_focus(.Some(2u64), 6u64, 4u64, 0i32, 1i32) == .Some(5u64)
+    assert cycle_focus(.Some(5u64), 6u64, true) == .Some(0u64)
+    assert cycle_focus(.Some(0u64), 6u64, false) == .Some(5u64)
+
+    let mon = MonitorInfo.fallback_primary()
+    let bar = sample_bar(DockEdge.Top, 1u64, 20u64)
+    let dock = compute_dock_layout(bar, mon, 0.0f32, .None)
+    let panel = compute_panel_layout(bar.categories[0], dock, 0u64, DockEdge.Top, mon, 0.0f32)
+    let new_scroll = scroll_to_item(panel, 19u64, 0.0f32)
+    assert std.f32.abs(new_scroll - panel.max_scroll) < 1.0f32
+    assert scroll_to_item(panel, 0u64, new_scroll) == 0.0f32
+}
+
+test "layout handles inverted monitor work area and nan scroll without panic" {
+    let inverted_mon = MonitorInfo {
+        name: "\\\\.\\DISPLAY_INV",
+        bounds: ScreenRect.new(100i32, 100i32, 50i32, 50i32),
+        work_area: ScreenRect.new(100i32, 100i32, 50i32, 50i32),
+        dpi: 96u32,
+        is_primary: true,
+    }
+    let snap = snap_bar_position((-500i32, -500i32), (400.0f32, 120.0f32), [inverted_mon.clone()])
+    assert snap.monitor_name == "\\\\.\\DISPLAY_INV"
+
+    let bar = sample_bar(DockEdge.Left, 6u64, 4u64)
+    let dock = compute_dock_layout(bar, MonitorInfo.fallback_primary(), std.f32.NAN, .None)
+    assert std.f32.is_finite(dock.tile_scroll_offset)
+
+    let preview = compute_preview_layout(
+        Rect.new(10.0f32, 10.0f32, 80.0f32, 80.0f32),
+        ScreenRect.new(0i32, 0i32, 200i32, 200i32),
+        (std.u32.MAX, 1u32),
+        inverted_mon,
+    )
+    assert preview.window_width >= 1u32 && preview.window_height >= 1u32
+}
+
+test "vertical bar snap infers left or right and panel opens beside without overlap" {
+    let mon = MonitorInfo.fallback_primary()
+    let monitors = [mon.clone()]
+
+    let snap_left = snap_bar_position((570i32, 12i32), (146.0f32, 866.0f32), monitors)
+    assert snap_left.inferred_edge == DockEdge.Left
+
+    let vbar = sample_bar(DockEdge.Left, 6u64, 8u64)
+    vbar.orientation = BarOrientation.Vertical
+    vbar.dock_edge = snap_left.inferred_edge
+    vbar.position = .Some((570i32, 12i32))
+
+    let dock = compute_dock_layout(vbar, mon, 0.0f32, .None)
+    assert !dock.is_horizontal
+    assert is_strictly_inside(dock.screen_rect, mon.work_area)
+
+    let dock_pill = dock.container_screen_rect(mon.dpi_scale())
+    for cat_idx in 0..vbar.categories.len() {
+        let panel = compute_panel_layout(vbar.categories[cat_idx], dock, cat_idx, vbar.dock_edge, mon, 0.0f32)
+        assert is_strictly_inside(panel.screen_rect, mon.work_area)
+        let panel_pill = panel.container_screen_rect(mon.dpi_scale())
+        assert !rects_overlap(dock_pill, panel_pill)
+        assert panel_pill.x >= dock_pill.right()
+
+        let mid_gap = Point.new(
+            (dock_pill.right() + panel_pill.x) * 0.5f32,
+            dock.tile_screen_rects[cat_idx].center().y,
+        )
+        assert panel.hover_bridge_screen.contains(mid_gap)
+    }
+
+    let snap_right = snap_bar_position((1200i32, 12i32), (146.0f32, 866.0f32), monitors)
+    assert snap_right.inferred_edge == DockEdge.Right
+
+    let vbar_r = sample_bar(DockEdge.Right, 6u64, 8u64)
+    vbar_r.orientation = BarOrientation.Vertical
+    vbar_r.dock_edge = snap_right.inferred_edge
+    vbar_r.position = .Some((1200i32, 12i32))
+    let dock_r = compute_dock_layout(vbar_r, mon, 0.0f32, .None)
+    let dock_pill_r = dock_r.container_screen_rect(mon.dpi_scale())
+    let panel_r = compute_panel_layout(vbar_r.categories[0], dock_r, 0u64, vbar_r.dock_edge, mon, 0.0f32)
+    let panel_pill_r = panel_r.container_screen_rect(mon.dpi_scale())
+    assert !rects_overlap(dock_pill_r, panel_pill_r)
+    assert panel_pill_r.right() <= dock_pill_r.x
+
+    let snap_h_top_left = snap_bar_position((12i32, 12i32), (600.0f32, 160.0f32), monitors)
+    assert snap_h_top_left.inferred_edge == DockEdge.Top
+    let snap_h_bot_left = snap_bar_position((12i32, 860i32), (600.0f32, 160.0f32), monitors)
+    assert snap_h_bot_left.inferred_edge == DockEdge.Bottom
+
+    let legacy_panel = compute_panel_layout(vbar.categories[0], dock, 0u64, DockEdge.Top, mon, 0.0f32)
+    let legacy_pill = legacy_panel.container_screen_rect(mon.dpi_scale())
+    assert !rects_overlap(dock_pill, legacy_pill)
+}
+
+test "degenerate zero by zero monitor and nan scroll never panic" {
+    let zero_mon = MonitorInfo {
+        name: "\\\\.\\DISPLAY_ZERO",
+        bounds: ScreenRect.new(0i32, 0i32, 0i32, 0i32),
+        work_area: ScreenRect.new(0i32, 0i32, 0i32, 0i32),
+        dpi: 0u32,
+        is_primary: true,
+    }
+    let one_by_one_mon = MonitorInfo {
+        name: "\\\\.\\DISPLAY_1X1",
+        bounds: ScreenRect.new(0i32, 0i32, 1i32, 1i32),
+        work_area: ScreenRect.new(0i32, 0i32, 1i32, 1i32),
+        dpi: 96u32,
+        is_primary: false,
+    }
+    let mons = [zero_mon, one_by_one_mon]
+
+    for mon in mons {
+        let snap_v = snap_bar_position((std.i32.MIN, std.i32.MAX), (146.0f32, 866.0f32), [mon.clone()])
+        assert snap_v.inferred_edge is .Left | .Right
+
+        let snap_nan = snap_bar_position((0i32, 0i32), (std.f32.NAN, std.f32.INFINITY), [mon.clone()])
+        assert snap_nan.inferred_edge is .Top | .Bottom
+
+        let bar = sample_bar(DockEdge.Top, 6u64, 12u64)
+        let dock = compute_dock_layout(bar, mon, std.f32.NAN, .None)
+        assert std.f32.is_finite(dock.tile_scroll_offset)
+        assert dock.screen_rect.width() >= 1i32 && dock.screen_rect.height() >= 1i32
+
+        let ui = UiState.default()
+        ui.scroll_offset = std.f32.NAN
+        let cat_panel = compute_panel_layout_for_state(bar.categories[0], dock, 0u64, DockEdge.Top, mon, ui)
+        for r in cat_panel.item_rects {
+            assert std.f32.is_finite(r.y)
+        }
+        let _ = cat_panel.scrollbar_thumb_rect(std.f32.NAN)
+        assert std.f32.is_finite(scroll_to_item(cat_panel, 10u64, std.f32.NAN))
+
+        let exp = ExplorerState.new(0u64, 0u64, "C:\\Demo", [])
+        exp.scroll_offset = std.f32.INFINITY
+        ui.explorer = .Some(exp)
+        let exp_panel = compute_panel_layout_for_state(bar.categories[0], dock, 0u64, DockEdge.Top, mon, ui)
+        assert exp_panel.screen_rect.width() >= 1i32 && exp_panel.screen_rect.height() >= 1i32
+
+        let viewer = MediaViewerState {
+            origin: MediaViewerOrigin.Category { bar_idx: 0u64, category_idx: 0u64 },
+            playlist: [],
+            current_idx: 0u64,
+            muted: true,
+            paused: false,
+        }
+        ui.media_viewer = .Some(viewer)
+        let mv_panel = compute_panel_layout_for_state(bar.categories[0], dock, 0u64, DockEdge.Top, mon, ui)
+        assert mv_panel.screen_rect.width() >= 1i32 && mv_panel.screen_rect.height() >= 1i32
+
+        let preview = compute_preview_layout(
+            Rect.new(std.f32.NAN, std.f32.INFINITY, -5.0f32, std.f32.NEG_INFINITY),
+            ScreenRect.new(0i32, 0i32, 0i32, 0i32),
+            (0u32, 0u32),
+            mon,
+        )
+        assert preview.window_width >= 1u32 && preview.window_height >= 1u32
+    }
+
+    let bad_bridge = hover_bridge_rect(
+        Rect.new(std.f32.NAN, 0.0f32, 10.0f32, 10.0f32),
+        Rect.new(0.0f32, std.f32.INFINITY, 10.0f32, 10.0f32),
+    )
+    assert std.f32.is_finite(bad_bridge.x) && std.f32.is_finite(bad_bridge.w)
+}
+
+test "dock drop tile panel drop index hover zone and dock reorder index" {
+    let mon = MonitorInfo.fallback_primary()
+    let bar = sample_bar(DockEdge.Top, 6u64, 8u64)
+    let dock = compute_dock_layout(bar, mon, 0.0f32, .None)
+    let panel = compute_panel_layout(bar.categories[2], dock, 2u64, DockEdge.Top, mon, 0.0f32)
+
+    assert dock_drop_tile_at_screen(dock, dock.tile_screen_rects[3].center()) == .Some(3u64)
+    assert dock_drop_tile_at_screen(dock, Point.new(5.0f32, 5.0f32)) == .None
+
+    assert panel_drop_index(panel, panel.item_rects[5].center()) == .Some(5u64)
+    assert panel_drop_index(panel, Point.new(0.0f32, 0.0f32)) == .None
+
+    assert dock_reorder_index(dock, dock.tile_rects[4].center(), DockEdge.Top) == .Some(4u64)
+    assert is_cursor_in_hover_zone(dock.tile_screen_rects[2].center(), dock, panel, 2u64)
+    assert is_cursor_in_hover_zone(panel.screen_rect.to_rect().center(), dock, panel, 2u64)
+    assert !is_cursor_in_hover_zone(Point.new(5.0f32, 950.0f32), dock, panel, 2u64)
+}
