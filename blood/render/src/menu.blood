@@ -1,0 +1,1670 @@
+namespace tiledock_render
+
+pub const MENU_SHADOW_PAD: f32 = 14.0
+pub const MENU_CARD_RADIUS: f32 = 14.0
+pub const MENU_PAD_Y: f32 = 6.0
+pub const MENU_PAD_X: f32 = 6.0
+pub const MENU_ROW_HEIGHT: f32 = 32.0
+pub const MENU_SEPARATOR_HEIGHT: f32 = 11.0
+pub const MENU_MIN_WIDTH: f32 = 188.0
+pub const MENU_MAX_WIDTH: f32 = 344.0
+pub const MENU_FONT_SIZE: f32 = 13.0
+pub const MENU_SHORTCUT_FONT_SIZE: f32 = 11.5
+pub const MENU_WORK_AREA_MARGIN: f32 = 10.0
+pub const MENU_SCROLLBAR_W: f32 = 4.0
+
+pub const MENU_CARD_BG: Color = Color { r: 22, g: 25, b: 34, a: 245 }
+pub const MENU_CARD_TOP_SHEEN: Color = Color { r: 255, g: 255, b: 255, a: 16 }
+pub const MENU_CARD_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 42 }
+pub const MENU_SEPARATOR_COLOR: Color = Color { r: 255, g: 255, b: 255, a: 24 }
+pub const MENU_HOVER_PILL_BG: Color = Color { r: 99, g: 179, b: 255, a: 48 }
+pub const MENU_HOVER_PILL_BORDER: Color = Color { r: 99, g: 179, b: 255, a: 112 }
+pub const MENU_SUBMENU_OPEN_BG: Color = Color { r: 99, g: 179, b: 255, a: 32 }
+pub const MENU_DANGER_TEXT: Color = Color { r: 255, g: 152, b: 152, a: 255 }
+pub const MENU_DANGER_TEXT_HOVER: Color = Color { r: 255, g: 212, b: 212, a: 255 }
+pub const MENU_DANGER_HOVER_BG: Color = Color { r: 235, g: 87, b: 87, a: 58 }
+pub const MENU_DANGER_HOVER_BORDER: Color = Color { r: 235, g: 102, b: 102, a: 148 }
+pub const MENU_DISABLED_TEXT: Color = Color { r: 132, g: 140, b: 158, a: 170 }
+pub const MENU_CHEVRON_COLOR: Color = Color { r: 176, g: 184, b: 202, a: 220 }
+
+pub const DIALOG_SHADOW_PAD: f32 = 18.0
+pub const DIALOG_CARD_W: f32 = 384.0
+pub const DIALOG_CARD_H: f32 = 186.0
+pub const DIALOG_CARD_RADIUS: f32 = 18.0
+pub const DIALOG_INPUT_BG: Color = Color { r: 11, g: 13, b: 20, a: 236 }
+pub const DIALOG_INPUT_BORDER_FOCUS: Color = Color { r: 99, g: 179, b: 255, a: 226 }
+pub const DIALOG_INPUT_FOCUS_GLOW: Color = Color { r: 99, g: 179, b: 255, a: 38 }
+pub const DIALOG_SELECTION_BG: Color = Color { r: 99, g: 179, b: 255, a: 96 }
+pub const BTN_CANCEL_BG: Color = Color { r: 255, g: 255, b: 255, a: 20 }
+pub const BTN_CANCEL_HOVER_BG: Color = Color { r: 255, g: 255, b: 255, a: 38 }
+pub const BTN_CANCEL_BORDER: Color = Color { r: 255, g: 255, b: 255, a: 40 }
+pub const BTN_CONFIRM_BG: Color = Color { r: 99, g: 179, b: 255, a: 224 }
+pub const BTN_CONFIRM_HOVER_BG: Color = Color { r: 122, g: 194, b: 255, a: 248 }
+pub const BTN_CONFIRM_DISABLED_BG: Color = Color { r: 99, g: 179, b: 255, a: 72 }
+pub const BTN_CONFIRM_TEXT: Color = Color { r: 12, g: 16, b: 24, a: 255 }
+pub const BTN_CONFIRM_TEXT_DISABLED: Color = Color { r: 180, g: 196, b: 216, a: 155 }
+
+pub const CMD_NEW_CATEGORY: u32 = 1009
+pub const CMD_TOGGLE_HIDE_ICONS: u32 = 1010
+pub const CMD_TOGGLE_EDIT_MODE: u32 = 1011
+pub const CMD_RELOAD_CONFIG: u32 = 1012
+pub const CMD_OPEN_CONFIG: u32 = 1013
+pub const CMD_OPEN_CONFIG_FOLDER: u32 = 1014
+pub const CMD_TOGGLE_AUTOSTART: u32 = 1015
+pub const CMD_EXIT: u32 = 1099
+pub const CMD_ADD_BAR_MON_BASE: u32 = 1200
+
+pub const CTX_BAR_TOGGLE_LOCK: u32 = 1501
+pub const CTX_BAR_ORIENT_H: u32 = 1502
+pub const CTX_BAR_ORIENT_V: u32 = 1503
+pub const CTX_BAR_NEW_CATEGORY: u32 = 1504
+pub const CTX_BAR_TOGGLE_HIDE_ICONS: u32 = 1505
+pub const CTX_BAR_TOGGLE_EDIT_MODE: u32 = 1506
+pub const CTX_BAR_DELETE: u32 = 1507
+pub const CTX_BAR_ADD_MON_BASE: u32 = 1550
+
+pub const CTX_TILE_OPEN: u32 = 1601
+pub const CTX_TILE_MOVE_LEFT: u32 = 1602
+pub const CTX_TILE_MOVE_RIGHT: u32 = 1603
+pub const CTX_TILE_NEW_CATEGORY: u32 = 1604
+pub const CTX_TILE_RENAME_CATEGORY: u32 = 1605
+pub const CTX_TILE_DELETE_CATEGORY: u32 = 1606
+pub const CTX_TILE_EDIT_MODE: u32 = 1607
+pub const CTX_TILE_OPEN_CONFIG: u32 = 1608
+
+pub const CTX_ITEM_OPEN: u32 = 1701
+pub const CTX_ITEM_REVEAL: u32 = 1702
+pub const CTX_ITEM_MOVE_EARLIER: u32 = 1703
+pub const CTX_ITEM_MOVE_LATER: u32 = 1704
+pub const CTX_ITEM_REMOVE: u32 = 1705
+pub const CTX_ITEM_MOVE_CAT_BASE: u32 = 1750
+
+pub struct ModalGuardState {
+    pub active: bool = false,
+}
+
+pub fn ModalGuardState.new() -> ModalGuardState {
+    ModalGuardState { active: false }
+}
+
+pub fn ModalGuardState.try_acquire(mut guard: ModalGuardState) -> bool {
+    if guard.active {
+        return false
+    }
+    guard.active = true
+    true
+}
+
+pub fn ModalGuardState.release(mut guard: ModalGuardState) {
+    guard.active = false
+}
+
+pub fn ModalGuardState.is_active(guard: ModalGuardState) -> bool {
+    guard.active
+}
+
+pub struct PopupMenuLayout {
+    pub dpi_scale: f32,
+    pub win_w_logical: f32,
+    pub win_h_logical: f32,
+    pub card_rect: Rect,
+    pub viewport_rect: Rect,
+    pub row_rects: Vec<Rect>,
+    pub content_h: f32,
+    pub max_scroll: f32,
+    pub has_check_gutter: bool,
+    pub win_screen_x: i32,
+    pub win_screen_y: i32,
+    pub card_screen_rect: ScreenRect,
+}
+
+priv struct MeasuredMenuCard {
+    card_w: f32,
+    card_h: f32,
+    viewport_h: f32,
+    content_h: f32,
+    max_scroll: f32,
+    row_rects: Vec<Rect>,
+    has_check_gutter: bool,
+}
+
+priv fn measure_menu_card(
+    theme: Theme,
+    items: [MenuEntry],
+    monitor: MonitorInfo,
+) -> MeasuredMenuCard {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let has_check_gutter = for i in 0u64..items.len() {
+        if items[i] is .Action { checked: true, .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    let left_pad = if has_check_gutter { 30.0f32 } else { 14.0f32 }
+    let max_row_w = MENU_MIN_WIDTH
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Action { label, shortcut, .. } => {
+                let lw = theme.measure_text(label, MENU_FONT_SIZE, false)
+                let sw = match shortcut {
+                    .Some(s) => 18.0 + theme.measure_text(s, MENU_SHORTCUT_FONT_SIZE, false),
+                    .None => 0.0,
+                }
+                let total = MENU_PAD_X * 2.0 + left_pad + lw + sw + 16.0
+                if total > max_row_w {
+                    max_row_w = total
+                }
+            }
+            .Submenu { label, .. } => {
+                let lw = theme.measure_text(label, MENU_FONT_SIZE, false)
+                let total = MENU_PAD_X * 2.0 + left_pad + lw + 30.0
+                if total > max_row_w {
+                    max_row_w = total
+                }
+            }
+            .Separator => {}
+        }
+    }
+
+    let wa_logical_w = std.f32.max(monitor.work_area.width().to_f32() / scale, 200.0)
+    let wa_logical_h = std.f32.max(monitor.work_area.height().to_f32() / scale, 160.0)
+    let max_allowed_w = std.f32.max(std.f32.min(wa_logical_w - MENU_WORK_AREA_MARGIN * 2.0, MENU_MAX_WIDTH), 140.0)
+    let card_w = clamp_f32(max_row_w, std.f32.min(MENU_MIN_WIDTH, max_allowed_w), max_allowed_w)
+
+    let row_rects = Vec.with_capacity<Rect>(items.len())
+    let y = 0.0f32
+    let inner_w = std.f32.max(card_w - MENU_PAD_X * 2.0, 40.0)
+    for i in 0u64..items.len() {
+        let h = match items[i] {
+            .Separator => MENU_SEPARATOR_HEIGHT,
+            .Action { .. } | .Submenu { .. } => MENU_ROW_HEIGHT,
+        }
+        row_rects.push(Rect.new(0.0, y, inner_w, h))
+        y = y + h
+    }
+
+    let content_h = y
+    let max_card_h = std.f32.max(wa_logical_h - MENU_WORK_AREA_MARGIN * 2.0, 64.0)
+    let card_h = std.f32.min(content_h + MENU_PAD_Y * 2.0, max_card_h)
+    let viewport_h = std.f32.max(card_h - MENU_PAD_Y * 2.0, 1.0)
+    let max_scroll = std.f32.max(content_h - viewport_h, 0.0)
+
+    MeasuredMenuCard {
+        card_w,
+        card_h,
+        viewport_h,
+        content_h,
+        max_scroll,
+        row_rects,
+        has_check_gutter,
+    }
+}
+
+priv fn clamp_card_to_work_area(
+    card_x: i32,
+    card_y: i32,
+    card_w_px: i32,
+    card_h_px: i32,
+    wa: ScreenRect,
+    margin_px: i32,
+) -> (i32, i32) {
+    let min_x = wa.left + margin_px
+    let max_x = if wa.right - margin_px - card_w_px < min_x { min_x } else { wa.right - margin_px - card_w_px }
+    let min_y = wa.top + margin_px
+    let max_y = if wa.bottom - margin_px - card_h_px < min_y { min_y } else { wa.bottom - margin_px - card_h_px }
+    (clamp_i32(card_x, min_x, max_x), clamp_i32(card_y, min_y, max_y))
+}
+
+priv fn build_menu_layout(
+    move m: MeasuredMenuCard,
+    scale: f32,
+    card_x_px: i32,
+    card_y_px: i32,
+    card_w_px: i32,
+    card_h_px: i32,
+) -> PopupMenuLayout {
+    let shadow_px = round_i32(MENU_SHADOW_PAD * scale)
+    let win_w_logical = m.card_w + MENU_SHADOW_PAD * 2.0
+    let win_h_logical = m.card_h + MENU_SHADOW_PAD * 2.0
+    let card_rect = Rect.new(MENU_SHADOW_PAD, MENU_SHADOW_PAD, m.card_w, m.card_h)
+    let viewport_rect = Rect.new(
+        card_rect.x + MENU_PAD_X,
+        card_rect.y + MENU_PAD_Y,
+        std.f32.max(m.card_w - MENU_PAD_X * 2.0, 1.0),
+        m.viewport_h,
+    )
+
+    PopupMenuLayout {
+        dpi_scale: scale,
+        win_w_logical,
+        win_h_logical,
+        card_rect,
+        viewport_rect,
+        row_rects: m.row_rects,
+        content_h: m.content_h,
+        max_scroll: m.max_scroll,
+        has_check_gutter: m.has_check_gutter,
+        win_screen_x: card_x_px - shadow_px,
+        win_screen_y: card_y_px - shadow_px,
+        card_screen_rect: ScreenRect.new(card_x_px, card_y_px, card_x_px + card_w_px, card_y_px + card_h_px),
+    }
+}
+
+pub fn PopupMenuLayout.compute_root(
+    theme: Theme,
+    items: [MenuEntry],
+    anchor_x: i32,
+    anchor_y: i32,
+    monitor: MonitorInfo,
+) -> PopupMenuLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let metrics = measure_menu_card(theme, items, monitor)
+    let card_w_px = round_i32(metrics.card_w * scale)
+    let card_h_px = round_i32(metrics.card_h * scale)
+    let margin_px = round_i32(MENU_WORK_AREA_MARGIN * scale)
+    let wa = monitor.work_area
+
+    let card_x = anchor_x
+    if card_x + card_w_px > wa.right - margin_px {
+        card_x = anchor_x - card_w_px
+    }
+    let card_y = anchor_y
+    if card_y + card_h_px > wa.bottom - margin_px {
+        card_y = anchor_y - card_h_px
+    }
+    let (clamped_x, clamped_y) = clamp_card_to_work_area(card_x, card_y, card_w_px, card_h_px, wa, margin_px)
+    build_menu_layout(move metrics, scale, clamped_x, clamped_y, card_w_px, card_h_px)
+}
+
+pub fn PopupMenuLayout.compute_submenu(
+    theme: Theme,
+    items: [MenuEntry],
+    parent_card: ScreenRect,
+    row_top_screen_y: i32,
+    monitor: MonitorInfo,
+) -> PopupMenuLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let metrics = measure_menu_card(theme, items, monitor)
+    let card_w_px = round_i32(metrics.card_w * scale)
+    let card_h_px = round_i32(metrics.card_h * scale)
+    let margin_px = round_i32(MENU_WORK_AREA_MARGIN * scale)
+    let overlap_px = round_i32(4.0 * scale)
+    let pad_y_px = round_i32(MENU_PAD_Y * scale)
+    let wa = monitor.work_area
+
+    let right_x = parent_card.right - overlap_px
+    let left_x = parent_card.left - card_w_px + overlap_px
+    let card_x = if right_x + card_w_px <= wa.right - margin_px {
+        right_x
+    } else if left_x >= wa.left + margin_px {
+        left_x
+    } else {
+        right_x
+    }
+
+    let card_y = row_top_screen_y - pad_y_px
+    if card_y + card_h_px > wa.bottom - margin_px {
+        card_y = wa.bottom - margin_px - card_h_px
+    }
+    let (clamped_x, clamped_y) = clamp_card_to_work_area(card_x, card_y, card_w_px, card_h_px, wa, margin_px)
+    build_menu_layout(move metrics, scale, clamped_x, clamped_y, card_w_px, card_h_px)
+}
+
+pub fn PopupMenuLayout.hit_test_row(
+    layout: PopupMenuLayout,
+    pt_logical: Point,
+    scroll_offset: f32,
+) -> Option<u64> {
+    if !layout.viewport_rect.contains(pt_logical) {
+        return .None
+    }
+    let content_y = pt_logical.y - layout.viewport_rect.y + scroll_offset
+    for idx in 0u64..layout.row_rects.len() {
+        let row = layout.row_rects[idx]
+        if content_y >= row.y && content_y < row.bottom() {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+pub fn PopupMenuLayout.row_screen_top(
+    layout: PopupMenuLayout,
+    idx: u64,
+    scroll_offset: f32,
+) -> i32 {
+    let row_y = if idx < layout.row_rects.len() { layout.row_rects[idx].y } else { 0.0 }
+    let logical_y = layout.viewport_rect.y + row_y - scroll_offset
+    layout.win_screen_y + round_i32(logical_y * layout.dpi_scale)
+}
+
+pub fn render_popup_menu_surface(
+    theme: Theme,
+    items: [MenuEntry],
+    layout: PopupMenuLayout,
+    hovered_idx: Option<u64>,
+    open_submenu_idx: Option<u64>,
+    scroll_offset: f32,
+) -> BgraSurface {
+    let scale = sanitize_dpi_scale(layout.dpi_scale)
+    let w = safe_surface_dim(layout.win_w_logical, scale)
+    let h = safe_surface_dim(layout.win_h_logical, scale)
+    let canvas = Canvas.new(w, h)
+
+    let card_px = scale_rect(layout.card_rect, scale)
+    let radius = MENU_CARD_RADIUS * scale
+
+    draw_soft_shadow(mut canvas, card_px, radius, scale)
+    draw_frosted_glass_card(mut canvas, card_px, radius, MENU_CARD_BG, MENU_CARD_TOP_SHEEN, MENU_CARD_BORDER, scale)
+
+    let vp_px = scale_rect(layout.viewport_rect, scale)
+    let vp_clip: Option<Rect> = .Some(vp_px)
+    let has_scrollbar = layout.max_scroll > 0.5
+    let content_right_inset = if has_scrollbar { (MENU_SCROLLBAR_W + 6.0) * scale } else { 0.0 }
+    let left_text_inset = if layout.has_check_gutter { 30.0 * scale } else { 12.0 * scale }
+
+    let font_sz = MENU_FONT_SIZE * scale
+    let shortcut_sz = MENU_SHORTCUT_FONT_SIZE * scale
+    let line_h = theme.line_height(font_sz, false)
+    let shortcut_h = theme.line_height(shortcut_sz, false)
+
+    for idx in 0u64..items.len() {
+        if idx >= layout.row_rects.len() {
+            continue
+        }
+        let row_local = layout.row_rects[idx]
+        let row_y = layout.viewport_rect.y + row_local.y - scroll_offset
+        if row_y + row_local.h < layout.viewport_rect.y - 2.0
+            || row_y > layout.viewport_rect.bottom() + 2.0
+        {
+            continue
+        }
+        let row_px = Rect.new(vp_px.x, row_y * scale, std.f32.max(vp_px.w - content_right_inset, 20.0), row_local.h * scale)
+
+        match items[idx] {
+            .Separator => {
+                let sy = round_f32(row_px.y + row_px.h * 0.5)
+                let line = Rect.new(row_px.x + 8.0 * scale, sy, std.f32.max(row_px.w - 16.0 * scale, 4.0), std.f32.max(1.0 * scale, 1.0))
+                fill_rounded_rect(mut canvas, line, 0.5 * scale, MENU_SEPARATOR_COLOR, vp_clip)
+            }
+            .Action { label, checked, enabled, danger, shortcut, .. } => {
+                let is_hovered = enabled && hovered_idx == Option.Some(idx)
+                if is_hovered {
+                    let pill = Rect.new(row_px.x, row_px.y + 1.0 * scale, row_px.w, std.f32.max(row_px.h - 2.0 * scale, 4.0))
+                    let bg = if danger { MENU_DANGER_HOVER_BG } else { MENU_HOVER_PILL_BG }
+                    let border = if danger { MENU_DANGER_HOVER_BORDER } else { MENU_HOVER_PILL_BORDER }
+                    fill_rounded_rect(mut canvas, pill, 8.0 * scale, bg, vp_clip)
+                    stroke_rounded_rect(mut canvas, pill, 8.0 * scale, 1.0 * scale, border, vp_clip)
+                }
+                if checked {
+                    let check_col = if enabled { theme.accent } else { MENU_DISABLED_TEXT }
+                    draw_checkmark(mut canvas, row_px.x + 14.0 * scale, row_px.y + row_px.h * 0.5, scale, check_col, vp_clip)
+                }
+                let shortcut_w = match shortcut {
+                    .Some(s) => theme.measure_text(s, shortcut_sz, false) + 14.0 * scale,
+                    .None => 0.0,
+                }
+                let text_x = row_px.x + left_text_inset
+                let max_lbl_w = std.f32.max(row_px.w - left_text_inset - shortcut_w - 10.0 * scale, 20.0)
+                let display_label = theme.truncate_single_line(label, max_lbl_w, font_sz, false)
+                let text_y = row_px.y + (row_px.h - line_h) * 0.5
+                let label_col = if !enabled {
+                    MENU_DISABLED_TEXT
+                } else if danger {
+                    if is_hovered { MENU_DANGER_TEXT_HOVER } else { MENU_DANGER_TEXT }
+                } else {
+                    theme.text_primary
+                }
+                draw_text_line(mut canvas, theme, display_label, text_x, text_y, font_sz, false, label_col, vp_clip)
+
+                if shortcut is .Some(sc) {
+                    let sc_w = theme.measure_text(sc, shortcut_sz, false)
+                    let sc_x = row_px.right() - 10.0 * scale - sc_w
+                    let sc_y = row_px.y + (row_px.h - shortcut_h) * 0.5
+                    let sc_col = if enabled { theme.text_muted } else { MENU_DISABLED_TEXT }
+                    draw_text_line(mut canvas, theme, sc, sc_x, sc_y, shortcut_sz, false, sc_col, vp_clip)
+                }
+            }
+            .Submenu { label, enabled, .. } => {
+                let is_hovered = enabled && hovered_idx == Option.Some(idx)
+                let is_open = enabled && open_submenu_idx == Option.Some(idx)
+                if is_hovered || is_open {
+                    let pill = Rect.new(row_px.x, row_px.y + 1.0 * scale, row_px.w, std.f32.max(row_px.h - 2.0 * scale, 4.0))
+                    let bg = if is_hovered { MENU_HOVER_PILL_BG } else { MENU_SUBMENU_OPEN_BG }
+                    fill_rounded_rect(mut canvas, pill, 8.0 * scale, bg, vp_clip)
+                    if is_hovered {
+                        stroke_rounded_rect(mut canvas, pill, 8.0 * scale, 1.0 * scale, MENU_HOVER_PILL_BORDER, vp_clip)
+                    }
+                }
+                let text_x = row_px.x + left_text_inset
+                let max_lbl_w = std.f32.max(row_px.w - left_text_inset - 26.0 * scale, 20.0)
+                let display_label = theme.truncate_single_line(label, max_lbl_w, font_sz, false)
+                let text_y = row_px.y + (row_px.h - line_h) * 0.5
+                let label_col = if enabled { theme.text_primary } else { MENU_DISABLED_TEXT }
+                draw_text_line(mut canvas, theme, display_label, text_x, text_y, font_sz, false, label_col, vp_clip)
+                let chev_col = if !enabled {
+                    MENU_DISABLED_TEXT
+                } else if is_hovered || is_open {
+                    theme.accent
+                } else {
+                    MENU_CHEVRON_COLOR
+                }
+                draw_right_chevron(mut canvas, row_px.right() - 12.0 * scale, row_px.y + row_px.h * 0.5, 4.0 * scale, scale, chev_col, vp_clip)
+            }
+        }
+    }
+
+    if has_scrollbar && layout.content_h > 0.0 {
+        let track_x = vp_px.right() - MENU_SCROLLBAR_W * scale - 1.0 * scale
+        let track = Rect.new(track_x, vp_px.y + 3.0 * scale, MENU_SCROLLBAR_W * scale, std.f32.max(vp_px.h - 6.0 * scale, 8.0))
+        fill_rounded_rect(mut canvas, track, track.w * 0.5, SCROLLBAR_TRACK, .None)
+        let ratio = clamp_f32(layout.viewport_rect.h / layout.content_h, 0.12, 1.0)
+        let thumb_h = std.f32.min(std.f32.max(track.h * ratio, 22.0 * scale), track.h)
+        let frac = clamp_f32(scroll_offset / layout.max_scroll, 0.0, 1.0)
+        let thumb = Rect.new(track.x, track.y + (track.h - thumb_h) * frac, track.w, thumb_h)
+        fill_rounded_rect(mut canvas, thumb, thumb.w * 0.5, SCROLLBAR_THUMB, .None)
+    }
+
+    canvas.to_bgra()
+}
+
+pub fn is_entry_selectable(entry: MenuEntry) -> bool {
+    match entry {
+        .Action { enabled, .. } => enabled,
+        .Submenu { enabled, .. } => enabled,
+        .Separator => false,
+    }
+}
+
+pub fn first_enabled_index(items: [MenuEntry]) -> Option<u64> {
+    for i in 0u64..items.len() {
+        if is_entry_selectable(items[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn step_enabled_index(items: [MenuEntry], current: Option<u64>, delta: i64) -> Option<u64> {
+    let n = items.len().to_i64()
+    if n == 0 {
+        return .None
+    }
+    let start = match current {
+        .Some(idx) => idx.to_i64(),
+        .None => if delta >= 0 { -1i64 } else { n },
+    }
+    for step in 1i64..=n {
+        let raw = start + delta * step
+        let rem = ((raw % n) + n) % n
+        let idx = rem.to_u64()
+        if is_entry_selectable(items[idx]) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum MenuKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Space,
+    Escape,
+}
+
+@derive(Copy, Eq)
+pub enum PopupAction {
+    None,
+    Dismissed,
+    Selected(u32),
+    OpenedSubmenu { parent_level: u64, row_idx: u64, select_first: bool },
+    ClosedLevelsAfter { keep_level: u64 },
+}
+
+pub struct MenuLevel {
+    pub items: Vec<MenuEntry>,
+    pub layout: PopupMenuLayout,
+    pub hovered_idx: Option<u64> = .None,
+    pub open_submenu_idx: Option<u64> = .None,
+    pub pressed_idx: Option<u64> = .None,
+    pub scroll_offset: f32 = 0.0,
+}
+
+pub fn MenuLevel.ensure_row_visible(mut lvl: MenuLevel, idx: u64) {
+    if lvl.layout.max_scroll <= 0.0 || idx >= lvl.layout.row_rects.len() {
+        return
+    }
+    let row = lvl.layout.row_rects[idx]
+    if row.y < lvl.scroll_offset {
+        lvl.scroll_offset = clamp_f32(row.y, 0.0, lvl.layout.max_scroll)
+    } else if row.bottom() > lvl.scroll_offset + lvl.layout.viewport_rect.h {
+        lvl.scroll_offset = clamp_f32(row.bottom() - lvl.layout.viewport_rect.h, 0.0, lvl.layout.max_scroll)
+    }
+}
+
+pub struct PopupMenuSession {
+    pub theme: Theme,
+    pub monitor: MonitorInfo,
+    pub levels: Vec<MenuLevel>,
+    pub active_level: u64 = 0,
+    pub saw_button_down: bool = false,
+    pub done: bool = false,
+    pub result: Option<u32> = .None,
+}
+
+pub fn PopupMenuSession.open_root(
+    theme: Theme,
+    monitor: MonitorInfo,
+    anchor_x: i32,
+    anchor_y: i32,
+    move items: Vec<MenuEntry>,
+) -> PopupMenuSession {
+    let layout = PopupMenuLayout.compute_root(theme, items.view_of(), anchor_x, anchor_y, monitor)
+    let levels = Vec.new<MenuLevel>()
+    levels.push(MenuLevel {
+        items: move items,
+        layout,
+        hovered_idx: .None,
+        open_submenu_idx: .None,
+        pressed_idx: .None,
+        scroll_offset: 0.0,
+    })
+    PopupMenuSession {
+        theme,
+        monitor: monitor.clone(),
+        levels,
+        active_level: 0,
+        saw_button_down: false,
+        done: false,
+        result: .None,
+    }
+}
+
+pub fn PopupMenuSession.resolve_card_target(
+    session: PopupMenuSession,
+    level_idx: u64,
+    client_x: i32,
+    client_y: i32,
+) -> Option<(u64, Point)> {
+    if level_idx >= session.levels.len() {
+        return .None
+    }
+    let sx = session.levels[level_idx].layout.win_screen_x + client_x
+    let sy = session.levels[level_idx].layout.win_screen_y + client_y
+
+    if session.levels[level_idx].layout.card_screen_rect.contains(sx, sy) {
+        let scale = sanitize_dpi_scale(session.levels[level_idx].layout.dpi_scale)
+        return .Some((level_idx, Point.new(client_x.to_f32() / scale, client_y.to_f32() / scale)))
+    }
+
+    let n = session.levels.len()
+    loop (rem: u64 = n) {
+        if rem == 0 {
+            break .None
+        }
+        let idx = rem - 1
+        if session.levels[idx].layout.card_screen_rect.contains(sx, sy) {
+            let scale = sanitize_dpi_scale(session.levels[idx].layout.dpi_scale)
+            let rel_x = sx - session.levels[idx].layout.win_screen_x
+            let rel_y = sy - session.levels[idx].layout.win_screen_y
+            break .Some((idx, Point.new(rel_x.to_f32() / scale, rel_y.to_f32() / scale)))
+        }
+        continue(idx)
+    }
+}
+
+pub fn PopupMenuSession.close_levels_after(mut session: PopupMenuSession, keep_level: u64) {
+    if session.levels.len() > keep_level + 1 {
+        session.levels.truncate(keep_level + 1)
+    }
+    if keep_level < session.levels.len() {
+        session.levels[keep_level].open_submenu_idx = .None
+    }
+    if session.active_level > keep_level {
+        session.active_level = keep_level
+    }
+}
+
+pub fn PopupMenuSession.open_submenu(
+    mut session: PopupMenuSession,
+    parent_level: u64,
+    row_idx: u64,
+    select_first: bool,
+) -> bool {
+    if session.done || parent_level >= session.levels.len() {
+        return false
+    }
+    if session.levels[parent_level].open_submenu_idx == Option.Some(row_idx)
+        && session.levels.len() > parent_level + 1
+    {
+        if select_first {
+            session.active_level = parent_level + 1
+            if session.levels[parent_level + 1].hovered_idx.is_none() {
+                let first = first_enabled_index(session.levels[parent_level + 1].items.view_of())
+                session.levels[parent_level + 1].hovered_idx = first
+            }
+        }
+        return true
+    }
+
+    session.close_levels_after(parent_level)
+    if row_idx >= session.levels[parent_level].items.len() {
+        return false
+    }
+    let sub_items_opt: Option<Vec<MenuEntry>> = match session.levels[parent_level].items[row_idx] {
+        .Submenu { enabled: true, items, .. } if !items.is_empty() => .Some(items.clone()),
+        _ => .None,
+    }
+    let .Some(sub_items) = sub_items_opt else {
+        return false
+    }
+
+    session.levels[parent_level].open_submenu_idx = .Some(row_idx)
+    let parent_card = session.levels[parent_level].layout.card_screen_rect
+    let row_y = session.levels[parent_level].layout.row_screen_top(row_idx, session.levels[parent_level].scroll_offset)
+    let sub_layout = PopupMenuLayout.compute_submenu(session.theme, sub_items.view_of(), parent_card, row_y, session.monitor)
+    let init_hover: Option<u64> = if select_first {
+        first_enabled_index(sub_items.view_of())
+    } else {
+        .None
+    }
+    session.levels.push(MenuLevel {
+        items: sub_items,
+        layout: sub_layout,
+        hovered_idx: init_hover,
+        open_submenu_idx: .None,
+        pressed_idx: .None,
+        scroll_offset: 0.0,
+    })
+    if select_first {
+        session.active_level = parent_level + 1
+    }
+    true
+}
+
+priv fn popup_finish(mut session: PopupMenuSession, result: Option<u32>) -> PopupAction {
+    if session.done {
+        return PopupAction.None
+    }
+    session.result = result
+    session.done = true
+    match result {
+        .Some(id) => PopupAction.Selected(id),
+        .None => PopupAction.Dismissed,
+    }
+}
+
+priv fn popup_activate_row(mut session: PopupMenuSession, level_idx: u64, row_idx: u64) -> PopupAction {
+    if level_idx >= session.levels.len() || row_idx >= session.levels[level_idx].items.len() {
+        return PopupAction.None
+    }
+    match session.levels[level_idx].items[row_idx] {
+        .Action { id, enabled: true, .. } => popup_finish(mut session, .Some(id)),
+        .Submenu { enabled: true, .. } => {
+            if session.open_submenu(level_idx, row_idx, true) {
+                PopupAction.OpenedSubmenu { parent_level: level_idx, row_idx, select_first: true }
+            } else {
+                PopupAction.None
+            }
+        }
+        _ => PopupAction.None,
+    }
+}
+
+pub fn PopupMenuSession.handle_mouse_move(
+    mut session: PopupMenuSession,
+    level_idx: u64,
+    client_x: i32,
+    client_y: i32,
+) -> PopupAction {
+    if session.done || level_idx >= session.levels.len() {
+        return PopupAction.None
+    }
+    let .Some((target_idx, pt)) = session.resolve_card_target(level_idx, client_x, client_y) else {
+        let desired = session.levels[level_idx].open_submenu_idx
+        session.levels[level_idx].hovered_idx = desired
+        return PopupAction.None
+    }
+    let raw_hit = session.levels[target_idx].layout.hit_test_row(pt, session.levels[target_idx].scroll_offset)
+    let hoverable: Option<u64> = match raw_hit {
+        .Some(i) if i < session.levels[target_idx].items.len() && is_entry_selectable(session.levels[target_idx].items[i]) => .Some(i),
+        _ => .None,
+    }
+    session.active_level = target_idx
+    session.levels[target_idx].hovered_idx = hoverable
+
+    if hoverable is .Some(row_idx) {
+        let is_sub = match session.levels[target_idx].items[row_idx] {
+            .Submenu { enabled: true, .. } => true,
+            _ => false,
+        }
+        if is_sub {
+            if session.open_submenu(target_idx, row_idx, false) {
+                return PopupAction.OpenedSubmenu { parent_level: target_idx, row_idx, select_first: false }
+            }
+        } else if session.levels.len() > target_idx + 1 {
+            session.close_levels_after(target_idx)
+            return PopupAction.ClosedLevelsAfter { keep_level: target_idx }
+        }
+    }
+    PopupAction.None
+}
+
+pub fn PopupMenuSession.handle_mouse_leave(mut session: PopupMenuSession, level_idx: u64) {
+    if session.done || level_idx >= session.levels.len() {
+        return
+    }
+    session.levels[level_idx].hovered_idx = session.levels[level_idx].open_submenu_idx
+}
+
+pub fn PopupMenuSession.handle_mouse_down(
+    mut session: PopupMenuSession,
+    level_idx: u64,
+    client_x: i32,
+    client_y: i32,
+) -> PopupAction {
+    if session.done {
+        return PopupAction.None
+    }
+    let .Some((target_idx, pt)) = session.resolve_card_target(level_idx, client_x, client_y) else {
+        return popup_finish(mut session, .None)
+    }
+    session.saw_button_down = true
+    session.active_level = target_idx
+    let raw_hit = session.levels[target_idx].layout.hit_test_row(pt, session.levels[target_idx].scroll_offset)
+    let hit: Option<u64> = match raw_hit {
+        .Some(i) if i < session.levels[target_idx].items.len() && is_entry_selectable(session.levels[target_idx].items[i]) => .Some(i),
+        _ => .None,
+    }
+    session.levels[target_idx].pressed_idx = hit
+    session.levels[target_idx].hovered_idx = hit
+    if hit is .Some(row_idx) {
+        let is_sub = match session.levels[target_idx].items[row_idx] {
+            .Submenu { enabled: true, .. } => true,
+            _ => false,
+        }
+        if is_sub && session.open_submenu(target_idx, row_idx, false) {
+            return PopupAction.OpenedSubmenu { parent_level: target_idx, row_idx, select_first: false }
+        }
+    }
+    PopupAction.None
+}
+
+pub fn PopupMenuSession.handle_mouse_up(
+    mut session: PopupMenuSession,
+    level_idx: u64,
+    client_x: i32,
+    client_y: i32,
+) -> PopupAction {
+    if session.done {
+        return PopupAction.None
+    }
+    let had_down = session.saw_button_down
+    session.saw_button_down = false
+    for i in 0u64..session.levels.len() {
+        session.levels[i].pressed_idx = .None
+    }
+    if !had_down {
+        return PopupAction.None
+    }
+    let .Some((target_idx, pt)) = session.resolve_card_target(level_idx, client_x, client_y) else {
+        return PopupAction.None
+    }
+    let raw_hit = session.levels[target_idx].layout.hit_test_row(pt, session.levels[target_idx].scroll_offset)
+    match raw_hit {
+        .Some(row_idx) if row_idx < session.levels[target_idx].items.len() && is_entry_selectable(session.levels[target_idx].items[row_idx]) => {
+            popup_activate_row(mut session, target_idx, row_idx)
+        }
+        _ => PopupAction.None,
+    }
+}
+
+pub fn PopupMenuSession.handle_mouse_wheel(mut session: PopupMenuSession, delta: i32) {
+    if session.done || session.levels.is_empty() {
+        return
+    }
+    let idx = if session.active_level < session.levels.len() {
+        session.active_level
+    } else {
+        session.levels.len() - 1
+    }
+    let max_s = session.levels[idx].layout.max_scroll
+    if max_s > 0.0 {
+        let steps = -(delta.to_f32() / 120.0)
+        session.levels[idx].scroll_offset = clamp_f32(session.levels[idx].scroll_offset + steps * MENU_ROW_HEIGHT * 2.0, 0.0, max_s)
+    }
+}
+
+pub fn PopupMenuSession.handle_key_down(mut session: PopupMenuSession, key: MenuKey) -> PopupAction {
+    if session.done || session.levels.is_empty() {
+        return PopupAction.None
+    }
+    let lvl_idx = if session.active_level < session.levels.len() {
+        session.active_level
+    } else {
+        session.levels.len() - 1
+    }
+    match key {
+        .Escape => popup_finish(mut session, .None),
+        .Down => {
+            let next = step_enabled_index(session.levels[lvl_idx].items.view_of(), session.levels[lvl_idx].hovered_idx, 1)
+            if next is .Some(n_idx) {
+                session.levels[lvl_idx].hovered_idx = .Some(n_idx)
+                session.levels[lvl_idx].ensure_row_visible(n_idx)
+            }
+            if session.levels.len() > lvl_idx + 1 {
+                session.close_levels_after(lvl_idx)
+                PopupAction.ClosedLevelsAfter { keep_level: lvl_idx }
+            } else {
+                PopupAction.None
+            }
+        }
+        .Up => {
+            let prev = step_enabled_index(session.levels[lvl_idx].items.view_of(), session.levels[lvl_idx].hovered_idx, -1)
+            if prev is .Some(p_idx) {
+                session.levels[lvl_idx].hovered_idx = .Some(p_idx)
+                session.levels[lvl_idx].ensure_row_visible(p_idx)
+            }
+            if session.levels.len() > lvl_idx + 1 {
+                session.close_levels_after(lvl_idx)
+                PopupAction.ClosedLevelsAfter { keep_level: lvl_idx }
+            } else {
+                PopupAction.None
+            }
+        }
+        .Right => {
+            if session.levels[lvl_idx].hovered_idx is .Some(row_idx) {
+                let is_sub = row_idx < session.levels[lvl_idx].items.len() && match session.levels[lvl_idx].items[row_idx] {
+                    .Submenu { enabled: true, .. } => true,
+                    _ => false,
+                }
+                if is_sub && session.open_submenu(lvl_idx, row_idx, true) {
+                    return PopupAction.OpenedSubmenu { parent_level: lvl_idx, row_idx, select_first: true }
+                }
+            }
+            PopupAction.None
+        }
+        .Left => {
+            if lvl_idx > 0 {
+                session.close_levels_after(lvl_idx - 1)
+                PopupAction.ClosedLevelsAfter { keep_level: lvl_idx - 1 }
+            } else {
+                PopupAction.None
+            }
+        }
+        .Enter | .Space => {
+            match session.levels[lvl_idx].hovered_idx {
+                .Some(row_idx) => popup_activate_row(mut session, lvl_idx, row_idx),
+                .None => PopupAction.None,
+            }
+        }
+    }
+}
+
+pub fn PopupMenuSession.render_level(session: PopupMenuSession, level_idx: u64) -> Option<BgraSurface> {
+    if level_idx >= session.levels.len() {
+        return .None
+    }
+    let lvl = session.levels[level_idx]
+    .Some(render_popup_menu_surface(
+        session.theme,
+        lvl.items.view_of(),
+        lvl.layout,
+        lvl.hovered_idx,
+        lvl.open_submenu_idx,
+        lvl.scroll_offset,
+    ))
+}
+
+@derive(Eq)
+pub enum TrayCommand {
+    AddBarOnMonitor(str),
+    NewCategory,
+    ToggleHideCategorizedIcons,
+    ToggleEditMode,
+    ReloadConfig,
+    OpenConfig,
+    OpenConfigFolder,
+    ToggleAutostart,
+    Exit,
+}
+
+pub fn build_tray_menu_entries(
+    monitors: [MonitorInfo],
+    hide_categorized_icons: bool,
+    edit_mode: bool,
+    autostart: bool,
+) -> Vec<MenuEntry> {
+    let monitor_items = Vec.new<MenuEntry>()
+    for idx in 0u64..monitors.len() {
+        let mon = monitors[idx]
+        let role = if mon.is_primary { "Primary · " } else { "" }
+        let sname = mon.short_name()
+        let mw = mon.bounds.width()
+        let mh = mon.bounds.height()
+        let ml = mon.bounds.left
+        let mt = mon.bounds.top
+        let label = "${sname} (${role}${mw}×${mh} @ ${ml},${mt})"
+        monitor_items.push(MenuEntry.action(CMD_ADD_BAR_MON_BASE + idx.to_u32(), label))
+    }
+
+    let entries = Vec.new<MenuEntry>()
+    entries.push(MenuEntry.submenu("Add Bar on Monitor", move monitor_items, !monitors.is_empty()))
+    entries.push(MenuEntry.action(CMD_NEW_CATEGORY, "New Category..."))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.checked(CMD_TOGGLE_HIDE_ICONS, "Hide Categorized Icons", hide_categorized_icons))
+    entries.push(MenuEntry.checked(CMD_TOGGLE_EDIT_MODE, "Sort / Edit Mode", edit_mode))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.action(CMD_RELOAD_CONFIG, "Reload Config"))
+    entries.push(MenuEntry.action(CMD_OPEN_CONFIG, "Open Config File"))
+    entries.push(MenuEntry.action(CMD_OPEN_CONFIG_FOLDER, "Open Config Folder"))
+    entries.push(MenuEntry.checked(CMD_TOGGLE_AUTOSTART, "Start with Windows", autostart))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.danger(CMD_EXIT, "Exit", true))
+    entries
+}
+
+pub fn decode_tray_command(cmd_id: u32, monitors: [MonitorInfo]) -> Option<TrayCommand> {
+    if cmd_id >= CMD_ADD_BAR_MON_BASE {
+        let idx = (cmd_id - CMD_ADD_BAR_MON_BASE).to_u64()
+        if idx < monitors.len() {
+            return .Some(TrayCommand.AddBarOnMonitor(monitors[idx].name.clone()))
+        }
+        return .None
+    }
+    match cmd_id {
+        1009 => .Some(TrayCommand.NewCategory),
+        1010 => .Some(TrayCommand.ToggleHideCategorizedIcons),
+        1011 => .Some(TrayCommand.ToggleEditMode),
+        1012 => .Some(TrayCommand.ReloadConfig),
+        1013 => .Some(TrayCommand.OpenConfig),
+        1014 => .Some(TrayCommand.OpenConfigFolder),
+        1015 => .Some(TrayCommand.ToggleAutostart),
+        1099 => .Some(TrayCommand.Exit),
+        _ => .None,
+    }
+}
+
+pub fn build_bar_context_menu(
+    locked: bool,
+    orientation: BarOrientation,
+    monitors: [MonitorInfo],
+    hide_icons: bool,
+    edit_mode: bool,
+    can_delete: bool,
+) -> Vec<MenuEntry> {
+    let orient_items = Vec.new<MenuEntry>()
+    orient_items.push(MenuEntry.checked(CTX_BAR_ORIENT_H, "Horizontal", orientation.is_horizontal()))
+    orient_items.push(MenuEntry.checked(CTX_BAR_ORIENT_V, "Vertical", !orientation.is_horizontal()))
+
+    let mon_items = Vec.new<MenuEntry>()
+    for idx in 0u64..monitors.len() {
+        let mon = monitors[idx]
+        let sname = mon.short_name()
+        let mw = mon.bounds.width()
+        let mh = mon.bounds.height()
+        mon_items.push(MenuEntry.action(CTX_BAR_ADD_MON_BASE + idx.to_u32(), "${sname} (${mw}×${mh})"))
+    }
+
+    let entries = Vec.new<MenuEntry>()
+    entries.push(MenuEntry.action(CTX_BAR_TOGGLE_LOCK, if locked { "Unlock to Move Bar" } else { "Lock Bar Position" }))
+    entries.push(MenuEntry.submenu("Orientation", move orient_items, true))
+    entries.push(MenuEntry.submenu("Add Bar on Monitor", move mon_items, !monitors.is_empty()))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.action(CTX_BAR_NEW_CATEGORY, "New Category..."))
+    entries.push(MenuEntry.checked(CTX_BAR_TOGGLE_HIDE_ICONS, "Hide Categorized Icons", hide_icons))
+    entries.push(MenuEntry.checked(CTX_BAR_TOGGLE_EDIT_MODE, "Sort / Edit Mode", edit_mode))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.danger(CTX_BAR_DELETE, "Delete Bar", can_delete))
+    entries
+}
+
+pub fn build_tile_context_menu(tile_idx: u64, tile_count: u64, edit_mode: bool) -> Vec<MenuEntry> {
+    let entries = Vec.new<MenuEntry>()
+    entries.push(MenuEntry.action(CTX_TILE_OPEN, "Open"))
+    entries.push(MenuEntry.action_enabled(CTX_TILE_MOVE_LEFT, "Move Left", tile_idx > 0))
+    entries.push(MenuEntry.action_enabled(CTX_TILE_MOVE_RIGHT, "Move Right", tile_idx + 1 < tile_count))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.action(CTX_TILE_NEW_CATEGORY, "New Category..."))
+    entries.push(MenuEntry.action(CTX_TILE_RENAME_CATEGORY, "Rename Category..."))
+    entries.push(MenuEntry.danger(CTX_TILE_DELETE_CATEGORY, "Delete Category", true))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.checked(CTX_TILE_EDIT_MODE, "Sort / Edit Mode", edit_mode))
+    entries.push(MenuEntry.action(CTX_TILE_OPEN_CONFIG, "Open Config"))
+    entries
+}
+
+pub fn build_item_context_menu(
+    item_idx: u64,
+    item_count: u64,
+    move_targets: [str],
+) -> Vec<MenuEntry> {
+    let move_items = Vec.new<MenuEntry>()
+    for i in 0u64..move_targets.len() {
+        move_items.push(MenuEntry.action(CTX_ITEM_MOVE_CAT_BASE + i.to_u32(), move_targets[i]))
+    }
+    let entries = Vec.new<MenuEntry>()
+    entries.push(MenuEntry.action(CTX_ITEM_OPEN, "Open"))
+    entries.push(MenuEntry.action(CTX_ITEM_REVEAL, "Open File Location"))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.submenu("Move to Category", move_items, !move_targets.is_empty()))
+    entries.push(MenuEntry.action_enabled(CTX_ITEM_MOVE_EARLIER, "Move Earlier", item_idx > 0))
+    entries.push(MenuEntry.action_enabled(CTX_ITEM_MOVE_LATER, "Move Later", item_idx + 1 < item_count))
+    entries.push(MenuEntry.separator())
+    entries.push(MenuEntry.danger(CTX_ITEM_REMOVE, "Remove from Folder", true))
+    entries
+}
+
+priv fn is_control_scalar(cp: u32) -> bool {
+    cp < 32 || cp == 127
+}
+
+priv fn is_whitespace_scalar(cp: u32) -> bool {
+    cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+priv fn sanitize_single_line_scalars(s: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for cp in s.chars() {
+        let v: u32 = cp
+        if v == 13 || v == 10 || v == 9 {
+            out.push(32u32)
+        } else if !is_control_scalar(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn scalars_to_str(chars: [u32], start: u64, end: u64) -> str {
+    let out = ""
+    let hi = if end > chars.len() { chars.len() } else { end }
+    for i in start..hi {
+        out.push(std.text.from_scalar(chars[i]))
+    }
+    out
+}
+
+@derive(Eq)
+pub struct TextEditState {
+    pub chars: Vec<u32>,
+    pub cursor: u64,
+    pub anchor: u64,
+}
+
+pub fn TextEditState.new(initial: str) -> TextEditState {
+    let chars = sanitize_single_line_scalars(initial)
+    let len = chars.len()
+    TextEditState { chars, cursor: len, anchor: 0 }
+}
+
+pub fn TextEditState.text(st: TextEditState) -> str {
+    scalars_to_str(st.chars.view_of(), 0, st.chars.len())
+}
+
+pub fn TextEditState.char_len(st: TextEditState) -> u64 {
+    st.chars.len()
+}
+
+pub fn TextEditState.selection_range(st: TextEditState) -> Option<(u64, u64)> {
+    if st.cursor == st.anchor {
+        .None
+    } else if st.anchor < st.cursor {
+        .Some((st.anchor, st.cursor))
+    } else {
+        .Some((st.cursor, st.anchor))
+    }
+}
+
+pub fn TextEditState.selected_text(st: TextEditState) -> str {
+    match st.selection_range() {
+        .Some((s, e)) => scalars_to_str(st.chars.view_of(), s, e),
+        .None => "",
+    }
+}
+
+pub fn TextEditState.select_all(mut st: TextEditState) {
+    st.anchor = 0
+    st.cursor = st.chars.len()
+}
+
+pub fn TextEditState.set_cursor(mut st: TextEditState, char_idx: u64, extend_selection: bool) {
+    let clamped = if char_idx > st.chars.len() { st.chars.len() } else { char_idx }
+    st.cursor = clamped
+    if !extend_selection {
+        st.anchor = clamped
+    }
+}
+
+priv fn splice_scalars(mut st: TextEditState, start: u64, end: u64, inserted: [u32]) {
+    let next = Vec.with_capacity<u32>(st.chars.len() - (end - start) + inserted.len())
+    for i in 0u64..start {
+        next.push(st.chars[i])
+    }
+    for i in 0u64..inserted.len() {
+        next.push(inserted[i])
+    }
+    for i in end..st.chars.len() {
+        next.push(st.chars[i])
+    }
+    st.chars = next
+}
+
+pub fn TextEditState.delete_selection(mut st: TextEditState) -> bool {
+    let .Some((s, e)) = st.selection_range() else {
+        return false
+    }
+    let empty = Vec.new<u32>()
+    splice_scalars(mut st, s, e, empty.view_of())
+    st.cursor = s
+    st.anchor = s
+    true
+}
+
+pub fn TextEditState.insert_str(mut st: TextEditState, s: str) {
+    let clean = sanitize_single_line_scalars(s)
+    if clean.is_empty() {
+        return
+    }
+    let _ = st.delete_selection()
+    let pos = st.cursor
+    splice_scalars(mut st, pos, pos, clean.view_of())
+    st.cursor = pos + clean.len()
+    st.anchor = st.cursor
+}
+
+pub fn TextEditState.insert_char(mut st: TextEditState, cp: u32) {
+    if is_control_scalar(cp) {
+        return
+    }
+    let one = [cp]
+    let _ = st.delete_selection()
+    let pos = st.cursor
+    splice_scalars(mut st, pos, pos, one)
+    st.cursor = pos + 1
+    st.anchor = st.cursor
+}
+
+priv fn prev_word_boundary(chars: [u32], from: u64) -> u64 {
+    let i = if from > chars.len() { chars.len() } else { from }
+    while i > 0 && is_whitespace_scalar(chars[i - 1]) {
+        i = i - 1
+    }
+    while i > 0 && !is_whitespace_scalar(chars[i - 1]) {
+        i = i - 1
+    }
+    i
+}
+
+priv fn next_word_boundary(chars: [u32], from: u64) -> u64 {
+    let i = if from > chars.len() { chars.len() } else { from }
+    while i < chars.len() && !is_whitespace_scalar(chars[i]) {
+        i = i + 1
+    }
+    while i < chars.len() && is_whitespace_scalar(chars[i]) {
+        i = i + 1
+    }
+    i
+}
+
+pub fn TextEditState.backspace(mut st: TextEditState, word: bool) {
+    if st.delete_selection() {
+        return
+    }
+    if st.cursor == 0 {
+        return
+    }
+    let target = if word { prev_word_boundary(st.chars.view_of(), st.cursor) } else { st.cursor - 1 }
+    let empty = Vec.new<u32>()
+    splice_scalars(mut st, target, st.cursor, empty.view_of())
+    st.cursor = target
+    st.anchor = target
+}
+
+pub fn TextEditState.delete_forward(mut st: TextEditState, word: bool) {
+    if st.delete_selection() {
+        return
+    }
+    let len = st.chars.len()
+    if st.cursor >= len {
+        return
+    }
+    let target = if word { next_word_boundary(st.chars.view_of(), st.cursor) } else { st.cursor + 1 }
+    let empty = Vec.new<u32>()
+    splice_scalars(mut st, st.cursor, target, empty.view_of())
+    st.anchor = st.cursor
+}
+
+pub fn TextEditState.move_left(mut st: TextEditState, extend_selection: bool, word: bool) {
+    if !extend_selection {
+        if st.selection_range() is .Some((s, _)) {
+            st.cursor = s
+            st.anchor = s
+            return
+        }
+    }
+    let target = if word {
+        prev_word_boundary(st.chars.view_of(), st.cursor)
+    } else if st.cursor > 0 {
+        st.cursor - 1
+    } else {
+        0u64
+    }
+    st.set_cursor(target, extend_selection)
+}
+
+pub fn TextEditState.move_right(mut st: TextEditState, extend_selection: bool, word: bool) {
+    if !extend_selection {
+        if st.selection_range() is .Some((_, e)) {
+            st.cursor = e
+            st.anchor = e
+            return
+        }
+    }
+    let len = st.chars.len()
+    let target = if word {
+        next_word_boundary(st.chars.view_of(), st.cursor)
+    } else if st.cursor < len {
+        st.cursor + 1
+    } else {
+        len
+    }
+    st.set_cursor(target, extend_selection)
+}
+
+pub fn TextEditState.move_home(mut st: TextEditState, extend_selection: bool) {
+    st.set_cursor(0, extend_selection)
+}
+
+pub fn TextEditState.move_end(mut st: TextEditState, extend_selection: bool) {
+    let n = st.chars.len()
+    st.set_cursor(n, extend_selection)
+}
+
+pub fn TextEditState.copy_selection(st: TextEditState) -> Option<str> {
+    let sel = st.selected_text()
+    if sel.is_empty() { .None } else { .Some(sel) }
+}
+
+pub fn TextEditState.cut(mut st: TextEditState) -> Option<str> {
+    let .Some(sel) = st.copy_selection() else {
+        return .None
+    }
+    let _ = st.delete_selection()
+    .Some(sel)
+}
+
+pub fn TextEditState.confirmed_trimmed(st: TextEditState) -> Option<str> {
+    let t = st.text().trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+@derive(Copy, Eq)
+pub enum DialogButton {
+    None,
+    Input,
+    Cancel,
+    Confirm,
+}
+
+@derive(Copy, Eq)
+pub enum DialogKey {
+    Enter,
+    Escape,
+    Left { shift: bool, ctrl: bool },
+    Right { shift: bool, ctrl: bool },
+    Home { shift: bool },
+    End { shift: bool },
+    Backspace { ctrl: bool },
+    Delete { ctrl: bool },
+    SelectAll,
+}
+
+@derive(Eq)
+pub struct InputDialogLayout {
+    pub dpi_scale: f32,
+    pub win_w_logical: f32,
+    pub win_h_logical: f32,
+    pub card_rect: Rect,
+    pub input_rect: Rect,
+    pub input_text_rect: Rect,
+    pub cancel_rect: Rect,
+    pub confirm_rect: Rect,
+    pub win_screen_x: i32,
+    pub win_screen_y: i32,
+    pub card_screen_rect: ScreenRect,
+}
+
+pub fn compute_input_dialog_layout(monitor: MonitorInfo) -> InputDialogLayout {
+    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    let wa = monitor.work_area
+    let wa_w_logical = std.f32.max(wa.width().to_f32() / scale, 260.0)
+    let wa_h_logical = std.f32.max(wa.height().to_f32() / scale, 160.0)
+
+    let card_w = std.f32.max(std.f32.min(DIALOG_CARD_W, wa_w_logical - 24.0), 260.0)
+    let card_h = std.f32.max(std.f32.min(DIALOG_CARD_H, wa_h_logical - 24.0), 164.0)
+    let win_w = card_w + DIALOG_SHADOW_PAD * 2.0
+    let win_h = card_h + DIALOG_SHADOW_PAD * 2.0
+
+    let card_rect = Rect.new(DIALOG_SHADOW_PAD, DIALOG_SHADOW_PAD, card_w, card_h)
+    let pad_x = 22.0f32
+    let input_rect = Rect.new(card_rect.x + pad_x, card_rect.y + 72.0, std.f32.max(card_w - pad_x * 2.0, 100.0), 38.0)
+    let input_text_rect = Rect.new(input_rect.x + 12.0, input_rect.y + 4.0, std.f32.max(input_rect.w - 24.0, 40.0), input_rect.h - 8.0)
+
+    let btn_h = 34.0f32
+    let btn_y = card_rect.bottom() - 20.0 - btn_h
+    let confirm_w = 96.0f32
+    let cancel_w = 84.0f32
+    let confirm_rect = Rect.new(card_rect.right() - pad_x - confirm_w, btn_y, confirm_w, btn_h)
+    let cancel_rect = Rect.new(confirm_rect.x - 10.0 - cancel_w, btn_y, cancel_w, btn_h)
+
+    let card_w_px = round_i32(card_w * scale)
+    let card_h_px = round_i32(card_h * scale)
+    let shadow_px = round_i32(DIALOG_SHADOW_PAD * scale)
+    let margin_px = round_i32(12.0 * scale)
+
+    let centered_x = wa.left + (wa.width() - card_w_px) / 2
+    let centered_y = wa.top + (wa.height() - card_h_px) / 2
+    let (card_x, card_y) = clamp_card_to_work_area(centered_x, centered_y, card_w_px, card_h_px, wa, margin_px)
+
+    InputDialogLayout {
+        dpi_scale: scale,
+        win_w_logical: win_w,
+        win_h_logical: win_h,
+        card_rect,
+        input_rect,
+        input_text_rect,
+        cancel_rect,
+        confirm_rect,
+        win_screen_x: card_x - shadow_px,
+        win_screen_y: card_y - shadow_px,
+        card_screen_rect: ScreenRect.new(card_x, card_y, card_x + card_w_px, card_y + card_h_px),
+    }
+}
+
+pub struct InputDialogSession {
+    pub theme: Theme,
+    pub monitor: MonitorInfo,
+    pub layout: InputDialogLayout,
+    pub title: str,
+    pub prompt: str,
+    pub confirm_label: str,
+    pub edit: TextEditState,
+    pub text_scroll_x: f32 = 0.0,
+    pub caret_visible: bool = true,
+    pub hovered_btn: DialogButton = DialogButton.None,
+    pub pressed_btn: DialogButton = DialogButton.None,
+    pub done: bool = false,
+    pub result: Option<str> = .None,
+}
+
+pub fn InputDialogSession.new(
+    theme: Theme,
+    monitor: MonitorInfo,
+    title: str,
+    prompt: str,
+    initial: str,
+    confirm_label: str,
+) -> InputDialogSession {
+    let trimmed_confirm = confirm_label.trim()
+    let final_confirm = if trimmed_confirm.is_empty() { "OK" } else { trimmed_confirm }
+    let layout = compute_input_dialog_layout(monitor)
+    let sess = InputDialogSession {
+        theme,
+        monitor: monitor.clone(),
+        layout,
+        title: title.clone(),
+        prompt: prompt.clone(),
+        confirm_label: final_confirm,
+        edit: TextEditState.new(initial),
+        text_scroll_x: 0.0,
+        caret_visible: true,
+        hovered_btn: DialogButton.None,
+        pressed_btn: DialogButton.None,
+        done: false,
+        result: .None,
+    }
+    sess.ensure_caret_visible()
+    sess
+}
+
+pub fn InputDialogSession.ensure_caret_visible(mut sess: InputDialogSession) {
+    let font_sz = 13.5f32
+    let prefix = scalars_to_str(sess.edit.chars.view_of(), 0, sess.edit.cursor)
+    let caret_x = sess.theme.measure_text(prefix, font_sz, false)
+    let visible_w = std.f32.max(sess.layout.input_text_rect.w, 20.0)
+    if caret_x < sess.text_scroll_x {
+        sess.text_scroll_x = std.f32.max(caret_x - 8.0, 0.0)
+    } else if caret_x > sess.text_scroll_x + visible_w - 4.0 {
+        sess.text_scroll_x = std.f32.max(caret_x - visible_w + 12.0, 0.0)
+    }
+    let total_w = sess.theme.measure_text(sess.edit.text(), font_sz, false)
+    let max_scroll = std.f32.max(total_w - visible_w + 12.0, 0.0)
+    sess.text_scroll_x = clamp_f32(sess.text_scroll_x, 0.0, max_scroll)
+}
+
+pub fn InputDialogSession.hit_test(sess: InputDialogSession, pt_logical: Point) -> DialogButton {
+    if sess.layout.confirm_rect.contains(pt_logical) {
+        DialogButton.Confirm
+    } else if sess.layout.cancel_rect.contains(pt_logical) {
+        DialogButton.Cancel
+    } else if sess.layout.input_rect.contains(pt_logical) {
+        DialogButton.Input
+    } else {
+        DialogButton.None
+    }
+}
+
+pub fn InputDialogSession.char_index_at_logical_x(sess: InputDialogSession, logical_x: f32) -> u64 {
+    let rel_x = std.f32.max(logical_x - sess.layout.input_text_rect.x + sess.text_scroll_x, 0.0)
+    let font_sz = 13.5f32
+    let prev_w = 0.0f32
+    for i in 0u64..sess.edit.chars.len() {
+        let next_w = sess.theme.measure_text(scalars_to_str(sess.edit.chars.view_of(), 0, i + 1), font_sz, false)
+        if rel_x < (prev_w + next_w) * 0.5 {
+            return i
+        }
+        prev_w = next_w
+    }
+    sess.edit.chars.len()
+}
+
+pub fn InputDialogSession.try_confirm(mut sess: InputDialogSession) -> bool {
+    if sess.done {
+        return false
+    }
+    if sess.edit.confirmed_trimmed() is .Some(val) {
+        sess.result = .Some(val)
+        sess.done = true
+        return true
+    }
+    false
+}
+
+pub fn InputDialogSession.cancel(mut sess: InputDialogSession) {
+    if sess.done {
+        return
+    }
+    sess.result = .None
+    sess.done = true
+}
+
+pub fn InputDialogSession.handle_key_down(mut sess: InputDialogSession, key: DialogKey) {
+    if sess.done {
+        return
+    }
+    match key {
+        .Enter => {
+            let _ = sess.try_confirm()
+        }
+        .Escape => {
+            sess.cancel()
+        }
+        .SelectAll => {
+            sess.edit.select_all()
+            sess.ensure_caret_visible()
+        }
+        .Left { shift, ctrl } => {
+            sess.edit.move_left(shift, ctrl)
+            sess.ensure_caret_visible()
+        }
+        .Right { shift, ctrl } => {
+            sess.edit.move_right(shift, ctrl)
+            sess.ensure_caret_visible()
+        }
+        .Home { shift } => {
+            sess.edit.move_home(shift)
+            sess.ensure_caret_visible()
+        }
+        .End { shift } => {
+            sess.edit.move_end(shift)
+            sess.ensure_caret_visible()
+        }
+        .Backspace { ctrl } => {
+            sess.edit.backspace(ctrl)
+            sess.ensure_caret_visible()
+        }
+        .Delete { ctrl } => {
+            sess.edit.delete_forward(ctrl)
+            sess.ensure_caret_visible()
+        }
+    }
+}
+
+pub fn InputDialogSession.handle_char(mut sess: InputDialogSession, cp: u32) {
+    if sess.done {
+        return
+    }
+    sess.edit.insert_char(cp)
+    sess.ensure_caret_visible()
+}
+
+pub fn InputDialogSession.handle_mouse_click(mut sess: InputDialogSession, pt_logical: Point) {
+    if sess.done {
+        return
+    }
+    if !sess.layout.card_rect.contains(pt_logical) {
+        sess.cancel()
+        return
+    }
+    match sess.hit_test(pt_logical) {
+        .Confirm => {
+            let _ = sess.try_confirm()
+        }
+        .Cancel => {
+            sess.cancel()
+        }
+        .Input => {
+            let idx = sess.char_index_at_logical_x(pt_logical.x)
+            sess.edit.set_cursor(idx, false)
+            sess.ensure_caret_visible()
+        }
+        .None => {}
+    }
+}
+
+pub fn render_input_dialog_surface(sess: InputDialogSession) -> BgraSurface {
+    let scale = sanitize_dpi_scale(sess.monitor.dpi_scale())
+    let w = safe_surface_dim(sess.layout.win_w_logical, scale)
+    let h = safe_surface_dim(sess.layout.win_h_logical, scale)
+    let canvas = Canvas.new(w, h)
+
+    let card_px = scale_rect(sess.layout.card_rect, scale)
+    let radius = DIALOG_CARD_RADIUS * scale
+
+    draw_soft_shadow(mut canvas, card_px, radius, scale)
+    draw_frosted_glass_card(mut canvas, card_px, radius, MENU_CARD_BG, MENU_CARD_TOP_SHEEN, MENU_CARD_BORDER, scale)
+
+    let title_sz = 16.0 * scale
+    let title_max_w = (sess.layout.card_rect.w - 44.0) * scale
+    let title_txt = sess.theme.truncate_single_line(sess.title, title_max_w, title_sz, true)
+    draw_text_line(mut canvas, sess.theme, title_txt, (sess.layout.card_rect.x + 22.0) * scale, (sess.layout.card_rect.y + 18.0) * scale, title_sz, true, sess.theme.text_primary, .None)
+
+    let prompt_sz = 12.5 * scale
+    let prompt_txt = sess.theme.truncate_single_line(sess.prompt, title_max_w, prompt_sz, false)
+    draw_text_line(mut canvas, sess.theme, prompt_txt, (sess.layout.card_rect.x + 22.0) * scale, (sess.layout.card_rect.y + 44.0) * scale, prompt_sz, false, sess.theme.text_muted, .None)
+
+    let input_px = scale_rect(sess.layout.input_rect, scale)
+    let input_r = 10.0 * scale
+    fill_rounded_rect(mut canvas, input_px.inflate(2.5 * scale), input_r + 2.0 * scale, DIALOG_INPUT_FOCUS_GLOW, .None)
+    fill_rounded_rect(mut canvas, input_px, input_r, DIALOG_INPUT_BG, .None)
+    stroke_rounded_rect(mut canvas, input_px, input_r, 1.5 * scale, DIALOG_INPUT_BORDER_FOCUS, .None)
+
+    let text_clip = scale_rect(sess.layout.input_text_rect, scale)
+    let input_font_logical = 13.5f32
+    let input_font_px = input_font_logical * scale
+    let line_h = sess.theme.line_height(input_font_px, false)
+    let text_x = text_clip.x - sess.text_scroll_x * scale
+    let text_y = input_px.y + (input_px.h - line_h) * 0.5
+
+    if sess.edit.selection_range() is .Some((sel_s, sel_e)) {
+        let sx = sess.theme.measure_text(scalars_to_str(sess.edit.chars.view_of(), 0, sel_s), input_font_logical, false) * scale
+        let ex = sess.theme.measure_text(scalars_to_str(sess.edit.chars.view_of(), 0, sel_e), input_font_logical, false) * scale
+        let sel_rect = Rect.new(text_x + sx, input_px.y + 7.0 * scale, std.f32.max(ex - sx, 2.0 * scale), input_px.h - 14.0 * scale)
+        fill_rounded_rect(mut canvas, sel_rect, 4.0 * scale, DIALOG_SELECTION_BG, .Some(text_clip))
+    }
+
+    let full_text = sess.edit.text()
+    if !full_text.is_empty() {
+        draw_text_line(mut canvas, sess.theme, full_text, text_x, text_y, input_font_px, false, sess.theme.text_primary, .Some(text_clip))
+    }
+
+    if sess.caret_visible {
+        let caret_off = sess.theme.measure_text(scalars_to_str(sess.edit.chars.view_of(), 0, sess.edit.cursor), input_font_logical, false) * scale
+        let caret_rect = Rect.new(round_f32(text_x + caret_off), input_px.y + 8.0 * scale, std.f32.max(1.5 * scale, 1.5), input_px.h - 16.0 * scale)
+        fill_rounded_rect(mut canvas, caret_rect, 0.75 * scale, sess.theme.text_primary, .Some(text_clip.inflate(2.0 * scale)))
+    }
+
+    let can_confirm = sess.edit.confirmed_trimmed().is_some()
+    let btn_font_sz = 13.0 * scale
+    let btn_line_h = sess.theme.line_height(btn_font_sz, true)
+    let btn_r = 10.0 * scale
+
+    let cancel_px = scale_rect(sess.layout.cancel_rect, scale)
+    let cancel_bg = if sess.hovered_btn == DialogButton.Cancel { BTN_CANCEL_HOVER_BG } else { BTN_CANCEL_BG }
+    fill_rounded_rect(mut canvas, cancel_px, btn_r, cancel_bg, .None)
+    stroke_rounded_rect(mut canvas, cancel_px, btn_r, 1.0 * scale, BTN_CANCEL_BORDER, .None)
+    let cancel_w = sess.theme.measure_text("Cancel", btn_font_sz, false)
+    draw_text_line(
+        mut canvas,
+        sess.theme,
+        "Cancel",
+        cancel_px.x + (cancel_px.w - cancel_w) * 0.5,
+        cancel_px.y + (cancel_px.h - sess.theme.line_height(btn_font_sz, false)) * 0.5,
+        btn_font_sz,
+        false,
+        sess.theme.text_primary,
+        .None,
+    )
+
+    let confirm_px = scale_rect(sess.layout.confirm_rect, scale)
+    let confirm_bg = if !can_confirm {
+        BTN_CONFIRM_DISABLED_BG
+    } else if sess.hovered_btn == DialogButton.Confirm {
+        BTN_CONFIRM_HOVER_BG
+    } else {
+        BTN_CONFIRM_BG
+    }
+    let confirm_fg = if !can_confirm { BTN_CONFIRM_TEXT_DISABLED } else { BTN_CONFIRM_TEXT }
+    fill_rounded_rect(mut canvas, confirm_px, btn_r, confirm_bg, .None)
+    let confirm_lbl = sess.theme.truncate_single_line(sess.confirm_label, confirm_px.w - 16.0 * scale, btn_font_sz, true)
+    let confirm_w = sess.theme.measure_text(confirm_lbl, btn_font_sz, true)
+    draw_text_line(
+        mut canvas,
+        sess.theme,
+        confirm_lbl,
+        confirm_px.x + (confirm_px.w - confirm_w) * 0.5,
+        confirm_px.y + (confirm_px.h - btn_line_h) * 0.5,
+        btn_font_sz,
+        true,
+        confirm_fg,
+        .None,
+    )
+
+    canvas.to_bgra()
+}
