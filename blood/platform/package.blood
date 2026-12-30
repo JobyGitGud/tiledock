@@ -1,6 +1,9 @@
 Package {
     name: "tiledock.platform"
     version: "0.3.0"
+    deps: [
+        Dep { name: "tiledock.core", source: .Path { path: "../core" } }
+    ]
     ffi: Ffi {
         symbols: [
             "RegisterClassExW",

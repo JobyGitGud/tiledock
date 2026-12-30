@@ -1,5 +1,7 @@
 namespace tiledock.core
 
+pub const MAX_SURFACE_DIM: u32 = 8192u32
+
 pub const BAR_GRID_PX: i32 = 24i32
 pub const BAR_SNAP_THRESHOLD_PX: i32 = 16i32
 pub const BAR_EDGE_MARGIN_PX: i32 = 12i32
@@ -61,7 +63,10 @@ pub const PREVIEW_SHADOW_X: f32 = 16.0f32
 pub const PREVIEW_SHADOW_TOP: f32 = 12.0f32
 pub const PREVIEW_SHADOW_BOTTOM: f32 = 20.0f32
 
-priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return lo
+    }
     if hi < lo {
         lo
     } else if x < lo {
@@ -85,7 +90,7 @@ priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
     if hi < lo {
         lo
     } else if x < lo {
@@ -94,6 +99,67 @@ priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
         hi
     } else {
         x
+    }
+}
+
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if hi < lo {
+        lo
+    } else if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn floor_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if x >= 8388608.0f32 || x <= -8388608.0f32 {
+        return x
+    }
+    let t = x.to_i32().to_f32()
+    if x < t { t - 1.0f32 } else { t }
+}
+
+pub fn ceil_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if x >= 8388608.0f32 || x <= -8388608.0f32 {
+        return x
+    }
+    let t = x.to_i32().to_f32()
+    if x > t { t + 1.0f32 } else { t }
+}
+
+pub fn round_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    if x >= 0.0f32 {
+        floor_f32(x + 0.5f32)
+    } else {
+        ceil_f32(x - 0.5f32)
+    }
+}
+
+pub fn floor_i32(x: f32) -> i32 {
+    if std.f32.is_finite(x) {
+        floor_f32(x).to_i32_sat()
+    } else {
+        0i32
+    }
+}
+
+pub fn ceil_i32(x: f32) -> i32 {
+    if std.f32.is_finite(x) {
+        ceil_f32(x).to_i32_sat()
+    } else {
+        0i32
     }
 }
 
@@ -147,7 +213,7 @@ priv fn sat_abs_i32(x: i32) -> i32 {
     }
 }
 
-priv fn round_i32(x: f32) -> i32 {
+pub fn round_i32(x: f32) -> i32 {
     if std.f32.is_finite(x) {
         std.f32.to_i32_sat(std.f32.round(x))
     } else {
@@ -155,7 +221,7 @@ priv fn round_i32(x: f32) -> i32 {
     }
 }
 
-priv fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
+pub fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
     if std.f32.is_finite(dpi_scale) {
         clamp_f32(dpi_scale, 0.5f32, 8.0f32)
     } else {
@@ -163,7 +229,27 @@ priv fn sanitize_dpi_scale(dpi_scale: f32) -> f32 {
     }
 }
 
-priv fn sanitize_scroll(offset: f32, max_scroll: f32) -> f32 {
+pub fn safe_surface_dim(logical: f32, scale: f32) -> u32 {
+    if !std.f32.is_finite(logical) || !std.f32.is_finite(scale) || logical <= 0.0f32 || scale <= 0.0f32 {
+        return 1u32
+    }
+    let px = round_f32(logical * scale)
+    if !std.f32.is_finite(px) || px < 1.0f32 {
+        1u32
+    } else {
+        clamp_u32(px.to_u32_sat(), 1u32, MAX_SURFACE_DIM)
+    }
+}
+
+pub fn sanitize_opacity(opacity: f32) -> f32 {
+    if std.f32.is_finite(opacity) {
+        clamp_f32(opacity, 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+}
+
+pub fn sanitize_scroll(offset: f32, max_scroll: f32) -> f32 {
     let max_s = if std.f32.is_finite(max_scroll) {
         std.f32.max(max_scroll, 0.0f32)
     } else {

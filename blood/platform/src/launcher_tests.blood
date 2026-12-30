@@ -19,7 +19,7 @@ test "shell special detection script working dir and error descriptions" {
     assert is_shell_special_path("::{645FF040-5081-101B-9F08-00AA002F954E}")
     assert !is_shell_special_path(r#"C:\Windows\notepad.exe"#)
 
-    let script = tiledock.platform.TileItem {
+    let script = tiledock.core.TileItem {
         id: "s1",
         label: "Build",
         path: r#"C:\Tools\build.ps1"#,
@@ -27,7 +27,7 @@ test "shell special detection script working dir and error descriptions" {
     }
     assert resolve_launch_working_dir(script) == .Some(r#"C:\Tools"#)
 
-    let lnk = tiledock.platform.TileItem {
+    let lnk = tiledock.core.TileItem {
         id: "l1",
         label: "App",
         path: r#"C:\Desktop\App.lnk"#,
@@ -43,19 +43,19 @@ test "shell special detection script working dir and error descriptions" {
 test "launch target validation and item exists with memfs" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("sample.txt", std.bytes.of_str("demo"))?
-        let special = tiledock.platform.TileItem {
+        let special = tiledock.core.TileItem {
             id: "recycle",
             label: "Recycle Bin",
             path: "shell:RecycleBinFolder",
             kind: .ShellSpecial,
         }
-        let existing = tiledock.platform.TileItem {
+        let existing = tiledock.core.TileItem {
             id: "f1",
             label: "Sample",
             path: "sample.txt",
             kind: .File,
         }
-        let missing = tiledock.platform.TileItem {
+        let missing = tiledock.core.TileItem {
             id: "m1",
             label: "Missing",
             path: "missing.exe",
@@ -67,7 +67,7 @@ test "launch target validation and item exists with memfs" {
     }
 
     let ok_special = try {
-        validate_launch_target("shell:RecycleBinFolder", true, false)?
+        validate_launch_target("shell:RecycleBinFolder", LaunchTargetCheck { is_special: true, exists_on_disk: false })?
         true
     } catch {
         tiledock.platform.PlatformError { .. } => false
@@ -75,7 +75,7 @@ test "launch target validation and item exists with memfs" {
     assert ok_special
 
     let err_empty = try {
-        validate_launch_target("", false, true)?
+        validate_launch_target("", LaunchTargetCheck { is_special: false, exists_on_disk: true })?
         false
     } catch {
         tiledock.platform.PlatformError { kind: .Launch, .. } => true,
@@ -84,7 +84,7 @@ test "launch target validation and item exists with memfs" {
     assert err_empty
 
     let err_nul = try {
-        validate_launch_target("shell:RecycleBinFolder\0extra", true, true)?
+        validate_launch_target("shell:RecycleBinFolder\0extra", LaunchTargetCheck { is_special: true, exists_on_disk: true })?
         false
     } catch {
         tiledock.platform.PlatformError { kind: .Launch, .. } => true,
@@ -93,7 +93,7 @@ test "launch target validation and item exists with memfs" {
     assert err_nul
 
     let err_missing = try {
-        validate_launch_target(r#"C:\Missing\clip.mp4"#, false, false)?
+        validate_launch_target(r#"C:\Missing\clip.mp4"#, LaunchTargetCheck { is_special: false, exists_on_disk: false })?
         false
     } catch {
         tiledock.platform.PlatformError { kind: .Launch, .. } => true,

@@ -1,11 +1,11 @@
-namespace tiledock_render
+namespace tiledock.render
 
 @derive(Copy, Eq)
 pub struct Renderer {
-    pub theme: Theme,
+    pub theme: tiledock.core.Theme,
 }
 
-pub fn Renderer.new(theme: Theme) -> Renderer {
+pub fn Renderer.new(theme: tiledock.core.Theme) -> Renderer {
     Renderer { theme }
 }
 
@@ -58,30 +58,30 @@ priv fn first_alnum_upper(label: str) -> Option<str> {
 priv fn draw_dock_leading_controls(
     r: Renderer,
     mut canvas: Canvas,
-    layout: DockLayout,
+    layout: tiledock.core.DockLayout,
     unlocked: bool,
     hovered_handle: bool,
     hovered_lock: bool,
     scale: f32,
 ) {
-    let handle_px = scale_rect(layout.drag_handle_rect, scale)
+    let handle_px = tiledock.core.scale_rect(layout.drag_handle_rect, scale)
     let handle_r = std.f32.min(std.f32.min(handle_px.w, handle_px.h) * 0.42, 12.0 * scale)
 
     if unlocked {
-        let bg = if hovered_handle { UNLOCKED_HOVER_BG } else { UNLOCKED_BG }
-        let border = if hovered_handle { UNLOCKED_BORDER } else { EDIT_BORDER }
-        let dot_color = if hovered_handle { Color.rgba(255, 236, 188, 255) } else { EDIT_TEXT }
+        let bg = if hovered_handle { tiledock.core.UNLOCKED_HOVER_BG } else { tiledock.core.UNLOCKED_BG }
+        let border = if hovered_handle { tiledock.core.UNLOCKED_BORDER } else { tiledock.core.EDIT_BORDER }
+        let dot_color = if hovered_handle { tiledock.core.Color.rgba(255, 236, 188, 255) } else { tiledock.core.EDIT_TEXT }
         fill_rounded_rect(mut canvas, handle_px, handle_r, bg, .None)
         stroke_rounded_rect(mut canvas, handle_px, handle_r, 1.1 * scale, border, .None)
         draw_six_dot_grip(mut canvas, handle_px.center().x, handle_px.center().y, layout.is_horizontal, scale, dot_color)
     } else {
         if hovered_handle {
-            fill_rounded_rect(mut canvas, handle_px, handle_r, PILL_HOVER_BG, .None)
-            stroke_rounded_rect(mut canvas, handle_px, handle_r, 1.0 * scale, PILL_HOVER_BORDER, .None)
+            fill_rounded_rect(mut canvas, handle_px, handle_r, tiledock.core.PILL_HOVER_BG, .None)
+            stroke_rounded_rect(mut canvas, handle_px, handle_r, 1.0 * scale, tiledock.core.PILL_HOVER_BORDER, .None)
         } else {
-            fill_rounded_rect(mut canvas, handle_px, handle_r, Color.rgba(255, 255, 255, 10), .None)
+            fill_rounded_rect(mut canvas, handle_px, handle_r, tiledock.core.Color.rgba(255, 255, 255, 10), .None)
         }
-        let dot_color = if hovered_handle { r.theme.text_primary } else { Color.rgba(198, 206, 224, 185) }
+        let dot_color = if hovered_handle { r.theme.text_primary } else { tiledock.core.Color.rgba(198, 206, 224, 185) }
         if layout.is_horizontal {
             let dot_d = std.f32.max(3.0 * scale, 2.2)
             let gap = 6.0 * scale
@@ -89,7 +89,7 @@ priv fn draw_dock_leading_controls(
             let cy = handle_px.center().y
             let offsets = [-1.0f32, 0.0f32, 1.0f32]
             for i in 0u64..3 {
-                let dr = Rect.new(cx - dot_d * 0.5, cy + offsets[i] * gap - dot_d * 0.5, dot_d, dot_d)
+                let dr = tiledock.core.Rect.new(cx - dot_d * 0.5, cy + offsets[i] * gap - dot_d * 0.5, dot_d, dot_d)
                 fill_rounded_rect(mut canvas, dr, dot_d * 0.5, dot_color, .None)
             }
         } else {
@@ -98,11 +98,11 @@ priv fn draw_dock_leading_controls(
     }
 
     if layout.lock_toggle_rect is .Some(lock_logical) {
-        let lock_px = scale_rect(lock_logical, scale)
+        let lock_px = tiledock.core.scale_rect(lock_logical, scale)
         let rad = lock_px.h * 0.5
-        let bg = if hovered_lock { UNLOCKED_HOVER_BG } else { EDIT_BG }
-        let border = if hovered_lock { UNLOCKED_BORDER } else { EDIT_BORDER }
-        let fg = if hovered_lock { Color.rgba(255, 245, 218, 255) } else { EDIT_TEXT }
+        let bg = if hovered_lock { tiledock.core.UNLOCKED_HOVER_BG } else { tiledock.core.EDIT_BG }
+        let border = if hovered_lock { tiledock.core.UNLOCKED_BORDER } else { tiledock.core.EDIT_BORDER }
+        let fg = if hovered_lock { tiledock.core.Color.rgba(255, 245, 218, 255) } else { tiledock.core.EDIT_TEXT }
         fill_rounded_rect(mut canvas, lock_px, rad, bg, .None)
         stroke_rounded_rect(mut canvas, lock_px, rad, 1.0 * scale, border, .None)
         let lbl = "Lock"
@@ -126,30 +126,30 @@ priv fn draw_dock_leading_controls(
 priv fn draw_dock_scroll_button(
     r: Renderer,
     mut canvas: Canvas,
-    rect_logical: Rect,
+    rect_logical: tiledock.core.Rect,
     horizontal: bool,
     is_prev: bool,
     enabled: bool,
     hovered: bool,
     scale: f32,
 ) {
-    let px = scale_rect(rect_logical, scale)
+    let px = tiledock.core.scale_rect(rect_logical, scale)
     let rad = std.f32.min(std.f32.min(px.w, px.h) * 0.44, 12.0 * scale)
     let bg = if !enabled {
-        DISABLED_PILL_BG
+        tiledock.core.DISABLED_PILL_BG
     } else if hovered {
-        ACCENT_PILL_HOVER_BG
+        tiledock.core.ACCENT_PILL_HOVER_BG
     } else {
-        PILL_BG
+        tiledock.core.PILL_BG
     }
     let border = if !enabled {
-        DISABLED_PILL_BORDER
+        tiledock.core.DISABLED_PILL_BORDER
     } else if hovered {
-        ACCENT_RING
+        tiledock.core.ACCENT_RING
     } else {
-        PILL_BORDER
+        tiledock.core.PILL_BORDER
     }
-    let fg = if !enabled { DISABLED_TEXT } else { r.theme.text_primary }
+    let fg = if !enabled { tiledock.core.DISABLED_TEXT } else { r.theme.text_primary }
     fill_rounded_rect(mut canvas, px, rad, bg, .None)
     stroke_rounded_rect(mut canvas, px, rad, 1.0 * scale, border, .None)
 
@@ -172,23 +172,23 @@ priv fn draw_dock_scroll_button(
 priv fn draw_drag_hint_pill(
     r: Renderer,
     mut canvas: Canvas,
-    hint_logical: Rect,
+    hint_logical: tiledock.core.Rect,
     label: str,
     scale: f32,
 ) {
     if label.is_empty() {
         return
     }
-    let max_px = scale_rect(hint_logical, scale)
+    let max_px = tiledock.core.scale_rect(hint_logical, scale)
     let fsz = 10.5 * scale
     let clipped = r.theme.truncate_single_line(label, std.f32.max(max_px.w - 20.0 * scale, 40.0 * scale), fsz, true)
     let tw = r.theme.measure_text(clipped, fsz, true)
     let th = r.theme.line_height(fsz, true)
     let pw = std.f32.min(tw + 20.0 * scale, max_px.w)
     let ph = max_px.h
-    let pill = Rect.new(max_px.center().x - pw * 0.5, max_px.y, pw, ph)
-    fill_rounded_rect(mut canvas, pill, ph * 0.5, HINT_PILL_BG, .None)
-    stroke_rounded_rect(mut canvas, pill, ph * 0.5, 1.0 * scale, HINT_PILL_BORDER, .None)
+    let pill = tiledock.core.Rect.new(max_px.center().x - pw * 0.5, max_px.y, pw, ph)
+    fill_rounded_rect(mut canvas, pill, ph * 0.5, tiledock.core.HINT_PILL_BG, .None)
+    stroke_rounded_rect(mut canvas, pill, ph * 0.5, 1.0 * scale, tiledock.core.HINT_PILL_BORDER, .None)
     draw_text_line(
         mut canvas,
         r.theme,
@@ -205,26 +205,26 @@ priv fn draw_drag_hint_pill(
 priv fn draw_add_category_button(
     r: Renderer,
     mut canvas: Canvas,
-    add_logical: Rect,
+    add_logical: tiledock.core.Rect,
     compact_only: bool,
     hovered: bool,
     scale: f32,
 ) {
-    let add_px = scale_rect(add_logical, scale)
+    let add_px = tiledock.core.scale_rect(add_logical, scale)
     let lift_y = if hovered && !compact_only { -1.5 * scale } else { 0.0 }
     let is_tall = !compact_only && add_logical.h > add_logical.w * 1.25
 
     let pill = if compact_only {
         add_px
     } else if is_tall {
-        Rect.new(
+        tiledock.core.Rect.new(
             add_px.x + 3.0 * scale,
             add_px.y + 4.0 * scale + lift_y,
             std.f32.max(add_px.w - 6.0 * scale, 16.0 * scale),
-            TILE_PREVIEW_SIZE * scale,
+            tiledock.core.TILE_PREVIEW_SIZE * scale,
         )
     } else {
-        Rect.new(
+        tiledock.core.Rect.new(
             add_px.x + 4.0 * scale,
             add_px.y + 4.0 * scale,
             std.f32.max(add_px.w - 8.0 * scale, 24.0 * scale),
@@ -240,15 +240,15 @@ priv fn draw_add_category_button(
     }
 
     if hovered {
-        fill_rounded_rect(mut canvas, pill.inflate(3.0 * scale), radius + 2.0 * scale, Color.rgba(99, 179, 255, 28), .None)
+        fill_rounded_rect(mut canvas, pill.inflate(3.0 * scale), radius + 2.0 * scale, tiledock.core.Color.rgba(99, 179, 255, 28), .None)
     }
-    let bg = if hovered { ADD_CAT_HOVER_BG } else { ADD_CAT_BG }
-    let border = if hovered { ADD_CAT_HOVER_BORDER } else { ADD_CAT_BORDER }
+    let bg = if hovered { tiledock.core.ADD_CAT_HOVER_BG } else { tiledock.core.ADD_CAT_BG }
+    let border = if hovered { tiledock.core.ADD_CAT_HOVER_BORDER } else { tiledock.core.ADD_CAT_BORDER }
     let border_w = if hovered { 1.5 * scale } else { 1.0 * scale }
-    let glyph_fg = if hovered { r.theme.text_primary } else { Color.rgba(214, 224, 240, 220) }
+    let glyph_fg = if hovered { r.theme.text_primary } else { tiledock.core.Color.rgba(214, 224, 240, 220) }
 
     fill_rounded_rect(mut canvas, pill, radius, bg, .None)
-    draw_vertical_sheen(mut canvas, pill, radius, Color.rgba(255, 255, 255, if hovered { 24u8 } else { 12u8 }), .None)
+    draw_vertical_sheen(mut canvas, pill, radius, tiledock.core.Color.rgba(255, 255, 255, if hovered { 24u8 } else { 12u8 }), .None)
     stroke_rounded_rect(mut canvas, pill, radius, border_w, border, .None)
 
     if is_tall || compact_only {
@@ -256,8 +256,8 @@ priv fn draw_add_category_button(
         let cy = pill.center().y
         let arm = (if compact_only { 7.0f32 } else { 8.5f32 }) * scale
         let thick = std.f32.max(2.1 * scale, 1.5)
-        fill_rounded_rect(mut canvas, Rect.new(cx - arm, cy - thick * 0.5, arm * 2.0, thick), thick * 0.5, glyph_fg, .None)
-        fill_rounded_rect(mut canvas, Rect.new(cx - thick * 0.5, cy - arm, thick, arm * 2.0), thick * 0.5, glyph_fg, .None)
+        fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx - arm, cy - thick * 0.5, arm * 2.0, thick), thick * 0.5, glyph_fg, .None)
+        fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx - thick * 0.5, cy - arm, thick, arm * 2.0), thick * 0.5, glyph_fg, .None)
         if is_tall {
             let label = "New"
             let fsz = 11.5 * scale
@@ -279,8 +279,8 @@ priv fn draw_add_category_button(
         let start_x = pill.x + (pill.w - group_w) * 0.5
         let cx = start_x + arm
         let cy = pill.center().y
-        fill_rounded_rect(mut canvas, Rect.new(cx - arm, cy - thick * 0.5, arm * 2.0, thick), thick * 0.5, glyph_fg, .None)
-        fill_rounded_rect(mut canvas, Rect.new(cx - thick * 0.5, cy - arm, thick, arm * 2.0), thick * 0.5, glyph_fg, .None)
+        fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx - arm, cy - thick * 0.5, arm * 2.0, thick), thick * 0.5, glyph_fg, .None)
+        fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx - thick * 0.5, cy - arm, thick, arm * 2.0), thick * 0.5, glyph_fg, .None)
         draw_text_line(mut canvas, r.theme, label, start_x + arm * 2.0 + gap, pill.y + (pill.h - lh) * 0.5, fsz, hovered, glyph_fg, .None)
     }
 }
@@ -288,35 +288,35 @@ priv fn draw_add_category_button(
 priv fn draw_fallback_badge(
     r: Renderer,
     mut canvas: Canvas,
-    kind: ItemKind,
+    kind: tiledock.core.ItemKind,
     label: str,
-    dst: Rect,
+    dst: tiledock.core.Rect,
     radius: f32,
     scale: f32,
     opacity: f32,
     is_missing: bool,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !dst.is_drawable() {
         return
     }
-    let sc = sanitize_dpi_scale(scale)
-    let op = sanitize_opacity(opacity)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
+    let op = tiledock.core.sanitize_opacity(opacity)
 
     match kind {
         .Folder => {
-            let tab = Rect.new(dst.x + dst.w * 0.08, dst.y + dst.h * 0.16, dst.w * 0.42, dst.h * 0.24)
-            let body = Rect.new(dst.x + dst.w * 0.06, dst.y + dst.h * 0.26, dst.w * 0.88, dst.h * 0.62)
-            fill_rounded_rect(mut canvas, tab, dst.w * 0.12, Color.rgba(224, 164, 52, 240).scale_alpha(op), clip)
-            fill_rounded_rect(mut canvas, body, dst.w * 0.14, Color.rgba(247, 198, 84, 248).scale_alpha(op), clip)
-            draw_vertical_sheen(mut canvas, body, dst.w * 0.14, Color.rgba(255, 255, 255, 70).scale_alpha(op), clip)
+            let tab = tiledock.core.Rect.new(dst.x + dst.w * 0.08, dst.y + dst.h * 0.16, dst.w * 0.42, dst.h * 0.24)
+            let body = tiledock.core.Rect.new(dst.x + dst.w * 0.06, dst.y + dst.h * 0.26, dst.w * 0.88, dst.h * 0.62)
+            fill_rounded_rect(mut canvas, tab, dst.w * 0.12, tiledock.core.Color.rgba(224, 164, 52, 240).scale_alpha(op), clip)
+            fill_rounded_rect(mut canvas, body, dst.w * 0.14, tiledock.core.Color.rgba(247, 198, 84, 248).scale_alpha(op), clip)
+            draw_vertical_sheen(mut canvas, body, dst.w * 0.14, tiledock.core.Color.rgba(255, 255, 255, 70).scale_alpha(op), clip)
         }
         .Image => {
-            fill_rounded_rect(mut canvas, dst, radius, Color.rgba(62, 74, 114, 235).scale_alpha(op), clip)
-            draw_vertical_sheen(mut canvas, dst, radius, Color.rgba(130, 168, 255, 55).scale_alpha(op), clip)
+            fill_rounded_rect(mut canvas, dst, radius, tiledock.core.Color.rgba(62, 74, 114, 235).scale_alpha(op), clip)
+            draw_vertical_sheen(mut canvas, dst, radius, tiledock.core.Color.rgba(130, 168, 255, 55).scale_alpha(op), clip)
             let sun_r = dst.w * 0.12
-            let sun = Rect.new(dst.x + dst.w * 0.62, dst.y + dst.h * 0.20, sun_r * 2.0, sun_r * 2.0)
-            fill_rounded_rect(mut canvas, sun, sun_r, Color.rgba(255, 224, 140, 230).scale_alpha(op), clip)
+            let sun = tiledock.core.Rect.new(dst.x + dst.w * 0.62, dst.y + dst.h * 0.20, sun_r * 2.0, sun_r * 2.0)
+            fill_rounded_rect(mut canvas, sun, sun_r, tiledock.core.Color.rgba(255, 224, 140, 230).scale_alpha(op), clip)
             draw_triangle_aa(
                 mut canvas,
                 dst.x + dst.w * 0.14,
@@ -325,7 +325,7 @@ priv fn draw_fallback_badge(
                 dst.y + dst.h * 0.46,
                 dst.x + dst.w * 0.66,
                 dst.bottom() - dst.h * 0.16,
-                Color.rgba(168, 206, 255, 215).scale_alpha(op),
+                tiledock.core.Color.rgba(168, 206, 255, 215).scale_alpha(op),
                 clip,
             )
             draw_triangle_aa(
@@ -336,42 +336,42 @@ priv fn draw_fallback_badge(
                 dst.y + dst.h * 0.54,
                 dst.x + dst.w * 0.88,
                 dst.bottom() - dst.h * 0.16,
-                Color.rgba(168, 206, 255, 215).scale_alpha(op),
+                tiledock.core.Color.rgba(168, 206, 255, 215).scale_alpha(op),
                 clip,
             )
-            stroke_rounded_rect(mut canvas, dst, radius, std.f32.max(1.0 * sc, 1.0), Color.rgba(255, 255, 255, 52).scale_alpha(op), clip)
+            stroke_rounded_rect(mut canvas, dst, radius, std.f32.max(1.0 * sc, 1.0), tiledock.core.Color.rgba(255, 255, 255, 52).scale_alpha(op), clip)
         }
         .Video => {
-            fill_rounded_rect(mut canvas, dst, radius, Color.rgba(48, 54, 88, 238).scale_alpha(op), clip)
-            draw_vertical_sheen(mut canvas, dst, radius, Color.rgba(132, 168, 255, 54).scale_alpha(op), clip)
+            fill_rounded_rect(mut canvas, dst, radius, tiledock.core.Color.rgba(48, 54, 88, 238).scale_alpha(op), clip)
+            draw_vertical_sheen(mut canvas, dst, radius, tiledock.core.Color.rgba(132, 168, 255, 54).scale_alpha(op), clip)
             let circle_d = dst.w * 0.48
-            let circle = Rect.new(dst.center().x - circle_d * 0.5, dst.center().y - circle_d * 0.5, circle_d, circle_d)
-            fill_rounded_rect(mut canvas, circle, circle_d * 0.5, Color.rgba(16, 20, 32, 196).scale_alpha(op), clip)
-            draw_play_triangle(mut canvas, circle.center().x + circle_d * 0.05, circle.center().y, circle_d * 0.24, Color.rgba(242, 246, 255, 242).scale_alpha(op), clip)
-            stroke_rounded_rect(mut canvas, dst, radius, std.f32.max(1.0 * sc, 1.0), Color.rgba(255, 255, 255, 60).scale_alpha(op), clip)
+            let circle = tiledock.core.Rect.new(dst.center().x - circle_d * 0.5, dst.center().y - circle_d * 0.5, circle_d, circle_d)
+            fill_rounded_rect(mut canvas, circle, circle_d * 0.5, tiledock.core.Color.rgba(16, 20, 32, 196).scale_alpha(op), clip)
+            draw_play_triangle(mut canvas, circle.center().x + circle_d * 0.05, circle.center().y, circle_d * 0.24, tiledock.core.Color.rgba(242, 246, 255, 242).scale_alpha(op), clip)
+            stroke_rounded_rect(mut canvas, dst, radius, std.f32.max(1.0 * sc, 1.0), tiledock.core.Color.rgba(255, 255, 255, 60).scale_alpha(op), clip)
         }
         .Url => {
-            fill_rounded_rect(mut canvas, dst, radius, Color.rgba(42, 118, 178, 235).scale_alpha(op), clip)
-            draw_vertical_sheen(mut canvas, dst, radius, Color.rgba(255, 255, 255, 52).scale_alpha(op), clip)
+            fill_rounded_rect(mut canvas, dst, radius, tiledock.core.Color.rgba(42, 118, 178, 235).scale_alpha(op), clip)
+            draw_vertical_sheen(mut canvas, dst, radius, tiledock.core.Color.rgba(255, 255, 255, 52).scale_alpha(op), clip)
             let ring = dst.inflate(-dst.w * 0.24)
-            stroke_rounded_rect(mut canvas, ring, ring.w * 0.5, std.f32.max(1.6 * sc, 1.2), Color.rgba(236, 248, 255, 235).scale_alpha(op), clip)
-            let eq = Rect.new(ring.x, ring.center().y - 0.8 * sc, ring.w, std.f32.max(1.6 * sc, 1.2))
-            fill_rounded_rect(mut canvas, eq, 0.0, Color.rgba(236, 248, 255, 220).scale_alpha(op), clip)
+            stroke_rounded_rect(mut canvas, ring, ring.w * 0.5, std.f32.max(1.6 * sc, 1.2), tiledock.core.Color.rgba(236, 248, 255, 235).scale_alpha(op), clip)
+            let eq = tiledock.core.Rect.new(ring.x, ring.center().y - 0.8 * sc, ring.w, std.f32.max(1.6 * sc, 1.2))
+            fill_rounded_rect(mut canvas, eq, 0.0, tiledock.core.Color.rgba(236, 248, 255, 220).scale_alpha(op), clip)
         }
         .ShellSpecial => {
-            fill_rounded_rect(mut canvas, dst, radius, Color.rgba(74, 88, 108, 230).scale_alpha(op), clip)
-            draw_vertical_sheen(mut canvas, dst, radius, Color.rgba(255, 255, 255, 48).scale_alpha(op), clip)
-            let bin = Rect.new(dst.x + dst.w * 0.26, dst.y + dst.h * 0.28, dst.w * 0.48, dst.h * 0.50)
-            stroke_rounded_rect(mut canvas, bin, dst.w * 0.08, std.f32.max(1.5 * sc, 1.2), Color.rgba(228, 236, 248, 225).scale_alpha(op), clip)
+            fill_rounded_rect(mut canvas, dst, radius, tiledock.core.Color.rgba(74, 88, 108, 230).scale_alpha(op), clip)
+            draw_vertical_sheen(mut canvas, dst, radius, tiledock.core.Color.rgba(255, 255, 255, 48).scale_alpha(op), clip)
+            let bin = tiledock.core.Rect.new(dst.x + dst.w * 0.26, dst.y + dst.h * 0.28, dst.w * 0.48, dst.h * 0.50)
+            stroke_rounded_rect(mut canvas, bin, dst.w * 0.08, std.f32.max(1.5 * sc, 1.2), tiledock.core.Color.rgba(228, 236, 248, 225).scale_alpha(op), clip)
         }
         .App | .File => {
-            let bg = if kind is .App { Color.rgba(64, 104, 176, 235) } else { Color.rgba(78, 86, 104, 232) }
-            let border = if kind is .App { Color.rgba(140, 192, 255, 95) } else { Color.rgba(255, 255, 255, 58) }
+            let bg = if kind is .App { tiledock.core.Color.rgba(64, 104, 176, 235) } else { tiledock.core.Color.rgba(78, 86, 104, 232) }
+            let border = if kind is .App { tiledock.core.Color.rgba(140, 192, 255, 95) } else { tiledock.core.Color.rgba(255, 255, 255, 58) }
             fill_rounded_rect(mut canvas, dst, radius, bg.scale_alpha(op), clip)
-            draw_vertical_sheen(mut canvas, dst, radius, Color.rgba(255, 255, 255, 54).scale_alpha(op), clip)
+            draw_vertical_sheen(mut canvas, dst, radius, tiledock.core.Color.rgba(255, 255, 255, 54).scale_alpha(op), clip)
             stroke_rounded_rect(mut canvas, dst, radius, std.f32.max(1.0 * sc, 1.0), border.scale_alpha(op), clip)
             if first_alnum_upper(label) is .Some(letter) {
-                let fsz = clamp_f32(dst.h * 0.44, 11.0, 26.0)
+                let fsz = tiledock.core.clamp_f32(dst.h * 0.44, 11.0, 26.0)
                 let tw = r.theme.measure_text(letter, fsz, true)
                 let th = r.theme.line_height(fsz, true)
                 draw_text_line(
@@ -382,7 +382,7 @@ priv fn draw_fallback_badge(
                     dst.y + (dst.h - th) * 0.5,
                     fsz,
                     true,
-                    Color.rgba(246, 249, 255, 240).scale_alpha(op),
+                    tiledock.core.Color.rgba(246, 249, 255, 240).scale_alpha(op),
                     clip,
                 )
             }
@@ -391,9 +391,9 @@ priv fn draw_fallback_badge(
 
     if is_missing {
         let max_dot = std.f32.max(10.0 * sc, 6.0)
-        let dot_sz = clamp_f32(dst.w * 0.24, 6.0, max_dot)
-        let dot = Rect.new(dst.right() - dot_sz * 0.85, dst.y - dot_sz * 0.15, dot_sz, dot_sz)
-        fill_rounded_rect(mut canvas, dot, dot_sz * 0.5, MISSING_DOT_BG, clip)
+        let dot_sz = tiledock.core.clamp_f32(dst.w * 0.24, 6.0, max_dot)
+        let dot = tiledock.core.Rect.new(dst.right() - dot_sz * 0.85, dst.y - dot_sz * 0.15, dot_sz, dot_sz)
+        fill_rounded_rect(mut canvas, dot, dot_sz * 0.5, tiledock.core.MISSING_DOT_BG, clip)
     }
 }
 
@@ -401,16 +401,16 @@ priv fn draw_visual_for_path(
     r: Renderer,
     mut canvas: Canvas,
     path: str,
-    kind: ItemKind,
+    kind: tiledock.core.ItemKind,
     label: str,
     missing: bool,
-    dst: Rect,
+    dst: tiledock.core.Rect,
     icons: IconStore,
     req_px: u32,
     thumb_radius: f32,
     scale: f32,
     opacity: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if icons.lookup(path, kind, req_px) is .Some(img) {
         if kind.is_media() {
@@ -420,7 +420,7 @@ priv fn draw_visual_for_path(
                 dst,
                 thumb_radius,
                 std.f32.max(1.0 * scale, 1.0),
-                Color.rgba(255, 255, 255, 56).scale_alpha(opacity),
+                tiledock.core.Color.rgba(255, 255, 255, 56).scale_alpha(opacity),
                 clip,
             )
         } else {
@@ -435,13 +435,13 @@ priv fn draw_visual_for_path(
 pub fn draw_tile_preview_grid(
     r: Renderer,
     mut canvas: Canvas,
-    category: Category,
-    preview_px: Rect,
+    category: tiledock.core.Category,
+    preview_px: tiledock.core.Rect,
     icons: IconStore,
     icon_req_px: u32,
     scale: f32,
     opacity: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     let pad = 8.0 * scale
     let gap = 5.0 * scale
@@ -452,13 +452,13 @@ pub fn draw_tile_preview_grid(
         for i in 0u64..4 {
             let row = i / 2
             let col = i % 2
-            let slot = Rect.new(
+            let slot = tiledock.core.Rect.new(
                 preview_px.x + pad + col.to_f32() * (cell + gap),
                 preview_px.y + pad + row.to_f32() * (cell + gap),
                 cell,
                 cell,
             )
-            fill_rounded_rect(mut canvas, slot, THUMB_MINI_RADIUS * scale, Color.rgba(255, 255, 255, 14), clip)
+            fill_rounded_rect(mut canvas, slot, tiledock.core.THUMB_MINI_RADIUS * scale, tiledock.core.Color.rgba(255, 255, 255, 14), clip)
         }
         return
     }
@@ -467,7 +467,7 @@ pub fn draw_tile_preview_grid(
     for i in 0u64..take_n {
         let row = i / 2
         let col = i % 2
-        let slot = Rect.new(
+        let slot = tiledock.core.Rect.new(
             preview_px.x + pad + col.to_f32() * (cell + gap),
             preview_px.y + pad + row.to_f32() * (cell + gap),
             cell,
@@ -484,7 +484,7 @@ pub fn draw_tile_preview_grid(
             slot,
             icons,
             icon_req_px,
-            THUMB_MINI_RADIUS * scale,
+            tiledock.core.THUMB_MINI_RADIUS * scale,
             scale,
             opacity,
             clip,
@@ -498,24 +498,24 @@ pub fn draw_tile_preview_grid(
 priv fn draw_squircle_overflow_badge(
     r: Renderer,
     mut canvas: Canvas,
-    preview_px: Rect,
+    preview_px: tiledock.core.Rect,
     text: str,
     scale: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     let fsz = 9.5 * scale
     let tw = r.theme.measure_text(text, fsz, true)
     let th = r.theme.line_height(fsz, true)
     let bw = std.f32.max(tw + 8.0 * scale, 18.0 * scale)
     let bh = 14.5 * scale
-    let badge = Rect.new(
+    let badge = tiledock.core.Rect.new(
         preview_px.right() - bw - 4.0 * scale,
         preview_px.bottom() - bh - 4.0 * scale,
         bw,
         bh,
     )
-    fill_rounded_rect(mut canvas, badge, bh * 0.5, COUNT_BADGE_BG, clip)
-    stroke_rounded_rect(mut canvas, badge, bh * 0.5, 0.8 * scale, Color.rgba(255, 255, 255, 42), clip)
+    fill_rounded_rect(mut canvas, badge, bh * 0.5, tiledock.core.COUNT_BADGE_BG, clip)
+    stroke_rounded_rect(mut canvas, badge, bh * 0.5, 0.8 * scale, tiledock.core.Color.rgba(255, 255, 255, 42), clip)
     draw_text_line(
         mut canvas,
         r.theme,
@@ -532,26 +532,26 @@ priv fn draw_squircle_overflow_badge(
 priv fn draw_drop_plus_badge(
     r: Renderer,
     mut canvas: Canvas,
-    preview_px: Rect,
+    preview_px: tiledock.core.Rect,
     scale: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     let sz = 18.0 * scale
-    let badge = Rect.new(preview_px.right() - sz * 0.72, preview_px.y - sz * 0.28, sz, sz)
+    let badge = tiledock.core.Rect.new(preview_px.right() - sz * 0.72, preview_px.y - sz * 0.28, sz, sz)
     fill_rounded_rect(mut canvas, badge, sz * 0.5, r.theme.accent, clip)
     let cx = badge.center().x
     let cy = badge.center().y
     let arm = 4.5 * scale
     let thick = std.f32.max(2.0 * scale, 1.5)
-    let fg = Color.rgba(14, 18, 26, 255)
-    fill_rounded_rect(mut canvas, Rect.new(cx - arm, cy - thick * 0.5, arm * 2.0, thick), thick * 0.5, fg, clip)
-    fill_rounded_rect(mut canvas, Rect.new(cx - thick * 0.5, cy - arm, thick, arm * 2.0), thick * 0.5, fg, clip)
+    let fg = tiledock.core.Color.rgba(14, 18, 26, 255)
+    fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx - arm, cy - thick * 0.5, arm * 2.0, thick), thick * 0.5, fg, clip)
+    fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx - thick * 0.5, cy - arm, thick, arm * 2.0), thick * 0.5, fg, clip)
 }
 
 priv fn draw_status_banner(
     r: Renderer,
     mut canvas: Canvas,
-    container_px: Rect,
+    container_px: tiledock.core.Rect,
     status_banner: Option<str>,
     scale: f32,
 ) {
@@ -566,9 +566,9 @@ priv fn draw_status_banner(
         let th = r.theme.line_height(fsz, false)
         let bw = tw + 22.0 * scale
         let bh = 24.0 * scale
-        let brect = Rect.new(container_px.center().x - bw * 0.5, container_px.bottom() - bh - 6.0 * scale, bw, bh)
-        fill_rounded_rect(mut canvas, brect, bh * 0.5, Color.rgba(15, 18, 26, 240), .None)
-        stroke_rounded_rect(mut canvas, brect, bh * 0.5, 1.0 * scale, ACCENT_RING, .None)
+        let brect = tiledock.core.Rect.new(container_px.center().x - bw * 0.5, container_px.bottom() - bh - 6.0 * scale, bw, bh)
+        fill_rounded_rect(mut canvas, brect, bh * 0.5, tiledock.core.Color.rgba(15, 18, 26, 240), .None)
+        stroke_rounded_rect(mut canvas, brect, bh * 0.5, 1.0 * scale, tiledock.core.ACCENT_RING, .None)
         draw_text_line(
             mut canvas,
             r.theme,
@@ -586,7 +586,7 @@ priv fn draw_status_banner(
 priv fn draw_stage_overlay_pill(
     r: Renderer,
     mut canvas: Canvas,
-    stage_px: Rect,
+    stage_px: tiledock.core.Rect,
     text: str,
     accent: bool,
     scale: f32,
@@ -596,9 +596,9 @@ priv fn draw_stage_overlay_pill(
     let th = r.theme.line_height(fsz, true)
     let bw = tw + 22.0 * scale
     let bh = 26.0 * scale
-    let pill = Rect.new(stage_px.center().x - bw * 0.5, stage_px.bottom() - bh - 12.0 * scale, bw, bh)
-    let bg = if accent { Color.rgba(20, 38, 62, 232) } else { Color.rgba(14, 17, 26, 232) }
-    let border = if accent { ACCENT_RING } else { Color.rgba(255, 255, 255, 68) }
+    let pill = tiledock.core.Rect.new(stage_px.center().x - bw * 0.5, stage_px.bottom() - bh - 12.0 * scale, bw, bh)
+    let bg = if accent { tiledock.core.Color.rgba(20, 38, 62, 232) } else { tiledock.core.Color.rgba(14, 17, 26, 232) }
+    let border = if accent { tiledock.core.ACCENT_RING } else { tiledock.core.Color.rgba(255, 255, 255, 68) }
     fill_rounded_rect(mut canvas, pill, bh * 0.5, bg, .Some(stage_px))
     stroke_rounded_rect(mut canvas, pill, bh * 0.5, 1.0 * scale, border, .Some(stage_px))
     draw_text_line(
@@ -617,7 +617,7 @@ priv fn draw_stage_overlay_pill(
 priv fn draw_footer_pill(
     r: Renderer,
     mut canvas: Canvas,
-    rect_px: Rect,
+    rect_px: tiledock.core.Rect,
     label: str,
     glyph: FooterGlyph,
     active: bool,
@@ -626,20 +626,20 @@ priv fn draw_footer_pill(
 ) {
     let rad = rect_px.h * 0.5
     let bg = if hovered {
-        ACCENT_PILL_HOVER_BG
+        tiledock.core.ACCENT_PILL_HOVER_BG
     } else if active {
-        ACCENT_PILL_BG
+        tiledock.core.ACCENT_PILL_BG
     } else {
-        PILL_BG
+        tiledock.core.PILL_BG
     }
     let border = if hovered {
-        ACCENT_RING
+        tiledock.core.ACCENT_RING
     } else if active {
-        ACCENT_PILL_BORDER
+        tiledock.core.ACCENT_PILL_BORDER
     } else {
-        PILL_BORDER
+        tiledock.core.PILL_BORDER
     }
-    let fg = if hovered || active { r.theme.text_primary } else { Color.rgba(214, 222, 238, 240) }
+    let fg = if hovered || active { r.theme.text_primary } else { tiledock.core.Color.rgba(214, 222, 238, 240) }
     fill_rounded_rect(mut canvas, rect_px, rad, bg, .None)
     stroke_rounded_rect(mut canvas, rect_px, rad, 1.0 * scale, border, .None)
 
@@ -661,38 +661,38 @@ priv fn draw_footer_pill(
 
 pub fn Renderer.render_dock(
     r: Renderer,
-    bar: DockBarConfig,
-    layout: DockLayout,
-    state: UiState,
+    bar: tiledock.core.DockBarConfig,
+    layout: tiledock.core.DockLayout,
+    state: tiledock.core.UiState,
     bar_idx: u64,
     icons: IconStore,
     dpi_scale: f32,
-) -> BgraSurface {
-    let scale = sanitize_dpi_scale(dpi_scale)
-    let w = safe_surface_dim(layout.width, scale)
-    let h = safe_surface_dim(layout.height, scale)
+) -> tiledock.core.BgraSurface {
+    let scale = tiledock.core.sanitize_dpi_scale(dpi_scale)
+    let w = tiledock.core.safe_surface_dim(layout.width, scale)
+    let h = tiledock.core.safe_surface_dim(layout.height, scale)
     let canvas = Canvas.new(w, h)
 
-    let container_px = scale_rect(layout.container_rect, scale)
-    let dock_radius = DOCK_RADIUS * scale
+    let container_px = tiledock.core.scale_rect(layout.container_rect, scale)
+    let dock_radius = tiledock.core.DOCK_RADIUS * scale
     let unlocked = !bar.locked
 
     let is_hovered_bar = state.hovered_bar_idx == Option.Some(bar_idx)
-    let hovered_handle = is_hovered_bar && state.hovered_dock_hit == Option.Some(DockHit.DragHandle)
-    let hovered_lock = is_hovered_bar && state.hovered_dock_hit == Option.Some(DockHit.LockToggle)
-    let hovered_prev = is_hovered_bar && state.hovered_dock_hit == Option.Some(DockHit.ScrollPrev)
-    let hovered_next = is_hovered_bar && state.hovered_dock_hit == Option.Some(DockHit.ScrollNext)
+    let hovered_handle = is_hovered_bar && state.hovered_dock_hit == Option.Some(tiledock.core.DockHit.DragHandle)
+    let hovered_lock = is_hovered_bar && state.hovered_dock_hit == Option.Some(tiledock.core.DockHit.LockToggle)
+    let hovered_prev = is_hovered_bar && state.hovered_dock_hit == Option.Some(tiledock.core.DockHit.ScrollPrev)
+    let hovered_next = is_hovered_bar && state.hovered_dock_hit == Option.Some(tiledock.core.DockHit.ScrollNext)
     let hovered_add = is_hovered_bar
-        && (state.hovered_dock_hit == Option.Some(DockHit.AddCategory) || state.hovered_add_category)
+        && (state.hovered_dock_hit == Option.Some(tiledock.core.DockHit.AddCategory) || state.hovered_add_category)
 
     draw_soft_shadow(mut canvas, container_px, dock_radius, scale)
     if unlocked {
-        fill_rounded_rect(mut canvas, container_px.inflate(3.5 * scale), dock_radius + 3.0 * scale, UNLOCKED_GLOW, .None)
+        fill_rounded_rect(mut canvas, container_px.inflate(3.5 * scale), dock_radius + 3.0 * scale, tiledock.core.UNLOCKED_GLOW, .None)
     }
-    let border_col = if unlocked { Color.rgba(245, 176, 65, 110) } else { r.theme.dock_border }
-    draw_frosted_glass_card(mut canvas, container_px, dock_radius, r.theme.dock_bg, DOCK_TOP_SHEEN, border_col, scale)
+    let border_col = if unlocked { tiledock.core.Color.rgba(245, 176, 65, 110) } else { r.theme.dock_border }
+    draw_frosted_glass_card(mut canvas, container_px, dock_radius, r.theme.dock_bg, tiledock.core.DOCK_TOP_SHEEN, border_col, scale)
     if unlocked {
-        stroke_dashed_rounded_rect(mut canvas, container_px.inflate(-0.5 * scale), dock_radius, 1.6 * scale, UNLOCKED_BORDER, scale, .None)
+        stroke_dashed_rounded_rect(mut canvas, container_px.inflate(-0.5 * scale), dock_radius, 1.6 * scale, tiledock.core.UNLOCKED_BORDER, scale, .None)
     }
 
     draw_dock_leading_controls(r, mut canvas, layout, unlocked, hovered_handle, hovered_lock, scale)
@@ -700,7 +700,7 @@ pub fn Renderer.render_dock(
     if bar.categories.is_empty() {
         let msg = if unlocked { "Drag bar · Click Lock" } else { "Drop shortcuts here" }
         let fsz = 12.0 * scale
-        let vp_px = scale_rect(layout.tile_viewport_rect, scale)
+        let vp_px = tiledock.core.scale_rect(layout.tile_viewport_rect, scale)
         let text = r.theme.truncate_single_line(msg, std.f32.max(vp_px.w - 8.0 * scale, 32.0 * scale), fsz, false)
         let tw = r.theme.measure_text(text, fsz, false)
         let th = r.theme.line_height(fsz, false)
@@ -712,7 +712,7 @@ pub fn Renderer.render_dock(
             vp_px.y + (vp_px.h - th) * 0.5,
             fsz,
             false,
-            if unlocked { EDIT_TEXT } else { r.theme.text_muted },
+            if unlocked { tiledock.core.EDIT_TEXT } else { r.theme.text_muted },
             .Some(vp_px),
         )
         draw_add_category_button(r, mut canvas, layout.add_category_rect, true, hovered_add, scale)
@@ -737,15 +737,15 @@ pub fn Renderer.render_dock(
         }
     }
 
-    let tile_vp_px = scale_rect(layout.tile_viewport_rect, scale)
-    let tile_clip: Option<Rect> = .Some(tile_vp_px)
-    let icon_req_px = preview_icon_px(scale)
+    let tile_vp_px = tiledock.core.scale_rect(layout.tile_viewport_rect, scale)
+    let tile_clip: Option<tiledock.core.Rect> = .Some(tile_vp_px)
+    let icon_req_px = tiledock.core.preview_icon_px(scale)
 
     for idx in 0u64..bar.categories.len() {
         if idx >= layout.tile_rects.len() || idx >= layout.preview_rects.len() {
             continue
         }
-        let tile_px = scale_rect(layout.tile_rects[idx], scale)
+        let tile_px = tiledock.core.scale_rect(layout.tile_rects[idx], scale)
         if tile_px.right() < tile_vp_px.x || tile_px.x > tile_vp_px.right()
             || tile_px.bottom() < tile_vp_px.y || tile_px.y > tile_vp_px.bottom()
         {
@@ -754,24 +754,24 @@ pub fn Renderer.render_dock(
 
         let is_active = state.mode.active_target() == Option.Some((bar_idx, idx))
         let is_hovered = is_hovered_bar
-            && (state.hovered_dock_hit == Option.Some(DockHit.Tile(idx))
+            && (state.hovered_dock_hit == Option.Some(tiledock.core.DockHit.Tile(idx))
                 || state.hovered_tile == Option.Some(idx))
         let is_drop = state.drop_target_tile == Option.Some((bar_idx, idx))
         let is_dragging = state.dragging_tile == Option.Some((bar_idx, idx))
 
         let lift_y = if is_hovered || is_active || is_drop { -1.5 * scale } else { 0.0 }
-        let raw_preview = scale_rect(layout.preview_rects[idx], scale)
-        let preview_px = Rect.new(raw_preview.x, raw_preview.y + lift_y, raw_preview.w, raw_preview.h)
-        let tile_radius = TILE_RADIUS * scale
+        let raw_preview = tiledock.core.scale_rect(layout.preview_rects[idx], scale)
+        let preview_px = tiledock.core.Rect.new(raw_preview.x, raw_preview.y + lift_y, raw_preview.w, raw_preview.h)
+        let tile_radius = tiledock.core.TILE_RADIUS * scale
 
         if is_drop {
-            fill_rounded_rect(mut canvas, preview_px.inflate(4.0 * scale), tile_radius + 3.0 * scale, Color.rgba(99, 179, 255, 34), tile_clip)
+            fill_rounded_rect(mut canvas, preview_px.inflate(4.0 * scale), tile_radius + 3.0 * scale, tiledock.core.Color.rgba(99, 179, 255, 34), tile_clip)
         } else if is_active {
-            fill_rounded_rect(mut canvas, preview_px.inflate(3.0 * scale), tile_radius + 2.0 * scale, Color.rgba(99, 179, 255, 24), tile_clip)
+            fill_rounded_rect(mut canvas, preview_px.inflate(3.0 * scale), tile_radius + 2.0 * scale, tiledock.core.Color.rgba(99, 179, 255, 24), tile_clip)
         }
 
         let tray_bg = if is_drop {
-            DROP_BG
+            tiledock.core.DROP_BG
         } else if is_active {
             r.theme.tile_active_bg
         } else if is_hovered {
@@ -785,7 +785,7 @@ pub fn Renderer.render_dock(
             mut canvas,
             preview_px,
             tile_radius,
-            Color.rgba(255, 255, 255, if is_hovered || is_active { 26u8 } else { 15u8 }),
+            tiledock.core.Color.rgba(255, 255, 255, if is_hovered || is_active { 26u8 } else { 15u8 }),
             tile_clip,
         )
 
@@ -802,14 +802,14 @@ pub fn Renderer.render_dock(
         )
 
         if is_drop {
-            stroke_rounded_rect(mut canvas, preview_px, tile_radius, 2.0 * scale, DROP_BORDER, tile_clip)
+            stroke_rounded_rect(mut canvas, preview_px, tile_radius, 2.0 * scale, tiledock.core.DROP_BORDER, tile_clip)
             draw_drop_plus_badge(r, mut canvas, preview_px, scale, tile_clip)
         } else if is_active {
-            stroke_rounded_rect(mut canvas, preview_px, tile_radius, 1.75 * scale, ACCENT_RING, tile_clip)
+            stroke_rounded_rect(mut canvas, preview_px, tile_radius, 1.75 * scale, tiledock.core.ACCENT_RING, tile_clip)
         } else if is_dragging {
-            stroke_dashed_rounded_rect(mut canvas, preview_px, tile_radius, 1.5 * scale, EDIT_BORDER, scale, tile_clip)
+            stroke_dashed_rounded_rect(mut canvas, preview_px, tile_radius, 1.5 * scale, tiledock.core.EDIT_BORDER, scale, tile_clip)
         } else if is_hovered {
-            stroke_rounded_rect(mut canvas, preview_px, tile_radius, 1.25 * scale, TILE_HOVER_BORDER, tile_clip)
+            stroke_rounded_rect(mut canvas, preview_px, tile_radius, 1.25 * scale, tiledock.core.TILE_HOVER_BORDER, tile_clip)
         } else {
             stroke_rounded_rect(mut canvas, preview_px, tile_radius, 1.0 * scale, r.theme.tile_border, tile_clip)
         }
@@ -820,7 +820,7 @@ pub fn Renderer.render_dock(
         }
 
         if state.edit_mode {
-            draw_grip_dots(mut canvas, preview_px.center().x, preview_px.y + 5.0 * scale, 3, scale, EDIT_TEXT, tile_clip)
+            draw_grip_dots(mut canvas, preview_px.center().x, preview_px.y + 5.0 * scale, 3, scale, tiledock.core.EDIT_TEXT, tile_clip)
         }
 
         let label_fsz = 12.0 * scale
@@ -832,7 +832,7 @@ pub fn Renderer.render_dock(
         let label_color = if is_active || is_hovered || is_drop {
             r.theme.text_primary
         } else {
-            Color.rgba(230, 234, 244, 245)
+            tiledock.core.Color.rgba(230, 234, 244, 245)
         }
         draw_text_line_shadowed(mut canvas, r.theme, label_text, label_x, label_y, label_fsz, label_semi, label_color, scale, tile_clip)
 
@@ -840,7 +840,7 @@ pub fn Renderer.render_dock(
             let bar_w = 20.0 * scale
             let bar_h = 3.0 * scale
             let ind_y = std.f32.min(tile_px.bottom() + 1.0 * scale, container_px.bottom() - bar_h - 3.0 * scale)
-            let ind = Rect.new(tile_px.center().x - bar_w * 0.5, ind_y, bar_w, bar_h)
+            let ind = tiledock.core.Rect.new(tile_px.center().x - bar_w * 0.5, ind_y, bar_w, bar_h)
             fill_rounded_rect(mut canvas, ind, bar_h * 0.5, r.theme.accent, tile_clip)
         }
     }
@@ -860,13 +860,13 @@ pub fn Renderer.render_dock(
 
 pub fn Renderer.render_panel(
     r: Renderer,
-    category: Category,
-    layout: PanelLayout,
-    state: UiState,
+    category: tiledock.core.Category,
+    layout: tiledock.core.PanelLayout,
+    state: tiledock.core.UiState,
     icons: IconStore,
-    media_frame: Option<MediaFrame>,
+    media_frame: Option<tiledock.core.MediaFrame>,
     dpi_scale: f32,
-) -> BgraSurface {
+) -> tiledock.core.BgraSurface {
     if state.media_viewer is .Some(viewer) {
         if layout.is_media_viewer {
             return r.render_media_viewer(viewer, layout, state, icons, media_frame, dpi_scale)
@@ -878,13 +878,13 @@ pub fn Renderer.render_panel(
         }
     }
 
-    let scale = sanitize_dpi_scale(dpi_scale)
-    let w = safe_surface_dim(layout.width, scale)
-    let h = safe_surface_dim(layout.height, scale)
+    let scale = tiledock.core.sanitize_dpi_scale(dpi_scale)
+    let w = tiledock.core.safe_surface_dim(layout.width, scale)
+    let h = tiledock.core.safe_surface_dim(layout.height, scale)
     let canvas = Canvas.new(w, h)
 
-    let container_px = scale_rect(layout.container_rect, scale)
-    let panel_radius = PANEL_RADIUS * scale
+    let container_px = tiledock.core.scale_rect(layout.container_rect, scale)
+    let panel_radius = tiledock.core.PANEL_RADIUS * scale
 
     draw_soft_shadow(mut canvas, container_px, panel_radius, scale)
     draw_frosted_glass_card(
@@ -892,34 +892,34 @@ pub fn Renderer.render_panel(
         container_px,
         panel_radius,
         r.theme.panel_bg,
-        PANEL_TOP_SHEEN,
-        if state.drop_target_panel { DROP_BORDER } else { r.theme.panel_border },
+        tiledock.core.PANEL_TOP_SHEEN,
+        if state.drop_target_panel { tiledock.core.DROP_BORDER } else { r.theme.panel_border },
         scale,
     )
     if state.drop_target_panel {
-        stroke_rounded_rect(mut canvas, container_px, panel_radius, 2.0 * scale, DROP_BORDER, .None)
+        stroke_rounded_rect(mut canvas, container_px, panel_radius, 2.0 * scale, tiledock.core.DROP_BORDER, .None)
     }
 
-    let header_px = scale_rect(layout.header_rect, scale)
-    let edit_px = scale_rect(layout.edit_toggle_rect, scale)
-    let edit_hovered = state.hovered_panel_hit == Option.Some(PanelHit.EditToggle)
+    let header_px = tiledock.core.scale_rect(layout.header_rect, scale)
+    let edit_px = tiledock.core.scale_rect(layout.edit_toggle_rect, scale)
+    let edit_hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.EditToggle)
 
     let edit_bg = if state.edit_mode {
-        EDIT_BG
+        tiledock.core.EDIT_BG
     } else if edit_hovered {
-        PILL_HOVER_BG
+        tiledock.core.PILL_HOVER_BG
     } else {
-        PILL_BG
+        tiledock.core.PILL_BG
     }
     let edit_border = if state.edit_mode {
-        EDIT_BORDER
+        tiledock.core.EDIT_BORDER
     } else if edit_hovered {
-        PILL_HOVER_BORDER
+        tiledock.core.PILL_HOVER_BORDER
     } else {
-        PILL_BORDER
+        tiledock.core.PILL_BORDER
     }
     let edit_fg = if state.edit_mode {
-        EDIT_TEXT
+        tiledock.core.EDIT_TEXT
     } else if edit_hovered {
         r.theme.text_primary
     } else {
@@ -946,11 +946,11 @@ pub fn Renderer.render_panel(
 
     let right_controls_x = edit_px.x
     if layout.add_items_button_rect is .Some(add_logical) {
-        let add_px = scale_rect(add_logical, scale)
-        let add_hovered = state.hovered_panel_hit == Option.Some(PanelHit.AddItemsButton)
-        let add_bg = if add_hovered { ACCENT_PILL_HOVER_BG } else { ACCENT_PILL_BG }
-        let add_border = if add_hovered { ACCENT_RING } else { ACCENT_PILL_BORDER }
-        let add_fg = if add_hovered { r.theme.text_primary } else { Color.rgba(194, 226, 255, 255) }
+        let add_px = tiledock.core.scale_rect(add_logical, scale)
+        let add_hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.AddItemsButton)
+        let add_bg = if add_hovered { tiledock.core.ACCENT_PILL_HOVER_BG } else { tiledock.core.ACCENT_PILL_BG }
+        let add_border = if add_hovered { tiledock.core.ACCENT_RING } else { tiledock.core.ACCENT_PILL_BORDER }
+        let add_fg = if add_hovered { r.theme.text_primary } else { tiledock.core.Color.rgba(194, 226, 255, 255) }
         let add_r = add_px.h * 0.5
         fill_rounded_rect(mut canvas, add_px, add_r, add_bg, .None)
         stroke_rounded_rect(mut canvas, add_px, add_r, 1.0 * scale, add_border, .None)
@@ -980,23 +980,23 @@ pub fn Renderer.render_panel(
         "Click to lock"
     }
     let hint_bg = if state.edit_mode {
-        EDIT_BG
+        tiledock.core.EDIT_BG
     } else if state.mode.is_locked() {
-        ACCENT_SOFT
+        tiledock.core.ACCENT_SOFT
     } else {
-        Color.rgba(255, 255, 255, 12)
+        tiledock.core.Color.rgba(255, 255, 255, 12)
     }
     let hint_border = if state.edit_mode {
-        EDIT_BORDER
+        tiledock.core.EDIT_BORDER
     } else if state.mode.is_locked() {
-        Color.rgba(99, 179, 255, 110)
+        tiledock.core.Color.rgba(99, 179, 255, 110)
     } else {
-        Color.rgba(255, 255, 255, 22)
+        tiledock.core.Color.rgba(255, 255, 255, 22)
     }
     let hint_fg = if state.edit_mode {
-        EDIT_TEXT
+        tiledock.core.EDIT_TEXT
     } else if state.mode.is_locked() {
-        Color.rgba(178, 218, 255, 255)
+        tiledock.core.Color.rgba(178, 218, 255, 255)
     } else {
         r.theme.text_muted
     }
@@ -1007,7 +1007,7 @@ pub fn Renderer.render_panel(
     let hint_h = 22.0 * scale
     let hint_x = right_controls_x - 6.0 * scale - hint_w
     if hint_x >= header_px.x + 115.0 * scale {
-        let hint_rect = Rect.new(hint_x, header_px.y + (header_px.h - hint_h) * 0.5, hint_w, hint_h)
+        let hint_rect = tiledock.core.Rect.new(hint_x, header_px.y + (header_px.h - hint_h) * 0.5, hint_w, hint_h)
         fill_rounded_rect(mut canvas, hint_rect, hint_h * 0.5, hint_bg, .None)
         stroke_rounded_rect(mut canvas, hint_rect, hint_h * 0.5, 1.0 * scale, hint_border, .None)
         draw_text_line(
@@ -1049,8 +1049,8 @@ pub fn Renderer.render_panel(
         .None,
     )
 
-    let count_rect = Rect.new(header_px.x + title_tw + 8.0 * scale, header_px.y + (header_px.h - count_h) * 0.5, count_w, count_h)
-    fill_rounded_rect(mut canvas, count_rect, count_h * 0.5, PILL_BG, .None)
+    let count_rect = tiledock.core.Rect.new(header_px.x + title_tw + 8.0 * scale, header_px.y + (header_px.h - count_h) * 0.5, count_w, count_h)
+    fill_rounded_rect(mut canvas, count_rect, count_h * 0.5, tiledock.core.PILL_BG, .None)
     draw_text_line(
         mut canvas,
         r.theme,
@@ -1063,16 +1063,16 @@ pub fn Renderer.render_panel(
         .None,
     )
 
-    let divider = Rect.new(
+    let divider = tiledock.core.Rect.new(
         container_px.x + 14.0 * scale,
         header_px.bottom() + 4.0 * scale,
         container_px.w - 28.0 * scale,
         std.f32.max(1.0 * scale, 1.0),
     )
-    fill_rounded_rect(mut canvas, divider, 0.0, PANEL_DIVIDER, .None)
+    fill_rounded_rect(mut canvas, divider, 0.0, tiledock.core.PANEL_DIVIDER, .None)
 
-    let viewport_px = scale_rect(layout.viewport_rect, scale)
-    let clip: Option<Rect> = .Some(viewport_px)
+    let viewport_px = tiledock.core.scale_rect(layout.viewport_rect, scale)
+    let clip: Option<tiledock.core.Rect> = .Some(viewport_px)
 
     if category.items.is_empty() {
         let empty_msg = "Empty folder — drop files here"
@@ -1091,7 +1091,7 @@ pub fn Renderer.render_panel(
             clip,
         )
     } else {
-        let item_req_px = item_icon_px(scale)
+        let item_req_px = tiledock.core.item_icon_px(scale)
         let icon_draw_size = 48.0 * scale
         let label_fsz = 11.5 * scale
         let label_lh = r.theme.line_height(label_fsz, false)
@@ -1100,7 +1100,7 @@ pub fn Renderer.render_panel(
             if idx >= layout.item_rects.len() {
                 continue
             }
-            let item_px = scale_rect(layout.item_rects[idx], scale)
+            let item_px = tiledock.core.scale_rect(layout.item_rects[idx], scale)
             if item_px.bottom() < viewport_px.y || item_px.y > viewport_px.bottom() {
                 continue
             }
@@ -1111,27 +1111,27 @@ pub fn Renderer.render_panel(
                 .Some(d) => d.item_idx == idx,
                 .None => false,
             }
-            let item_r = ITEM_RADIUS * scale
+            let item_r = tiledock.core.ITEM_RADIUS * scale
 
             if is_focused {
-                fill_rounded_rect(mut canvas, item_px, item_r, ACCENT_SOFT, clip)
-                stroke_rounded_rect(mut canvas, item_px.inflate(-1.0 * scale), item_r - 1.0 * scale, 2.0 * scale, ACCENT_RING, clip)
+                fill_rounded_rect(mut canvas, item_px, item_r, tiledock.core.ACCENT_SOFT, clip)
+                stroke_rounded_rect(mut canvas, item_px.inflate(-1.0 * scale), item_r - 1.0 * scale, 2.0 * scale, tiledock.core.ACCENT_RING, clip)
             } else if is_hovered {
                 fill_rounded_rect(mut canvas, item_px, item_r, r.theme.item_hover_bg, clip)
-                stroke_rounded_rect(mut canvas, item_px, item_r, 1.0 * scale, Color.rgba(255, 255, 255, 34), clip)
+                stroke_rounded_rect(mut canvas, item_px, item_r, 1.0 * scale, tiledock.core.Color.rgba(255, 255, 255, 34), clip)
             } else if state.edit_mode {
-                fill_rounded_rect(mut canvas, item_px, item_r, Color.rgba(255, 255, 255, 10), clip)
-                stroke_rounded_rect(mut canvas, item_px, item_r, 1.0 * scale, Color.rgba(245, 176, 65, 58), clip)
+                fill_rounded_rect(mut canvas, item_px, item_r, tiledock.core.Color.rgba(255, 255, 255, 10), clip)
+                stroke_rounded_rect(mut canvas, item_px, item_r, 1.0 * scale, tiledock.core.Color.rgba(245, 176, 65, 58), clip)
             }
 
             if is_dragged {
-                stroke_dashed_rounded_rect(mut canvas, item_px.inflate(-1.0 * scale), item_r, 1.5 * scale, ACCENT_RING, scale, clip)
+                stroke_dashed_rounded_rect(mut canvas, item_px.inflate(-1.0 * scale), item_r, 1.5 * scale, tiledock.core.ACCENT_RING, scale, clip)
             }
             if state.edit_mode {
-                draw_grip_dots(mut canvas, item_px.right() - 12.0 * scale, item_px.y + 8.0 * scale, 2, scale, EDIT_TEXT, clip)
+                draw_grip_dots(mut canvas, item_px.right() - 12.0 * scale, item_px.y + 8.0 * scale, 2, scale, tiledock.core.EDIT_TEXT, clip)
             }
 
-            let icon_rect = Rect.new(item_px.x + (item_px.w - icon_draw_size) * 0.5, item_px.y + 8.0 * scale, icon_draw_size, icon_draw_size)
+            let icon_rect = tiledock.core.Rect.new(item_px.x + (item_px.w - icon_draw_size) * 0.5, item_px.y + 8.0 * scale, icon_draw_size, icon_draw_size)
             draw_visual_for_path(
                 r,
                 mut canvas,
@@ -1142,7 +1142,7 @@ pub fn Renderer.render_panel(
                 icon_rect,
                 icons,
                 item_req_px,
-                THUMB_ITEM_RADIUS * scale,
+                tiledock.core.THUMB_ITEM_RADIUS * scale,
                 scale,
                 if is_dragged { 0.45f32 } else { 1.0f32 },
                 clip,
@@ -1168,11 +1168,11 @@ pub fn Renderer.render_panel(
     }
 
     if layout.scrollbar_track_rect() is .Some(track) {
-        let track_px = scale_rect(track, scale)
-        fill_rounded_rect(mut canvas, track_px, track_px.w * 0.5, SCROLLBAR_TRACK, .None)
+        let track_px = tiledock.core.scale_rect(track, scale)
+        fill_rounded_rect(mut canvas, track_px, track_px.w * 0.5, tiledock.core.SCROLLBAR_TRACK, .None)
         if layout.scrollbar_thumb_rect(state.scroll_offset) is .Some(thumb) {
-            let thumb_px = scale_rect(thumb, scale)
-            fill_rounded_rect(mut canvas, thumb_px, thumb_px.w * 0.5, SCROLLBAR_THUMB, .None)
+            let thumb_px = tiledock.core.scale_rect(thumb, scale)
+            fill_rounded_rect(mut canvas, thumb_px, thumb_px.w * 0.5, tiledock.core.SCROLLBAR_THUMB, .None)
         }
     }
 
@@ -1182,36 +1182,36 @@ pub fn Renderer.render_panel(
 
 pub fn Renderer.render_explorer_panel(
     r: Renderer,
-    category: Category,
-    explorer: ExplorerState,
-    layout: PanelLayout,
-    state: UiState,
+    category: tiledock.core.Category,
+    explorer: tiledock.core.ExplorerState,
+    layout: tiledock.core.PanelLayout,
+    state: tiledock.core.UiState,
     icons: IconStore,
     dpi_scale: f32,
-) -> BgraSurface {
-    let scale = sanitize_dpi_scale(dpi_scale)
-    let w = safe_surface_dim(layout.width, scale)
-    let h = safe_surface_dim(layout.height, scale)
+) -> tiledock.core.BgraSurface {
+    let scale = tiledock.core.sanitize_dpi_scale(dpi_scale)
+    let w = tiledock.core.safe_surface_dim(layout.width, scale)
+    let h = tiledock.core.safe_surface_dim(layout.height, scale)
     let canvas = Canvas.new(w, h)
 
-    let container_px = scale_rect(layout.container_rect, scale)
-    let panel_radius = PANEL_RADIUS * scale
+    let container_px = tiledock.core.scale_rect(layout.container_rect, scale)
+    let panel_radius = tiledock.core.PANEL_RADIUS * scale
 
     draw_soft_shadow(mut canvas, container_px, panel_radius, scale)
-    draw_frosted_glass_card(mut canvas, container_px, panel_radius, r.theme.panel_bg, PANEL_TOP_SHEEN, r.theme.panel_border, scale)
+    draw_frosted_glass_card(mut canvas, container_px, panel_radius, r.theme.panel_bg, tiledock.core.PANEL_TOP_SHEEN, r.theme.panel_border, scale)
 
-    let header_px = scale_rect(layout.header_rect, scale)
+    let header_px = tiledock.core.scale_rect(layout.header_rect, scale)
     let title_left_x = header_px.x
     let title_right_x = header_px.right()
     let row1_cy = header_px.y + 17.0 * scale
 
     if layout.back_button_rect is .Some(back_logical) {
-        let back_px = scale_rect(back_logical, scale)
+        let back_px = tiledock.core.scale_rect(back_logical, scale)
         let enabled = explorer.can_go_back()
-        let hovered = enabled && state.hovered_panel_hit == Option.Some(PanelHit.BackButton)
-        let bg = if !enabled { DISABLED_PILL_BG } else if hovered { ACCENT_PILL_HOVER_BG } else { PILL_BG }
-        let border = if !enabled { DISABLED_PILL_BORDER } else if hovered { ACCENT_RING } else { PILL_BORDER }
-        let fg = if !enabled { DISABLED_TEXT } else { r.theme.text_primary }
+        let hovered = enabled && state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.BackButton)
+        let bg = if !enabled { tiledock.core.DISABLED_PILL_BG } else if hovered { tiledock.core.ACCENT_PILL_HOVER_BG } else { tiledock.core.PILL_BG }
+        let border = if !enabled { tiledock.core.DISABLED_PILL_BORDER } else if hovered { tiledock.core.ACCENT_RING } else { tiledock.core.PILL_BORDER }
+        let fg = if !enabled { tiledock.core.DISABLED_TEXT } else { r.theme.text_primary }
         fill_rounded_rect(mut canvas, back_px, back_px.h * 0.5, bg, .None)
         stroke_rounded_rect(mut canvas, back_px, back_px.h * 0.5, 1.0 * scale, border, .None)
         draw_left_arrow(mut canvas, back_px.center().x, back_px.center().y, 4.8 * scale, scale, fg)
@@ -1219,12 +1219,12 @@ pub fn Renderer.render_explorer_panel(
     }
 
     if layout.forward_button_rect is .Some(fwd_logical) {
-        let fwd_px = scale_rect(fwd_logical, scale)
+        let fwd_px = tiledock.core.scale_rect(fwd_logical, scale)
         let enabled = explorer.can_go_forward()
-        let hovered = enabled && state.hovered_panel_hit == Option.Some(PanelHit.ForwardButton)
-        let bg = if !enabled { DISABLED_PILL_BG } else if hovered { ACCENT_PILL_HOVER_BG } else { PILL_BG }
-        let border = if !enabled { DISABLED_PILL_BORDER } else if hovered { ACCENT_RING } else { PILL_BORDER }
-        let fg = if !enabled { DISABLED_TEXT } else { r.theme.text_primary }
+        let hovered = enabled && state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.ForwardButton)
+        let bg = if !enabled { tiledock.core.DISABLED_PILL_BG } else if hovered { tiledock.core.ACCENT_PILL_HOVER_BG } else { tiledock.core.PILL_BG }
+        let border = if !enabled { tiledock.core.DISABLED_PILL_BORDER } else if hovered { tiledock.core.ACCENT_RING } else { tiledock.core.PILL_BORDER }
+        let fg = if !enabled { tiledock.core.DISABLED_TEXT } else { r.theme.text_primary }
         fill_rounded_rect(mut canvas, fwd_px, fwd_px.h * 0.5, bg, .None)
         stroke_rounded_rect(mut canvas, fwd_px, fwd_px.h * 0.5, 1.0 * scale, border, .None)
         draw_right_arrow(mut canvas, fwd_px.center().x, fwd_px.center().y, 4.8 * scale, scale, fg)
@@ -1232,10 +1232,10 @@ pub fn Renderer.render_explorer_panel(
     }
 
     if layout.open_explorer_button_rect is .Some(open_logical) {
-        let open_px = scale_rect(open_logical, scale)
-        let hovered = state.hovered_panel_hit == Option.Some(PanelHit.OpenInExplorerButton)
-        let bg = if hovered { PILL_HOVER_BG } else { PILL_BG }
-        let border = if hovered { PILL_HOVER_BORDER } else { PILL_BORDER }
+        let open_px = tiledock.core.scale_rect(open_logical, scale)
+        let hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.OpenInExplorerButton)
+        let bg = if hovered { tiledock.core.PILL_HOVER_BG } else { tiledock.core.PILL_BG }
+        let border = if hovered { tiledock.core.PILL_HOVER_BORDER } else { tiledock.core.PILL_BORDER }
         let fg = if hovered { r.theme.text_primary } else { r.theme.text_muted }
         fill_rounded_rect(mut canvas, open_px, open_px.h * 0.5, bg, .None)
         stroke_rounded_rect(mut canvas, open_px, open_px.h * 0.5, 1.0 * scale, border, .None)
@@ -1265,9 +1265,9 @@ pub fn Renderer.render_explorer_panel(
     let title_th = r.theme.line_height(title_fsz, true)
     draw_text_line(mut canvas, r.theme, title_text, title_left_x, row1_cy - title_th * 0.5, title_fsz, true, r.theme.text_primary, .None)
 
-    let count_rect = Rect.new(title_left_x + title_tw + 8.0 * scale, row1_cy - count_h * 0.5, count_w, count_h)
+    let count_rect = tiledock.core.Rect.new(title_left_x + title_tw + 8.0 * scale, row1_cy - count_h * 0.5, count_w, count_h)
     if count_rect.right() <= title_right_x + 2.0 * scale {
-        fill_rounded_rect(mut canvas, count_rect, count_h * 0.5, PILL_BG, .None)
+        fill_rounded_rect(mut canvas, count_rect, count_h * 0.5, tiledock.core.PILL_BG, .None)
         draw_text_line(
             mut canvas,
             r.theme,
@@ -1288,41 +1288,41 @@ pub fn Renderer.render_explorer_panel(
     let has_prev = false
     for pos in 0u64..crumb_count {
         let seg = layout.breadcrumb_rects[pos]
-        let pill_px = scale_rect(seg.rect, scale)
+        let pill_px = tiledock.core.scale_rect(seg.rect, scale)
         if has_prev {
             let mid_x = (prev_right + pill_px.x) * 0.5
             let cy = pill_px.center().y
-            if seg.seg_idx > prev_idx + 1 {
+            if seg.index > prev_idx + 1 {
                 let dots = "…"
                 let dw = r.theme.measure_text(dots, crumb_fsz, false)
                 let dh = r.theme.line_height(crumb_fsz, false)
                 draw_text_line(mut canvas, r.theme, dots, mid_x - dw * 0.5, cy - dh * 0.5, crumb_fsz, false, r.theme.text_muted, .None)
-                draw_right_chevron(mut canvas, prev_right + 5.0 * scale, cy, 3.0 * scale, scale, Color.rgba(168, 176, 194, 170), .None)
-                draw_right_chevron(mut canvas, pill_px.x - 5.0 * scale, cy, 3.0 * scale, scale, Color.rgba(168, 176, 194, 170), .None)
+                draw_right_chevron(mut canvas, prev_right + 5.0 * scale, cy, 3.0 * scale, scale, tiledock.core.Color.rgba(168, 176, 194, 170), .None)
+                draw_right_chevron(mut canvas, pill_px.x - 5.0 * scale, cy, 3.0 * scale, scale, tiledock.core.Color.rgba(168, 176, 194, 170), .None)
             } else {
-                draw_right_chevron(mut canvas, mid_x, cy, 3.2 * scale, scale, Color.rgba(168, 176, 194, 185), .None)
+                draw_right_chevron(mut canvas, mid_x, cy, 3.2 * scale, scale, tiledock.core.Color.rgba(168, 176, 194, 185), .None)
             }
         }
         let is_current = pos + 1 == crumb_count
-        let is_hovered = state.hovered_panel_hit == Option.Some(PanelHit.Breadcrumb(seg.seg_idx))
+        let is_hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.Breadcrumb(seg.index))
         let bg = if is_hovered {
-            BREADCRUMB_HOVER_BG
+            tiledock.core.BREADCRUMB_HOVER_BG
         } else if is_current {
-            BREADCRUMB_ACTIVE_BG
+            tiledock.core.BREADCRUMB_ACTIVE_BG
         } else {
-            BREADCRUMB_BG
+            tiledock.core.BREADCRUMB_BG
         }
         let border = if is_hovered {
-            ACCENT_PILL_BORDER
+            tiledock.core.ACCENT_PILL_BORDER
         } else if is_current {
-            Color.rgba(99, 179, 255, 76)
+            tiledock.core.Color.rgba(99, 179, 255, 76)
         } else {
-            Color.rgba(255, 255, 255, 22)
+            tiledock.core.Color.rgba(255, 255, 255, 22)
         }
         let fg = if is_hovered {
             r.theme.text_primary
         } else if is_current {
-            Color.rgba(224, 238, 255, 255)
+            tiledock.core.Color.rgba(224, 238, 255, 255)
         } else {
             r.theme.text_muted
         }
@@ -1334,15 +1334,15 @@ pub fn Renderer.render_explorer_panel(
         let th = r.theme.line_height(crumb_fsz, semi)
         draw_text_line(mut canvas, r.theme, clipped, pill_px.x + (pill_px.w - tw) * 0.5, pill_px.y + (pill_px.h - th) * 0.5, crumb_fsz, semi, fg, .None)
         prev_right = pill_px.right()
-        prev_idx = seg.seg_idx
+        prev_idx = seg.index
         has_prev = true
     }
 
-    let divider = Rect.new(container_px.x + 16.0 * scale, header_px.bottom() + 4.0 * scale, container_px.w - 32.0 * scale, std.f32.max(1.0 * scale, 1.0))
-    fill_rounded_rect(mut canvas, divider, 0.0, PANEL_DIVIDER, .None)
+    let divider = tiledock.core.Rect.new(container_px.x + 16.0 * scale, header_px.bottom() + 4.0 * scale, container_px.w - 32.0 * scale, std.f32.max(1.0 * scale, 1.0))
+    fill_rounded_rect(mut canvas, divider, 0.0, tiledock.core.PANEL_DIVIDER, .None)
 
-    let viewport_px = scale_rect(layout.viewport_rect, scale)
-    let clip: Option<Rect> = .Some(viewport_px)
+    let viewport_px = tiledock.core.scale_rect(layout.viewport_rect, scale)
+    let clip: Option<tiledock.core.Rect> = .Some(viewport_px)
 
     let has_err = match explorer.error {
         .Some(e) => !e.is_empty(),
@@ -1350,13 +1350,13 @@ pub fn Renderer.render_explorer_panel(
     }
     if has_err {
         if explorer.error is .Some(err) {
-            let err_rect = Rect.new(viewport_px.x + 4.0 * scale, viewport_px.y + 8.0 * scale, std.f32.max(viewport_px.w - 8.0 * scale, 40.0 * scale), 34.0 * scale)
-            fill_rounded_rect(mut canvas, err_rect, 10.0 * scale, ERROR_BANNER_BG, clip)
-            stroke_rounded_rect(mut canvas, err_rect, 10.0 * scale, 1.0 * scale, ERROR_BANNER_BORDER, clip)
+            let err_rect = tiledock.core.Rect.new(viewport_px.x + 4.0 * scale, viewport_px.y + 8.0 * scale, std.f32.max(viewport_px.w - 8.0 * scale, 40.0 * scale), 34.0 * scale)
+            fill_rounded_rect(mut canvas, err_rect, 10.0 * scale, tiledock.core.ERROR_BANNER_BG, clip)
+            stroke_rounded_rect(mut canvas, err_rect, 10.0 * scale, 1.0 * scale, tiledock.core.ERROR_BANNER_BORDER, clip)
             let fsz = 11.5 * scale
             let txt = r.theme.truncate_single_line(err, std.f32.max(err_rect.w - 22.0 * scale, 20.0 * scale), fsz, false)
             let th = r.theme.line_height(fsz, false)
-            draw_text_line(mut canvas, r.theme, txt, err_rect.x + 11.0 * scale, err_rect.y + (err_rect.h - th) * 0.5, fsz, false, ERROR_TEXT, clip)
+            draw_text_line(mut canvas, r.theme, txt, err_rect.x + 11.0 * scale, err_rect.y + (err_rect.h - th) * 0.5, fsz, false, tiledock.core.ERROR_TEXT, clip)
         }
     } else if explorer.entries.is_empty() {
         let msg = "This folder is empty"
@@ -1365,7 +1365,7 @@ pub fn Renderer.render_explorer_panel(
         let th = r.theme.line_height(fsz, false)
         draw_text_line(mut canvas, r.theme, msg, viewport_px.x + (viewport_px.w - tw) * 0.5, viewport_px.y + (viewport_px.h - th) * 0.5, fsz, false, r.theme.text_muted, clip)
     } else {
-        let item_req_px = item_icon_px(scale)
+        let item_req_px = tiledock.core.item_icon_px(scale)
         let icon_draw_size = 46.0 * scale
         let label_fsz = 11.0 * scale
         let label_lh = r.theme.line_height(label_fsz, false)
@@ -1375,26 +1375,26 @@ pub fn Renderer.render_explorer_panel(
             if idx >= layout.item_rects.len() {
                 continue
             }
-            let item_px = scale_rect(layout.item_rects[idx], scale)
+            let item_px = tiledock.core.scale_rect(layout.item_rects[idx], scale)
             if item_px.bottom() < viewport_px.y || item_px.y > viewport_px.bottom() {
                 continue
             }
             let entry = explorer.entries[idx]
             let is_hovered = explorer.hovered_idx == Option.Some(idx)
-                || state.hovered_panel_hit == Option.Some(PanelHit.ExplorerEntry(idx))
+                || state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.ExplorerEntry(idx))
             let is_focused = explorer.focus_idx == Option.Some(idx)
-            let item_r = ITEM_RADIUS * scale
+            let item_r = tiledock.core.ITEM_RADIUS * scale
 
             if is_focused {
-                fill_rounded_rect(mut canvas, item_px, item_r, ACCENT_SOFT, clip)
-                stroke_rounded_rect(mut canvas, item_px.inflate(-1.0 * scale), item_r - 1.0 * scale, 2.0 * scale, ACCENT_RING, clip)
+                fill_rounded_rect(mut canvas, item_px, item_r, tiledock.core.ACCENT_SOFT, clip)
+                stroke_rounded_rect(mut canvas, item_px.inflate(-1.0 * scale), item_r - 1.0 * scale, 2.0 * scale, tiledock.core.ACCENT_RING, clip)
             } else if is_hovered {
                 fill_rounded_rect(mut canvas, item_px, item_r, r.theme.item_hover_bg, clip)
-                stroke_rounded_rect(mut canvas, item_px, item_r, 1.0 * scale, Color.rgba(255, 255, 255, 36), clip)
+                stroke_rounded_rect(mut canvas, item_px, item_r, 1.0 * scale, tiledock.core.Color.rgba(255, 255, 255, 36), clip)
             }
 
-            let icon_rect = Rect.new(item_px.x + (item_px.w - icon_draw_size) * 0.5, item_px.y + 6.0 * scale, icon_draw_size, icon_draw_size)
-            let entry_kind = if entry.is_dir { ItemKind.Folder } else { entry.kind }
+            let icon_rect = tiledock.core.Rect.new(item_px.x + (item_px.w - icon_draw_size) * 0.5, item_px.y + 6.0 * scale, icon_draw_size, icon_draw_size)
+            let entry_kind = if entry.is_dir { tiledock.core.ItemKind.Folder } else { entry.kind }
             draw_visual_for_path(
                 r,
                 mut canvas,
@@ -1405,7 +1405,7 @@ pub fn Renderer.render_explorer_panel(
                 icon_rect,
                 icons,
                 item_req_px,
-                THUMB_ITEM_RADIUS * scale,
+                tiledock.core.THUMB_ITEM_RADIUS * scale,
                 scale,
                 1.0,
                 clip,
@@ -1439,17 +1439,17 @@ pub fn Renderer.render_explorer_panel(
                 let mw = r.theme.measure_text(meta_text, meta_fsz, false)
                 let mx = item_px.x + (item_px.w - mw) * 0.5
                 let my = item_px.bottom() - 15.0 * scale
-                draw_text_line(mut canvas, r.theme, meta_text, mx, my, meta_fsz, false, Color.rgba(152, 162, 182, 210), clip)
+                draw_text_line(mut canvas, r.theme, meta_text, mx, my, meta_fsz, false, tiledock.core.Color.rgba(152, 162, 182, 210), clip)
             }
         }
     }
 
     if layout.scrollbar_track_rect() is .Some(track) {
-        let track_px = scale_rect(track, scale)
-        fill_rounded_rect(mut canvas, track_px, track_px.w * 0.5, SCROLLBAR_TRACK, .None)
+        let track_px = tiledock.core.scale_rect(track, scale)
+        fill_rounded_rect(mut canvas, track_px, track_px.w * 0.5, tiledock.core.SCROLLBAR_TRACK, .None)
         if layout.scrollbar_thumb_rect(explorer.scroll_offset) is .Some(thumb) {
-            let thumb_px = scale_rect(thumb, scale)
-            fill_rounded_rect(mut canvas, thumb_px, thumb_px.w * 0.5, SCROLLBAR_THUMB, .None)
+            let thumb_px = tiledock.core.scale_rect(thumb, scale)
+            fill_rounded_rect(mut canvas, thumb_px, thumb_px.w * 0.5, tiledock.core.SCROLLBAR_THUMB, .None)
         }
     }
 
@@ -1459,33 +1459,33 @@ pub fn Renderer.render_explorer_panel(
 
 pub fn Renderer.render_media_viewer(
     r: Renderer,
-    viewer: MediaViewerState,
-    layout: PanelLayout,
-    state: UiState,
+    viewer: tiledock.core.MediaViewerState,
+    layout: tiledock.core.PanelLayout,
+    state: tiledock.core.UiState,
     icons: IconStore,
-    media_frame: Option<MediaFrame>,
+    media_frame: Option<tiledock.core.MediaFrame>,
     dpi_scale: f32,
-) -> BgraSurface {
-    let scale = sanitize_dpi_scale(dpi_scale)
-    let w = safe_surface_dim(layout.width, scale)
-    let h = safe_surface_dim(layout.height, scale)
+) -> tiledock.core.BgraSurface {
+    let scale = tiledock.core.sanitize_dpi_scale(dpi_scale)
+    let w = tiledock.core.safe_surface_dim(layout.width, scale)
+    let h = tiledock.core.safe_surface_dim(layout.height, scale)
     let canvas = Canvas.new(w, h)
 
-    let container_px = scale_rect(layout.container_rect, scale)
-    let panel_radius = PANEL_RADIUS * scale
+    let container_px = tiledock.core.scale_rect(layout.container_rect, scale)
+    let panel_radius = tiledock.core.PANEL_RADIUS * scale
 
     draw_soft_shadow(mut canvas, container_px, panel_radius, scale)
-    draw_frosted_glass_card(mut canvas, container_px, panel_radius, r.theme.panel_bg, PANEL_TOP_SHEEN, r.theme.panel_border, scale)
+    draw_frosted_glass_card(mut canvas, container_px, panel_radius, r.theme.panel_bg, tiledock.core.PANEL_TOP_SHEEN, r.theme.panel_border, scale)
 
-    let header_px = scale_rect(layout.header_rect, scale)
+    let header_px = tiledock.core.scale_rect(layout.header_rect, scale)
     let title_left_x = header_px.x
     let title_right_x = header_px.right()
 
     if layout.media_back_rect is .Some(back_logical) {
-        let back_px = scale_rect(back_logical, scale)
-        let hovered = state.hovered_panel_hit == Option.Some(PanelHit.MediaBack)
-        let bg = if hovered { ACCENT_PILL_HOVER_BG } else { PILL_BG }
-        let border = if hovered { ACCENT_RING } else { PILL_BORDER }
+        let back_px = tiledock.core.scale_rect(back_logical, scale)
+        let hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaBack)
+        let bg = if hovered { tiledock.core.ACCENT_PILL_HOVER_BG } else { tiledock.core.PILL_BG }
+        let border = if hovered { tiledock.core.ACCENT_RING } else { tiledock.core.PILL_BORDER }
         fill_rounded_rect(mut canvas, back_px, back_px.h * 0.5, bg, .None)
         stroke_rounded_rect(mut canvas, back_px, back_px.h * 0.5, 1.0 * scale, border, .None)
         draw_left_arrow(mut canvas, back_px.x + 15.0 * scale, back_px.center().y, 4.3 * scale, scale, r.theme.text_primary)
@@ -1496,10 +1496,10 @@ pub fn Renderer.render_media_viewer(
     }
 
     if layout.media_open_external_rect is .Some(open_logical) {
-        let open_px = scale_rect(open_logical, scale)
-        let hovered = state.hovered_panel_hit == Option.Some(PanelHit.MediaOpenExternal)
-        let bg = if hovered { PILL_HOVER_BG } else { PILL_BG }
-        let border = if hovered { PILL_HOVER_BORDER } else { PILL_BORDER }
+        let open_px = tiledock.core.scale_rect(open_logical, scale)
+        let hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaOpenExternal)
+        let bg = if hovered { tiledock.core.PILL_HOVER_BG } else { tiledock.core.PILL_BG }
+        let border = if hovered { tiledock.core.PILL_HOVER_BORDER } else { tiledock.core.PILL_BORDER }
         let fg = if hovered { r.theme.text_primary } else { r.theme.text_muted }
         fill_rounded_rect(mut canvas, open_px, open_px.h * 0.5, bg, .None)
         stroke_rounded_rect(mut canvas, open_px, open_px.h * 0.5, 1.0 * scale, border, .None)
@@ -1517,12 +1517,12 @@ pub fn Renderer.render_media_viewer(
     let badge_right = title_right_x
 
     let dims_badge: Option<str> = match media_frame {
-        .Some(f) if f.source_w > 0 && f.source_h > 0 => .Some("${f.source_w}×${f.source_h}"),
+        .Some(f) if f.source_dims.0 > 0 && f.source_dims.1 > 0 => .Some("${f.source_dims.0}×${f.source_dims.1}"),
         _ => match current {
             .Some(c) => {
                 if c.kind.is_video() {
                     .Some("VIDEO")
-                } else if is_gif_path(c.path) {
+                } else if tiledock.core.is_gif_path(c.path) {
                     .Some("GIF")
                 } else {
                     .Some("IMAGE")
@@ -1538,8 +1538,8 @@ pub fn Renderer.render_media_viewer(
         let bw = tw + 14.0 * scale
         let bh = 21.0 * scale
         if badge_right - bw > title_left_x + 80.0 * scale {
-            let brect = Rect.new(badge_right - bw, header_px.center().y - bh * 0.5, bw, bh)
-            fill_rounded_rect(mut canvas, brect, bh * 0.5, PILL_BG, .None)
+            let brect = tiledock.core.Rect.new(badge_right - bw, header_px.center().y - bh * 0.5, bw, bh)
+            fill_rounded_rect(mut canvas, brect, bh * 0.5, tiledock.core.PILL_BG, .None)
             draw_text_line(mut canvas, r.theme, badge, brect.x + (brect.w - tw) * 0.5, brect.y + (brect.h - th) * 0.5, fsz, true, r.theme.text_muted, .None)
             badge_right = brect.x - 6.0 * scale
         }
@@ -1555,10 +1555,10 @@ pub fn Renderer.render_media_viewer(
         let bw = tw + 14.0 * scale
         let bh = 21.0 * scale
         if badge_right - bw > title_left_x + 60.0 * scale {
-            let brect = Rect.new(badge_right - bw, header_px.center().y - bh * 0.5, bw, bh)
-            fill_rounded_rect(mut canvas, brect, bh * 0.5, ACCENT_SOFT, .None)
-            stroke_rounded_rect(mut canvas, brect, bh * 0.5, 0.9 * scale, Color.rgba(99, 179, 255, 90), .None)
-            draw_text_line(mut canvas, r.theme, pos_str, brect.x + (brect.w - tw) * 0.5, brect.y + (brect.h - th) * 0.5, fsz, true, Color.rgba(198, 228, 255, 255), .None)
+            let brect = tiledock.core.Rect.new(badge_right - bw, header_px.center().y - bh * 0.5, bw, bh)
+            fill_rounded_rect(mut canvas, brect, bh * 0.5, tiledock.core.ACCENT_SOFT, .None)
+            stroke_rounded_rect(mut canvas, brect, bh * 0.5, 0.9 * scale, tiledock.core.Color.rgba(99, 179, 255, 90), .None)
+            draw_text_line(mut canvas, r.theme, pos_str, brect.x + (brect.w - tw) * 0.5, brect.y + (brect.h - th) * 0.5, fsz, true, tiledock.core.Color.rgba(198, 228, 255, 255), .None)
             badge_right = brect.x - 8.0 * scale
         }
     }
@@ -1574,10 +1574,10 @@ pub fn Renderer.render_media_viewer(
     draw_text_line(mut canvas, r.theme, title_text, title_left_x, header_px.center().y - title_th * 0.5, title_fsz, true, r.theme.text_primary, .None)
 
     if layout.media_stage_rect is .Some(stage_logical) {
-        let stage_px = scale_rect(stage_logical, scale)
-        let stage_r = MEDIA_STAGE_RADIUS * scale
-        fill_rounded_rect(mut canvas, stage_px, stage_r, MEDIA_STAGE_BG, .None)
-        stroke_rounded_rect(mut canvas, stage_px, stage_r, 1.0 * scale, MEDIA_STAGE_BORDER, .None)
+        let stage_px = tiledock.core.scale_rect(stage_logical, scale)
+        let stage_r = tiledock.core.MEDIA_STAGE_RADIUS * scale
+        fill_rounded_rect(mut canvas, stage_px, stage_r, tiledock.core.MEDIA_STAGE_BG, .None)
+        stroke_rounded_rect(mut canvas, stage_px, stage_r, 1.0 * scale, tiledock.core.MEDIA_STAGE_BORDER, .None)
         let inset_stage = stage_px.inflate(-8.0 * scale)
 
         if media_frame is .Some(frame) {
@@ -1591,7 +1591,7 @@ pub fn Renderer.render_media_viewer(
             let drew_thumb = false
             if current is .Some(cur) {
                 if icons.lookup(cur.path, cur.kind, 128) is .Some(img) {
-                    let preview_box = Rect.new(stage_px.center().x - 64.0 * scale, stage_px.center().y - 76.0 * scale, 128.0 * scale, 128.0 * scale)
+                    let preview_box = tiledock.core.Rect.new(stage_px.center().x - 64.0 * scale, stage_px.center().y - 76.0 * scale, 128.0 * scale, 128.0 * scale)
                     draw_aspect_fit_rounded_image(mut canvas, img, preview_box, 12.0 * scale, 0.85, .Some(stage_px))
                     drew_thumb = true
                 }
@@ -1605,19 +1605,19 @@ pub fn Renderer.render_media_viewer(
         }
 
         if layout.media_prev_rect is .Some(prev_logical) {
-            let prev_px = scale_rect(prev_logical, scale)
-            let hovered = state.hovered_panel_hit == Option.Some(PanelHit.MediaPrev)
-            draw_floating_stage_nav_button(mut canvas, prev_px, true, hovered, scale)
+            let prev_px = tiledock.core.scale_rect(prev_logical, scale)
+            let hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaPrev)
+            draw_floating_stage_nav_button(mut canvas, prev_px, StageNavDirection.Prev, hovered, scale)
         }
         if layout.media_next_rect is .Some(next_logical) {
-            let next_px = scale_rect(next_logical, scale)
-            let hovered = state.hovered_panel_hit == Option.Some(PanelHit.MediaNext)
-            draw_floating_stage_nav_button(mut canvas, next_px, false, hovered, scale)
+            let next_px = tiledock.core.scale_rect(next_logical, scale)
+            let hovered = state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaNext)
+            draw_floating_stage_nav_button(mut canvas, next_px, StageNavDirection.Next, hovered, scale)
         }
     }
 
     if layout.media_footer_rect is .Some(footer_logical) {
-        let footer_px = scale_rect(footer_logical, scale)
+        let footer_px = tiledock.core.scale_rect(footer_logical, scale)
         let has_buttons = layout.media_footer_prev_rect.is_some()
             || layout.media_play_pause_rect.is_some()
             || layout.media_toggle_mute_rect.is_some()
@@ -1631,7 +1631,7 @@ pub fn Renderer.render_media_viewer(
             draw_text_line(mut canvas, r.theme, hint, footer_px.center().x - tw * 0.5, footer_px.center().y - th * 0.5, fsz, false, r.theme.text_muted, .None)
         } else {
             if layout.media_footer_prev_rect is .Some(pr) {
-                draw_footer_pill(r, mut canvas, scale_rect(pr, scale), "Prev", FooterGlyph.Prev, false, state.hovered_panel_hit == Option.Some(PanelHit.MediaPrev), scale)
+                draw_footer_pill(r, mut canvas, tiledock.core.scale_rect(pr, scale), "Prev", FooterGlyph.Prev, false, state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaPrev), scale)
             }
             if layout.media_play_pause_rect is .Some(ppr) {
                 let frame_paused = match media_frame { .Some(f) => f.paused, .None => false }
@@ -1639,11 +1639,11 @@ pub fn Renderer.render_media_viewer(
                 draw_footer_pill(
                     r,
                     mut canvas,
-                    scale_rect(ppr, scale),
+                    tiledock.core.scale_rect(ppr, scale),
                     if paused { "Play" } else { "Pause" },
                     if paused { FooterGlyph.Play } else { FooterGlyph.Pause },
                     !paused,
-                    state.hovered_panel_hit == Option.Some(PanelHit.MediaPlayPause),
+                    state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaPlayPause),
                     scale,
                 )
             }
@@ -1653,16 +1653,16 @@ pub fn Renderer.render_media_viewer(
                 draw_footer_pill(
                     r,
                     mut canvas,
-                    scale_rect(mr, scale),
+                    tiledock.core.scale_rect(mr, scale),
                     if muted { "Unmute" } else { "Mute" },
                     if muted { FooterGlyph.Muted } else { FooterGlyph.AudioOn },
                     !muted,
-                    state.hovered_panel_hit == Option.Some(PanelHit.MediaToggleMute),
+                    state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaToggleMute),
                     scale,
                 )
             }
             if layout.media_footer_next_rect is .Some(nr) {
-                draw_footer_pill(r, mut canvas, scale_rect(nr, scale), "Next", FooterGlyph.Next, false, state.hovered_panel_hit == Option.Some(PanelHit.MediaNext), scale)
+                draw_footer_pill(r, mut canvas, tiledock.core.scale_rect(nr, scale), "Next", FooterGlyph.Next, false, state.hovered_panel_hit == Option.Some(tiledock.core.PanelHit.MediaNext), scale)
             }
         }
     }
@@ -1673,24 +1673,24 @@ pub fn Renderer.render_media_viewer(
 
 pub fn Renderer.render_hover_preview(
     r: Renderer,
-    preview: HoverPreviewState,
-    frame: Option<MediaFrame>,
-    layout: PreviewLayout,
-) -> BgraSurface {
-    let scale = sanitize_dpi_scale(layout.dpi_scale)
-    let w = clamp_u32(layout.window_width, 1, MAX_SURFACE_DIM)
-    let h = clamp_u32(layout.window_height, 1, MAX_SURFACE_DIM)
+    preview: tiledock.core.HoverPreviewState,
+    frame: Option<tiledock.core.MediaFrame>,
+    layout: tiledock.core.PreviewLayout,
+) -> tiledock.core.BgraSurface {
+    let scale = tiledock.core.sanitize_dpi_scale(layout.dpi_scale)
+    let w = tiledock.core.clamp_u32(layout.window_width, 1, tiledock.core.MAX_SURFACE_DIM)
+    let h = tiledock.core.clamp_u32(layout.window_height, 1, tiledock.core.MAX_SURFACE_DIM)
     let canvas = Canvas.new(w, h)
 
-    let card_px = scale_rect(layout.card_rect, scale)
-    let media_px = scale_rect(layout.media_rect, scale)
-    let card_r = PREVIEW_RADIUS * scale
+    let card_px = tiledock.core.scale_rect(layout.card_rect, scale)
+    let media_px = tiledock.core.scale_rect(layout.media_rect, scale)
+    let card_r = tiledock.core.PREVIEW_RADIUS * scale
 
     draw_soft_shadow(mut canvas, card_px, card_r, scale)
-    draw_frosted_glass_card(mut canvas, card_px, card_r, PREVIEW_BG, PANEL_TOP_SHEEN, PREVIEW_BORDER, scale)
+    draw_frosted_glass_card(mut canvas, card_px, card_r, tiledock.core.PREVIEW_BG, tiledock.core.PANEL_TOP_SHEEN, tiledock.core.PREVIEW_BORDER, scale)
 
     let media_r = 10.0 * scale
-    fill_rounded_rect(mut canvas, media_px, media_r, MEDIA_STAGE_BG, .None)
+    fill_rounded_rect(mut canvas, media_px, media_r, tiledock.core.MEDIA_STAGE_BG, .None)
 
     if frame is .Some(f) {
         draw_aspect_fit_rounded_image(mut canvas, f.image, media_px, media_r, 1.0, .None)
@@ -1702,7 +1702,7 @@ pub fn Renderer.render_hover_preview(
         draw_text_line(mut canvas, r.theme, msg, media_px.center().x - tw * 0.5, media_px.center().y - th * 0.5, fsz, false, r.theme.text_muted, .Some(media_px))
     }
 
-    stroke_rounded_rect(mut canvas, media_px, media_r, std.f32.max(1.0 * scale, 1.0), Color.rgba(255, 255, 255, 34), .None)
+    stroke_rounded_rect(mut canvas, media_px, media_r, std.f32.max(1.0 * scale, 1.0), tiledock.core.Color.rgba(255, 255, 255, 34), .None)
 
     let frame_is_video = match frame { .Some(f) => f.is_video, .None => false }
     let is_video = preview.kind.is_video() || frame_is_video
@@ -1733,10 +1733,10 @@ pub fn Renderer.render_hover_preview(
         let bw = std.f32.min(tw + icon_space + 16.0 * scale, std.f32.max(media_px.w - 12.0 * scale, 0.0))
         let bh = 22.0 * scale
         if bw > 4.0 * scale {
-            let badge_r = Rect.new(media_px.right() - bw - 8.0 * scale, media_px.bottom() - bh - 8.0 * scale, bw, bh)
-            let bg = if accent_active { Color.rgba(20, 38, 62, 232) } else { Color.rgba(12, 15, 22, 226) }
-            let border = if accent_active { ACCENT_RING } else { Color.rgba(255, 255, 255, 68) }
-            let fg = if accent_active { Color.rgba(206, 234, 255, 255) } else { r.theme.text_primary }
+            let badge_r = tiledock.core.Rect.new(media_px.right() - bw - 8.0 * scale, media_px.bottom() - bh - 8.0 * scale, bw, bh)
+            let bg = if accent_active { tiledock.core.Color.rgba(20, 38, 62, 232) } else { tiledock.core.Color.rgba(12, 15, 22, 226) }
+            let border = if accent_active { tiledock.core.ACCENT_RING } else { tiledock.core.Color.rgba(255, 255, 255, 68) }
+            let fg = if accent_active { tiledock.core.Color.rgba(206, 234, 255, 255) } else { r.theme.text_primary }
             fill_rounded_rect(mut canvas, badge_r, bh * 0.5, bg, .None)
             stroke_rounded_rect(mut canvas, badge_r, bh * 0.5, 1.0 * scale, border, .None)
             let text_x = badge_r.x + 8.0 * scale
@@ -1755,17 +1755,17 @@ pub fn Renderer.render_hover_preview(
     let name_right = card_px.right() - 10.0 * scale
 
     let dim_label: Option<str> = match frame {
-        .Some(f) if f.source_w > 0 && f.source_h > 0 => {
+        .Some(f) if f.source_dims.0 > 0 && f.source_dims.1 > 0 => {
             if f.is_animated && !f.is_video {
-                .Some("GIF · ${f.source_w}×${f.source_h}")
+                .Some("GIF · ${f.source_dims.0}×${f.source_dims.1}")
             } else {
-                .Some("${f.source_w}×${f.source_h}")
+                .Some("${f.source_dims.0}×${f.source_dims.1}")
             }
         }
         _ => {
             if is_video {
                 .Some("VIDEO")
-            } else if is_gif_path(preview.path) {
+            } else if tiledock.core.is_gif_path(preview.path) {
                 .Some("GIF")
             } else {
                 .None
@@ -1780,8 +1780,8 @@ pub fn Renderer.render_hover_preview(
         let bw = tw + 12.0 * scale
         let bh = 19.0 * scale
         if name_right - bw > card_px.x + 70.0 * scale {
-            let drect = Rect.new(name_right - bw, caption_cy - bh * 0.5, bw, bh)
-            fill_rounded_rect(mut canvas, drect, bh * 0.5, PILL_BG, .None)
+            let drect = tiledock.core.Rect.new(name_right - bw, caption_cy - bh * 0.5, bw, bh)
+            fill_rounded_rect(mut canvas, drect, bh * 0.5, tiledock.core.PILL_BG, .None)
             draw_text_line(mut canvas, r.theme, dim_str, drect.x + (drect.w - tw) * 0.5, drect.y + (drect.h - th) * 0.5, fsz, true, r.theme.text_muted, .None)
             name_right = drect.x - 8.0 * scale
         }
@@ -1798,21 +1798,21 @@ pub fn Renderer.render_hover_preview(
 
 pub fn Renderer.render_composite_preview(
     r: Renderer,
-    config: AppConfig,
-    monitor: MonitorInfo,
-    state: UiState,
+    config: tiledock.core.AppConfig,
+    monitor: tiledock.core.MonitorInfo,
+    state: tiledock.core.UiState,
     icons: IconStore,
-    media_frame: Option<MediaFrame>,
-    hover_frame: Option<MediaFrame>,
-) -> BgraSurface {
-    let scale = sanitize_dpi_scale(monitor.dpi_scale())
+    media_frame: Option<tiledock.core.MediaFrame>,
+    hover_frame: Option<tiledock.core.MediaFrame>,
+) -> tiledock.core.BgraSurface {
+    let scale = tiledock.core.sanitize_dpi_scale(monitor.dpi_scale())
     let backdrop = render_desktop_backdrop(monitor)
 
     let target_bars = Vec.new<u64>()
     for i in 0u64..config.bars.len() {
         let matches = match config.bars[i].monitor_name {
             .None => monitor.is_primary,
-            .Some(name) => ascii_eq_ignore_case(name, monitor.name),
+            .Some(name) => tiledock.core.eq_ignore_ascii_case(name, monitor.name),
         }
         if matches {
             target_bars.push(i)
@@ -1822,15 +1822,14 @@ pub fn Renderer.render_composite_preview(
         target_bars.push(0u64)
     }
 
-    let dock_layouts = Vec.new<DockLayout>()
+    let dock_layouts = Vec.new<tiledock.core.DockLayout>()
     let dock_bar_indices = Vec.new<u64>()
     for ti in 0u64..target_bars.len() {
         let bar_idx = target_bars[ti]
-        let drag: Option<BarDragState> = match state.dragging_bar {
-            .Some(d) if d.bar_idx == bar_idx => .Some(d.clone()),
-            _ => .None,
+        let dock_layout = match state.dragging_bar {
+            .Some(d) if d.bar_idx == bar_idx => tiledock.core.compute_dock_layout(config.bars[bar_idx], monitor, state.bar_scroll_offset(bar_idx), .Some(d)),
+            _ => tiledock.core.compute_dock_layout(config.bars[bar_idx], monitor, state.bar_scroll_offset(bar_idx), .None),
         }
-        let dock_layout = compute_dock_layout(config.bars[bar_idx], monitor, state.bar_scroll_offset(bar_idx), drag)
         let dock_surf = r.render_dock(config.bars[bar_idx], dock_layout, state, bar_idx, icons, scale)
         composite_bgra_over(
             mut backdrop,
@@ -1868,7 +1867,7 @@ pub fn Renderer.render_composite_preview(
             if active_bar_idx < config.bars.len() && cat_idx < config.bars[active_bar_idx].categories.len() {
                 let bar = config.bars[active_bar_idx]
                 let category = bar.categories[cat_idx]
-                let panel_layout = compute_panel_layout_for_state(
+                let panel_layout = tiledock.core.compute_panel_layout_for_state(
                     category,
                     dock_layouts[li],
                     cat_idx,
@@ -1886,11 +1885,11 @@ pub fn Renderer.render_composite_preview(
 
                 if state.hover_preview is .Some(hp) {
                     let mw = match hover_frame {
-                        .Some(f) if f.source_w > 0 && f.source_h > 0 => f.source_w,
+                        .Some(f) if f.source_dims.0 > 0 && f.source_dims.1 > 0 => f.source_dims.0,
                         _ => 360u32,
                     }
                     let mh = match hover_frame {
-                        .Some(f) if f.source_w > 0 && f.source_h > 0 => f.source_h,
+                        .Some(f) if f.source_dims.0 > 0 && f.source_dims.1 > 0 => f.source_dims.1,
                         _ => 240u32,
                     }
                     let item_rect = if hp.item_screen_rect.w > 1.0 && hp.item_screen_rect.h > 1.0 {
@@ -1904,7 +1903,7 @@ pub fn Renderer.render_composite_preview(
                             .None => panel_layout.container_screen_rect(scale),
                         }
                     }
-                    let prev_layout = compute_preview_layout(item_rect, panel_layout.screen_rect, mw, mh, monitor)
+                    let prev_layout = tiledock.core.compute_preview_layout(item_rect, panel_layout.screen_rect, (mw, mh), monitor)
                     let prev_surf = r.render_hover_preview(hp, hover_frame, prev_layout)
                     composite_bgra_over(
                         mut backdrop,

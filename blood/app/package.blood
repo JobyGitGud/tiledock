@@ -1,0 +1,17 @@
+Package {
+    name: "tiledock"
+    version: "0.3.0"
+    entry: "tiledock.main"
+    windows: Windows {
+        product: "TileDock"
+        description: "TileDock Pure Blood Dark-Glass Desktop Dock"
+        company: "TileDock"
+        copyright: "TileDock"
+    }
+    deps: [
+        Dep { name: "tiledock.core", source: .Path { path: "../core" } }
+        Dep { name: "tiledock.render", source: .Path { path: "../render" } }
+        Dep { name: "tiledock.platform", source: .Path { path: "../platform" }, allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

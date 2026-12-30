@@ -4,11 +4,13 @@ pub const WM_DESTROY: u32 = 0x0002u32
 pub const WM_ACTIVATE: u32 = 0x0006u32
 pub const WM_SETFOCUS: u32 = 0x0007u32
 pub const WM_KILLFOCUS: u32 = 0x0008u32
+pub const WM_CLOSE: u32 = 0x0010u32
 pub const WM_QUERYENDSESSION: u32 = 0x0011u32
 pub const WM_ENDSESSION: u32 = 0x0016u32
 pub const WM_SETTINGCHANGE: u32 = 0x001Au32
 pub const WM_MOUSEACTIVATE: u32 = 0x0021u32
 pub const WM_WINDOWPOSCHANGING: u32 = 0x0046u32
+pub const WM_CONTEXTMENU: u32 = 0x007Bu32
 pub const WM_DISPLAYCHANGE: u32 = 0x007Eu32
 pub const WM_KEYDOWN: u32 = 0x0100u32
 pub const WM_SYSKEYDOWN: u32 = 0x0104u32
@@ -271,7 +273,7 @@ pub struct WindowPos {
 }
 
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct WndClassExW {
     pub cb_size: u32,
     pub style: u32,
@@ -318,14 +320,14 @@ pub struct MonitorInfo {
 }
 
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct MonitorInfoExW {
     pub monitor_info: MonitorInfo,
     pub sz_device: [u16; 32],
 }
 
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct LvItemW {
     pub mask: u32,
     pub i_item: i32,
@@ -354,7 +356,7 @@ pub struct Guid {
 }
 
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct NotifyIconDataW {
     pub cb_size: u32,
     pub h_wnd: u64,
@@ -374,7 +376,7 @@ pub struct NotifyIconDataW {
 }
 
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ShFileInfoW {
     pub h_icon: u64,
     pub i_icon: i32,
@@ -434,7 +436,7 @@ pub struct IoCounters {
 }
 
 @repr(C)
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct JobObjectExtendedLimitInformation {
     pub basic_limit_information: JobObjectBasicLimitInformation,
     pub io_info: IoCounters,

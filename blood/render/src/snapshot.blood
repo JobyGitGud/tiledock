@@ -1,14 +1,26 @@
-namespace tiledock_render
+namespace tiledock.render
 
 pub struct SnapshotOutput {
     pub filename: str,
-    pub surface: BgraSurface,
+    pub surface: tiledock.core.BgraSurface,
     pub png_bytes: Vec<u8>,
 }
 
-pub fn make_synthetic_media_frame(w: u32, h: u32, is_video: bool, muted: bool) -> MediaFrame {
-    let cw = clamp_u32(w, 1, MAX_SURFACE_DIM)
-    let ch = clamp_u32(h, 1, MAX_SURFACE_DIM)
+@derive(Copy, Eq)
+pub enum SyntheticMediaKind {
+    Image,
+    Video,
+}
+
+pub fn make_synthetic_media_frame(
+    w: u32,
+    h: u32,
+    kind: SyntheticMediaKind,
+    muted: bool,
+) -> tiledock.core.MediaFrame {
+    let is_video = kind is .Video
+    let cw = tiledock.core.clamp_u32(w, 1, tiledock.core.MAX_SURFACE_DIM)
+    let ch = tiledock.core.clamp_u32(h, 1, tiledock.core.MAX_SURFACE_DIM)
     let pixels = Vec.filled<u8>(cw.to_u64() * ch.to_u64() * 4, 0u8)
     for y in 0u32..ch {
         for x in 0u32..cw {
@@ -19,10 +31,9 @@ pub fn make_synthetic_media_frame(w: u32, h: u32, is_video: bool, muted: bool) -
             pixels[i + 3] = 255u8
         }
     }
-    MediaFrame {
-        image: RgbaImage { width: cw, height: ch, pixels },
-        source_w: 1920,
-        source_h: 1080,
+    tiledock.core.MediaFrame {
+        image: tiledock.core.RgbaImage { width: cw, height: ch, pixels },
+        source_dims: (1920u32, 1080u32),
         is_video,
         is_animated: is_video,
         muted,
@@ -31,8 +42,8 @@ pub fn make_synthetic_media_frame(w: u32, h: u32, is_video: bool, muted: bool) -
     }
 }
 
-priv fn make_demo_item(id: str, label: str, kind: ItemKind) -> TileItem {
-    TileItem {
+priv fn make_demo_item(id: str, label: str, kind: tiledock.core.ItemKind) -> tiledock.core.TileItem {
+    tiledock.core.TileItem {
         id: id.clone(),
         label: label.clone(),
         path: "C:\\Demo\\${id}",
@@ -41,69 +52,68 @@ priv fn make_demo_item(id: str, label: str, kind: ItemKind) -> TileItem {
     }
 }
 
-pub fn build_demo_config() -> AppConfig {
-    let games_items = Vec.new<TileItem>()
-    games_items.push(make_demo_item("g1", "Game Launcher", ItemKind.App))
-    games_items.push(make_demo_item("g2", "Space Arena", ItemKind.Url))
-    games_items.push(make_demo_item("g3", "Gameplay Clip.mp4", ItemKind.Video))
-    games_items.push(make_demo_item("g4", "Retro Emulator", ItemKind.App))
-    games_items.push(make_demo_item("g5", "Controller Hub", ItemKind.App))
-    games_items.push(make_demo_item("g6", "Capture Deck", ItemKind.App))
+pub fn build_demo_config() -> tiledock.core.AppConfig {
+    let games_items = Vec.new<tiledock.core.TileItem>()
+    games_items.push(make_demo_item("g1", "Game Launcher", tiledock.core.ItemKind.App))
+    games_items.push(make_demo_item("g2", "Space Arena", tiledock.core.ItemKind.Url))
+    games_items.push(make_demo_item("g3", "Gameplay Clip.mp4", tiledock.core.ItemKind.Video))
+    games_items.push(make_demo_item("g4", "Retro Emulator", tiledock.core.ItemKind.App))
+    games_items.push(make_demo_item("g5", "Controller Hub", tiledock.core.ItemKind.App))
+    games_items.push(make_demo_item("g6", "Capture Deck", tiledock.core.ItemKind.App))
 
-    let work_items = Vec.new<TileItem>()
-    work_items.push(make_demo_item("w1", "Projects", ItemKind.Folder))
-    work_items.push(make_demo_item("w2", "Code Editor", ItemKind.App))
-    work_items.push(make_demo_item("w3", "Terminal", ItemKind.App))
-    work_items.push(make_demo_item("w4", "Design Specs.pdf", ItemKind.File))
+    let work_items = Vec.new<tiledock.core.TileItem>()
+    work_items.push(make_demo_item("w1", "Projects", tiledock.core.ItemKind.Folder))
+    work_items.push(make_demo_item("w2", "Code Editor", tiledock.core.ItemKind.App))
+    work_items.push(make_demo_item("w3", "Terminal", tiledock.core.ItemKind.App))
+    work_items.push(make_demo_item("w4", "Design Specs.pdf", tiledock.core.ItemKind.File))
 
-    let tools_items = Vec.new<TileItem>()
-    tools_items.push(make_demo_item("t1", "System Monitor", ItemKind.App))
-    tools_items.push(make_demo_item("t2", "Audio Mixer", ItemKind.App))
-    tools_items.push(make_demo_item("t3", "Archive Tool", ItemKind.App))
+    let tools_items = Vec.new<tiledock.core.TileItem>()
+    tools_items.push(make_demo_item("t1", "System Monitor", tiledock.core.ItemKind.App))
+    tools_items.push(make_demo_item("t2", "Audio Mixer", tiledock.core.ItemKind.App))
+    tools_items.push(make_demo_item("t3", "Archive Tool", tiledock.core.ItemKind.App))
 
-    let photos_items = Vec.new<TileItem>()
-    photos_items.push(make_demo_item("p0", "Aurora.png", ItemKind.Image))
-    photos_items.push(make_demo_item("p1", "DemoLoop.gif", ItemKind.Image))
-    photos_items.push(make_demo_item("p2", "StudioClip.mp4", ItemKind.Video))
-    photos_items.push(make_demo_item("p3", "Wallpapers", ItemKind.Folder))
-    photos_items.push(make_demo_item("p4", "Skyline.png", ItemKind.Image))
-    photos_items.push(make_demo_item("p5", "MacroShot.jpg", ItemKind.Image))
+    let photos_items = Vec.new<tiledock.core.TileItem>()
+    photos_items.push(make_demo_item("p0", "Aurora.png", tiledock.core.ItemKind.Image))
+    photos_items.push(make_demo_item("p1", "DemoLoop.gif", tiledock.core.ItemKind.Image))
+    photos_items.push(make_demo_item("p2", "StudioClip.mp4", tiledock.core.ItemKind.Video))
+    photos_items.push(make_demo_item("p3", "Wallpapers", tiledock.core.ItemKind.Folder))
+    photos_items.push(make_demo_item("p4", "Skyline.png", tiledock.core.ItemKind.Image))
+    photos_items.push(make_demo_item("p5", "MacroShot.jpg", tiledock.core.ItemKind.Image))
 
-    let files_items = Vec.new<TileItem>()
-    files_items.push(make_demo_item("f1", "Documents", ItemKind.Folder))
-    files_items.push(make_demo_item("f2", "Recycle Bin", ItemKind.ShellSpecial))
+    let files_items = Vec.new<tiledock.core.TileItem>()
+    files_items.push(make_demo_item("f1", "Documents", tiledock.core.ItemKind.Folder))
+    files_items.push(make_demo_item("f2", "Recycle Bin", tiledock.core.ItemKind.ShellSpecial))
 
-    let categories = Vec.new<Category>()
-    categories.push(Category { id: "games", name: "Games", items: games_items })
-    categories.push(Category { id: "work", name: "Work", items: work_items })
-    categories.push(Category { id: "tools", name: "Tools", items: tools_items })
-    categories.push(Category { id: "images", name: "Images", items: photos_items })
-    categories.push(Category { id: "files", name: "Files", items: files_items })
+    let categories = Vec.new<tiledock.core.Category>()
+    categories.push(tiledock.core.Category { id: "games", name: "Games", items: games_items })
+    categories.push(tiledock.core.Category { id: "work", name: "Work", items: work_items })
+    categories.push(tiledock.core.Category { id: "tools", name: "Tools", items: tools_items })
+    categories.push(tiledock.core.Category { id: "images", name: "Images", items: photos_items })
+    categories.push(tiledock.core.Category { id: "files", name: "Files", items: files_items })
 
-    let bars = Vec.new<DockBarConfig>()
-    bars.push(DockBarConfig {
+    let bars = Vec.new<tiledock.core.DockBarConfig>()
+    bars.push(tiledock.core.DockBarConfig {
         id: "main",
         name: "Main Bar",
         monitor_name: .None,
-        dock_edge: DockEdge.Top,
-        orientation: BarOrientation.Horizontal,
-        position_x: .None,
-        position_y: .None,
+        dock_edge: tiledock.core.DockEdge.Top,
+        orientation: tiledock.core.BarOrientation.Horizontal,
+        position: .None,
         locked: true,
         hide_monitor_icons: true,
         categories,
     })
 
-    AppConfig { version: 3, bars }
+    tiledock.core.AppConfig { version: 3, bars }
 }
 
-priv fn find_category_index(config: AppConfig, target_name: str, fallback: u64) -> Option<u64> {
+priv fn find_category_index(config: tiledock.core.AppConfig, target_name: str, fallback: u64) -> Option<u64> {
     if config.bars.is_empty() {
         return .None
     }
     let cats = config.bars[0].categories
     for i in 0u64..cats.len() {
-        if ascii_eq_ignore_case(cats[i].name, target_name) {
+        if tiledock.core.eq_ignore_ascii_case(cats[i].name, target_name) {
             return .Some(i)
         }
     }
@@ -116,7 +126,7 @@ priv fn find_category_index(config: AppConfig, target_name: str, fallback: u64) 
     }
 }
 
-priv fn pack_snapshot(filename: str, move surface: BgraSurface) -> SnapshotOutput fails { PngError } {
+priv fn pack_snapshot(filename: str, move surface: tiledock.core.BgraSurface) -> SnapshotOutput fails { PngError } {
     let png_bytes = encode_surface_png(surface)?
     SnapshotOutput {
         filename: filename.clone(),
@@ -126,23 +136,23 @@ priv fn pack_snapshot(filename: str, move surface: BgraSurface) -> SnapshotOutpu
 }
 
 pub fn generate_snapshot_set(
-    config: AppConfig,
-    monitor: MonitorInfo,
+    config: tiledock.core.AppConfig,
+    monitor: tiledock.core.MonitorInfo,
     icons: IconStore,
 ) -> Vec<SnapshotOutput> fails { PngError } {
-    let renderer = Renderer.new(Theme.default_dark())
+    let renderer = Renderer.new(tiledock.core.Theme.default_dark())
     let out = Vec.new<SnapshotOutput>()
 
-    let state_idle = UiState {}
+    let state_idle = tiledock.core.UiState {}
     let surf_idle = renderer.render_composite_preview(config, monitor, state_idle, icons, .None, .None)
     out.push(pack_snapshot("01_dock_idle.png", move surf_idle)?)
 
     let games_idx = find_category_index(config, "Games", 0)
     let games_mode = match games_idx {
-        .Some(ci) => PanelMode.HoverPeek { bar_idx: 0, category_idx: ci },
-        .None => PanelMode.Closed,
+        .Some(ci) => tiledock.core.PanelMode.HoverPeek { bar_idx: 0, category_idx: ci },
+        .None => tiledock.core.PanelMode.Closed,
     }
-    let state_hover = UiState {
+    let state_hover = tiledock.core.UiState {
         mode: games_mode,
         hovered_bar_idx: .Some(0u64),
         hovered_tile: games_idx,
@@ -152,10 +162,10 @@ pub fn generate_snapshot_set(
 
     let images_idx = find_category_index(config, "Images", 3)
     let images_mode = match images_idx {
-        .Some(ci) => PanelMode.Locked { bar_idx: 0, category_idx: ci, focus_idx: .Some(0u64) },
-        .None => PanelMode.Closed,
+        .Some(ci) => tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: ci, focus_idx: .Some(0u64) },
+        .None => tiledock.core.PanelMode.Closed,
     }
-    let state_images = UiState {
+    let state_images = tiledock.core.UiState {
         mode: images_mode,
         hovered_bar_idx: .Some(0u64),
         hovered_tile: images_idx,
@@ -165,14 +175,14 @@ pub fn generate_snapshot_set(
 
     let work_idx = find_category_index(config, "Work", 1)
     let work_mode = match work_idx {
-        .Some(ci) => PanelMode.Locked { bar_idx: 0, category_idx: ci, focus_idx: .Some(1u64) },
-        .None => PanelMode.Closed,
+        .Some(ci) => tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: ci, focus_idx: .Some(1u64) },
+        .None => tiledock.core.PanelMode.Closed,
     }
     let target_tile: Option<(u64, u64)> = match find_category_index(config, "Tools", 2) {
         .Some(ci) => .Some((0u64, ci)),
         .None => .None,
     }
-    let state_sort = UiState {
+    let state_sort = tiledock.core.UiState {
         mode: work_mode,
         edit_mode: true,
         drop_target_tile: target_tile,
@@ -183,26 +193,26 @@ pub fn generate_snapshot_set(
     out
 }
 
-pub fn generate_snapshot_demo_set(monitor: MonitorInfo) -> Vec<SnapshotOutput> fails { PngError } {
+pub fn generate_snapshot_demo_set(monitor: tiledock.core.MonitorInfo) -> Vec<SnapshotOutput> fails { PngError } {
     let config = build_demo_config()
     let icons = IconStore.synthetic()
-    let renderer = Renderer.new(Theme.default_dark())
+    let renderer = Renderer.new(tiledock.core.Theme.default_dark())
     let out = Vec.new<SnapshotOutput>()
 
-    let surf_overview = renderer.render_composite_preview(config, monitor, UiState {}, icons, .None, .None)
+    let surf_overview = renderer.render_composite_preview(config, monitor, tiledock.core.UiState {}, icons, .None, .None)
     out.push(pack_snapshot("01_dock_overview.png", move surf_overview)?)
 
     let media_cat_idx = 3u64
-    let hover_frame = make_synthetic_media_frame(160, 100, false, false)
-    let hp = HoverPreviewState {
+    let hover_frame = make_synthetic_media_frame(160, 100, SyntheticMediaKind.Image, false)
+    let hp = tiledock.core.HoverPreviewState {
         path: "C:\\Demo\\p0",
         label: "Aurora.png",
-        kind: ItemKind.Image,
-        item_screen_rect: Rect.new(0.0, 0.0, 0.0, 0.0),
+        kind: tiledock.core.ItemKind.Image,
+        item_screen_rect: tiledock.core.Rect.new(0.0, 0.0, 0.0, 0.0),
         muted: true,
     }
-    let state_hover = UiState {
-        mode: PanelMode.HoverPeek { bar_idx: 0, category_idx: media_cat_idx },
+    let state_hover = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.HoverPeek { bar_idx: 0, category_idx: media_cat_idx },
         hovered_bar_idx: .Some(0u64),
         hovered_tile: .Some(media_cat_idx),
         hovered_item: .Some(0u64),
@@ -211,17 +221,17 @@ pub fn generate_snapshot_demo_set(monitor: MonitorInfo) -> Vec<SnapshotOutput> f
     let surf_hover = renderer.render_composite_preview(config, monitor, state_hover, icons, .None, .Some(hover_frame))
     out.push(pack_snapshot("02_instant_hover_panel.png", move surf_hover)?)
 
-    let exp_entries = Vec.new<ExplorerEntry>()
-    exp_entries.push(ExplorerEntry { name: "Releases", path: "C:\\Demo\\Projects\\Releases", kind: ItemKind.Folder, is_dir: true, size_bytes: .None })
-    exp_entries.push(ExplorerEntry { name: "Aurora.png", path: "C:\\Demo\\Projects\\Aurora.png", kind: ItemKind.Image, is_dir: false, size_bytes: .Some(512000u64) })
-    exp_entries.push(ExplorerEntry { name: "DemoReel.mp4", path: "C:\\Demo\\Projects\\DemoReel.mp4", kind: ItemKind.Video, is_dir: false, size_bytes: .Some(8420000u64) })
-    exp_entries.push(ExplorerEntry { name: "Roadmap.pdf", path: "C:\\Demo\\Projects\\Roadmap.pdf", kind: ItemKind.File, is_dir: false, size_bytes: .Some(184000u64) })
-    let exp = ExplorerState.new(0, 1, "C:\\Demo\\Projects", move exp_entries)
+    let exp_entries = Vec.new<tiledock.core.ExplorerEntry>()
+    exp_entries.push(tiledock.core.ExplorerEntry { name: "Releases", path: "C:\\Demo\\Projects\\Releases", kind: tiledock.core.ItemKind.Folder, is_dir: true, size_bytes: .None })
+    exp_entries.push(tiledock.core.ExplorerEntry { name: "Aurora.png", path: "C:\\Demo\\Projects\\Aurora.png", kind: tiledock.core.ItemKind.Image, is_dir: false, size_bytes: .Some(512000u64) })
+    exp_entries.push(tiledock.core.ExplorerEntry { name: "DemoReel.mp4", path: "C:\\Demo\\Projects\\DemoReel.mp4", kind: tiledock.core.ItemKind.Video, is_dir: false, size_bytes: .Some(8420000u64) })
+    exp_entries.push(tiledock.core.ExplorerEntry { name: "Roadmap.pdf", path: "C:\\Demo\\Projects\\Roadmap.pdf", kind: tiledock.core.ItemKind.File, is_dir: false, size_bytes: .Some(184000u64) })
+    let exp = tiledock.core.ExplorerState.new(0, 1, "C:\\Demo\\Projects", move exp_entries)
     exp.history.push("C:\\Demo\\Projects\\Releases")
     exp.hovered_idx = .Some(0u64)
     exp.focus_idx = .None
-    let state_exp = UiState {
-        mode: PanelMode.Locked { bar_idx: 0, category_idx: 1, focus_idx: .None },
+    let state_exp = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: 1, focus_idx: .None },
         hovered_bar_idx: .Some(0u64),
         hovered_tile: .Some(1u64),
         explorer: .Some(exp),
@@ -229,19 +239,19 @@ pub fn generate_snapshot_demo_set(monitor: MonitorInfo) -> Vec<SnapshotOutput> f
     let surf_exp = renderer.render_composite_preview(config, monitor, state_exp, icons, .None, .None)
     out.push(pack_snapshot("03_in_app_explorer.png", move surf_exp)?)
 
-    let playlist = Vec.new<MediaItemRef>()
-    playlist.push(MediaItemRef { label: "DemoLoop.gif", path: "C:\\Demo\\DemoLoop.gif", kind: ItemKind.Image })
-    playlist.push(MediaItemRef { label: "StudioClip.mp4", path: "C:\\Demo\\StudioClip.mp4", kind: ItemKind.Video })
-    let mv = MediaViewerState {
-        origin: MediaViewerOrigin.Category { bar_idx: 0, category_idx: media_cat_idx },
+    let playlist = Vec.new<tiledock.core.MediaItemRef>()
+    playlist.push(tiledock.core.MediaItemRef { label: "DemoLoop.gif", path: "C:\\Demo\\DemoLoop.gif", kind: tiledock.core.ItemKind.Image })
+    playlist.push(tiledock.core.MediaItemRef { label: "StudioClip.mp4", path: "C:\\Demo\\StudioClip.mp4", kind: tiledock.core.ItemKind.Video })
+    let mv = tiledock.core.MediaViewerState {
+        origin: tiledock.core.MediaViewerOrigin.Category { bar_idx: 0, category_idx: media_cat_idx },
         playlist,
         current_idx: 0,
         muted: false,
         paused: false,
     }
-    let viewer_frame = make_synthetic_media_frame(200, 120, false, false)
-    let state_mv = UiState {
-        mode: PanelMode.Locked { bar_idx: 0, category_idx: media_cat_idx, focus_idx: .None },
+    let viewer_frame = make_synthetic_media_frame(200, 120, SyntheticMediaKind.Image, false)
+    let state_mv = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: media_cat_idx, focus_idx: .None },
         hovered_bar_idx: .Some(0u64),
         hovered_tile: .Some(media_cat_idx),
         media_viewer: .Some(mv),
@@ -251,19 +261,18 @@ pub fn generate_snapshot_demo_set(monitor: MonitorInfo) -> Vec<SnapshotOutput> f
 
     let unlocked_cfg = build_demo_config()
     unlocked_cfg.bars[0].locked = false
-    let drag = BarDragState {
+    let drag = tiledock.core.BarDragState {
         bar_idx: 0,
-        grab_offset_px: Point.new(20.0, 20.0),
+        grab_offset_px: tiledock.core.Point.new(20.0, 20.0),
         target_monitor_name: monitor.name.clone(),
-        snapped_rel_x: 12,
-        snapped_rel_y: 12,
-        inferred_edge: DockEdge.Top,
-        snapped_x: .Some(SnapGuide.Center),
-        snapped_y: .Some(SnapGuide.EdgeStart),
+        snapped_rel_pos: (12i32, 12i32),
+        inferred_edge: tiledock.core.DockEdge.Top,
+        snapped_x: .Some(tiledock.core.SnapGuide.Center),
+        snapped_y: .Some(tiledock.core.SnapGuide.EdgeStart),
         hint_label: "${monitor.short_name()} · Top Center",
     }
-    let state_sort = UiState {
-        mode: PanelMode.Locked { bar_idx: 0, category_idx: 0, focus_idx: .Some(0u64) },
+    let state_sort = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: 0, focus_idx: .Some(0u64) },
         edit_mode: true,
         dragging_bar: .Some(drag),
     }
@@ -274,8 +283,8 @@ pub fn generate_snapshot_demo_set(monitor: MonitorInfo) -> Vec<SnapshotOutput> f
 }
 
 pub fn run_snapshot(
-    config: AppConfig,
-    monitor: MonitorInfo,
+    config: tiledock.core.AppConfig,
+    monitor: tiledock.core.MonitorInfo,
     icons: IconStore,
     out_dir: str,
 ) -> Vec<str> needs { std.sys.Fs } fails { PngError } {
@@ -298,7 +307,7 @@ pub fn run_snapshot(
     written
 }
 
-pub fn run_snapshot_demo(monitor: MonitorInfo, out_dir: str) -> Vec<str> needs { std.sys.Fs } fails { PngError } {
+pub fn run_snapshot_demo(monitor: tiledock.core.MonitorInfo, out_dir: str) -> Vec<str> needs { std.sys.Fs } fails { PngError } {
     try {
         std.sys.Fs.make_dir_all(out_dir)?
     } catch {

@@ -1,7 +1,7 @@
 namespace tiledock.platform.icons
 
-priv fn dummy_rgba(tag: u8) -> tiledock.platform.RgbaImage {
-    tiledock.platform.RgbaImage {
+priv fn dummy_rgba(tag: u8) -> tiledock.core.RgbaImage {
+    tiledock.core.RgbaImage {
         width: 2u32,
         height: 2u32,
         pixels: Vec.filled<u8>(16u64, tag),
@@ -108,7 +108,7 @@ test "widescreen video thumbnail center crop preserves center pixels" {
         y = y + 1u32
     }
     let cropped = crop_square_and_resize_rgba(
-        tiledock.platform.RgbaImage { width: w, height: h, pixels },
+        tiledock.core.RgbaImage { width: w, height: h, pixels },
         48u32,
     )
     assert cropped.width == 48u32

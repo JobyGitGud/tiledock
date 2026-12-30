@@ -12,117 +12,12 @@ pub const CMD_TOGGLE_AUTOSTART: u32 = 1015u32
 pub const CMD_EXIT: u32 = 1099u32
 pub const CMD_ADD_BAR_MON_BASE: u32 = 1200u32
 
-@derive(Eq, Show)
-pub enum TrayCommand {
-    AddBarOnMonitor(str),
-    NewCategory,
-    ToggleHideCategorizedIcons,
-    ToggleEditMode,
-    ReloadConfig,
-    OpenConfig,
-    OpenConfigFolder,
-    ToggleAutostart,
-    Exit,
-}
-
 @derive(Copy, Eq, Show)
 pub struct TrayIcon {
     pub owner_hwnd: u64,
     pub callback_msg: u32,
     pub hicon: u64,
     pub added: bool,
-}
-
-pub fn build_tray_menu_entries(
-    monitors: [tiledock.platform.MonitorInfo],
-    hide_categorized_icons: bool,
-    edit_mode: bool,
-    autostart: bool,
-) -> Vec<tiledock.platform.MenuEntry> {
-    let monitor_items = Vec.with_capacity<tiledock.platform.MenuEntry>(monitors.len())
-    let idx: u64 = 0u64
-    while idx < monitors.len() {
-        let mon = monitors[idx]
-        let role = if mon.is_primary { "Primary · " } else { "" }
-        let short = mon.short_name()
-        let w = mon.bounds.width()
-        let h = mon.bounds.height()
-        let label = "${short} (${role}${w}×${h} @ ${mon.bounds.left},${mon.bounds.top})"
-        monitor_items.push(
-            tiledock.platform.MenuEntry.action(CMD_ADD_BAR_MON_BASE + idx.to_u32(), label),
-        )
-        idx = idx + 1u64
-    }
-    let out = Vec.with_capacity<tiledock.platform.MenuEntry>(12u64)
-    out.push(
-        tiledock.platform.MenuEntry.submenu(
-            "Add Bar on Monitor",
-            move monitor_items,
-            monitors.len() > 0u64,
-        ),
-    )
-    out.push(tiledock.platform.MenuEntry.action(CMD_NEW_CATEGORY, "New Category..."))
-    out.push(tiledock.platform.MenuEntry.separator())
-    out.push(
-        tiledock.platform.MenuEntry.checked(
-            CMD_TOGGLE_HIDE_ICONS,
-            "Hide Categorized Icons",
-            hide_categorized_icons,
-        ),
-    )
-    out.push(
-        tiledock.platform.MenuEntry.checked(
-            CMD_TOGGLE_EDIT_MODE,
-            "Sort / Edit Mode",
-            edit_mode,
-        ),
-    )
-    out.push(tiledock.platform.MenuEntry.separator())
-    out.push(tiledock.platform.MenuEntry.action(CMD_RELOAD_CONFIG, "Reload Config"))
-    out.push(tiledock.platform.MenuEntry.action(CMD_OPEN_CONFIG, "Open Config File"))
-    out.push(tiledock.platform.MenuEntry.action(CMD_OPEN_CONFIG_FOLDER, "Open Config Folder"))
-    out.push(
-        tiledock.platform.MenuEntry.checked(
-            CMD_TOGGLE_AUTOSTART,
-            "Start with Windows",
-            autostart,
-        ),
-    )
-    out.push(tiledock.platform.MenuEntry.separator())
-    out.push(tiledock.platform.MenuEntry.danger(CMD_EXIT, "Exit", true))
-    out
-}
-
-pub fn decode_tray_command(
-    cmd_id: u32,
-    monitors: [tiledock.platform.MonitorInfo],
-) -> Option<TrayCommand> {
-    if cmd_id >= CMD_ADD_BAR_MON_BASE {
-        let idx = (cmd_id - CMD_ADD_BAR_MON_BASE).to_u64()
-        if idx < monitors.len() {
-            return .Some(.AddBarOnMonitor(monitors[idx].name.clone()))
-        }
-        return .None
-    }
-    if cmd_id == CMD_NEW_CATEGORY {
-        .Some(.NewCategory)
-    } else if cmd_id == CMD_TOGGLE_HIDE_ICONS {
-        .Some(.ToggleHideCategorizedIcons)
-    } else if cmd_id == CMD_TOGGLE_EDIT_MODE {
-        .Some(.ToggleEditMode)
-    } else if cmd_id == CMD_RELOAD_CONFIG {
-        .Some(.ReloadConfig)
-    } else if cmd_id == CMD_OPEN_CONFIG {
-        .Some(.OpenConfig)
-    } else if cmd_id == CMD_OPEN_CONFIG_FOLDER {
-        .Some(.OpenConfigFolder)
-    } else if cmd_id == CMD_TOGGLE_AUTOSTART {
-        .Some(.ToggleAutostart)
-    } else if cmd_id == CMD_EXIT {
-        .Some(.Exit)
-    } else {
-        .None
-    }
 }
 
 pub fn build_notify_icon_data(

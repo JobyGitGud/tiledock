@@ -1,12 +1,4 @@
-namespace tiledock_render
-
-pub struct PositionedGlyph {
-    pub x: i32,
-    pub y: i32,
-    pub width: u64,
-    pub height: u64,
-    pub bitmap: Vec<u8>,
-}
+namespace tiledock.core
 
 pub struct GlyphRaster {
     pub width: u64,
@@ -128,38 +120,38 @@ priv fn glyph_rows_5x7(cp: u32) -> [u8; 7] {
 
 pub fn glyph_advance_ratio(cp: u32, semibold: bool) -> f32 {
     let base = match cp {
-        32 => 0.34,
-        33 | 39 | 44 | 46 | 58 | 59 | 73 | 105 | 108 | 124 => 0.36,
-        40 | 41 | 91 | 93 | 102 | 106 | 114 | 116 => 0.44,
-        77 | 87 | 109 | 119 | 64 | 8230 => 0.72,
-        183 => 0.40,
-        _ => 0.56,
+        32 => 0.34f32,
+        33 | 39 | 44 | 46 | 58 | 59 | 73 | 105 | 108 | 124 => 0.36f32,
+        40 | 41 | 91 | 93 | 102 | 106 | 114 | 116 => 0.44f32,
+        77 | 87 | 109 | 119 | 64 | 8230 => 0.72f32,
+        183 => 0.40f32,
+        _ => 0.56f32,
     }
-    if semibold { base * 1.04 } else { base }
+    if semibold { base * 1.04f32 } else { base }
 }
 
 priv fn sample_5x7_bit(rows: [u8; 7], sx: i32, sy: i32, semibold: bool) -> f32 {
     if sx < 0 || sx >= 5 || sy < 0 || sy >= 7 {
-        return 0.0
+        return 0.0f32
     }
     let shift = (4 - sx).to_u32()
     let bit = (rows[sy.to_u64()] >> shift.to_u8()) & 1u8
-    if bit != 0 {
-        return 1.0
+    if bit != 0u8 {
+        return 1.0f32
     }
     if semibold && sx > 0 {
         let prev_shift = (4 - (sx - 1)).to_u32()
         let prev_bit = (rows[sy.to_u64()] >> prev_shift.to_u8()) & 1u8
-        if prev_bit != 0 {
-            return 0.55
+        if prev_bit != 0u8 {
+            return 0.55f32
         }
     }
-    0.0
+    0.0f32
 }
 
 priv fn sample_5x7_bilinear(rows: [u8; 7], u: f32, v: f32, semibold: bool) -> f32 {
-    let fx = u * 5.0 - 0.5
-    let fy = v * 7.0 - 0.5
+    let fx = u * 5.0f32 - 0.5f32
+    let fy = v * 7.0f32 - 0.5f32
     let x0 = floor_i32(fx)
     let y0 = floor_i32(fy)
     let tx = fx - x0.to_f32()
@@ -171,33 +163,32 @@ priv fn sample_5x7_bilinear(rows: [u8; 7], u: f32, v: f32, semibold: bool) -> f3
     let top = c00 + (c10 - c00) * tx
     let bot = c01 + (c11 - c01) * tx
     let val = top + (bot - top) * ty
-    let boosted = clamp_f32(val * 1.25, 0.0, 1.0)
-    boosted
+    clamp_f32(val * 1.25f32, 0.0f32, 1.0f32)
 }
 
 pub fn rasterize_glyph_bitmap(cp: u32, size_px: f32, semibold: bool) -> GlyphRaster {
     let adv = size_px * glyph_advance_ratio(cp, semibold)
-    if cp == 32 {
+    if cp == 32u32 {
         return GlyphRaster {
-            width: 0,
-            height: 0,
+            width: 0u64,
+            height: 0u64,
             advance: adv,
             bitmap: [],
         }
     }
     let rows = glyph_rows_5x7(cp)
-    let gw = std.f32.max(round_f32(size_px * 0.54), 3.0).to_u32_sat().to_u64()
-    let gh = std.f32.max(round_f32(size_px * 0.78), 5.0).to_u32_sat().to_u64()
+    let gw = std.f32.max(round_f32(size_px * 0.54f32), 3.0f32).to_u32_sat().to_u64()
+    let gh = std.f32.max(round_f32(size_px * 0.78f32), 5.0f32).to_u32_sat().to_u64()
     let bitmap = Vec.filled<u8>(gw * gh, 0u8)
     let inv_w = 1.0f32 / gw.to_f32()
     let inv_h = 1.0f32 / gh.to_f32()
 
     for y in 0u64..gh {
-        let v = (y.to_f32() + 0.5) * inv_h
+        let v = (y.to_f32() + 0.5f32) * inv_h
         for x in 0u64..gw {
-            let u = (x.to_f32() + 0.5) * inv_w
+            let u = (x.to_f32() + 0.5f32) * inv_w
             let cov = sample_5x7_bilinear(rows, u, v, semibold)
-            bitmap[y * gw + x] = clamp_f32(round_f32(cov * 255.0), 0.0, 255.0).to_u8()
+            bitmap[y * gw + x] = clamp_f32(round_f32(cov * 255.0f32), 0.0f32, 255.0f32).to_u8()
         }
     }
 

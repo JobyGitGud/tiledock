@@ -26,20 +26,23 @@ test "unpack wheel delta and xbutton navigation hooks" {
 }
 
 test "decode keyboard nav covers alt left alt right and controls" {
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_LEFT, true, false) == .Some(.Back)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_RIGHT, true, false) == .Some(.Forward)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_LEFT, false, false) == .Some(.Left)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_RIGHT, false, false) == .Some(.Right)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_UP, false, false) == .Some(.Up)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_DOWN, false, false) == .Some(.Down)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_TAB, false, false) == .Some(.Tab)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_TAB, false, true) == .Some(.ShiftTab)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_RETURN, false, false) == .Some(.Enter)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_SPACE, false, false) == .Some(.Space)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_BACK, false, false) == .Some(.Backspace)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_ESCAPE, false, false) == .Some(.Escape)
-    assert decode_keyboard_nav(tiledock.platform.win32.VK_M, false, false) == .Some(.ToggleMute)
-    assert decode_keyboard_nav(0x41u16, false, false) == .None
+    let none = KeyModifiers { alt: false, shift: false }
+    let alt = KeyModifiers { alt: true, shift: false }
+    let shift = KeyModifiers { alt: false, shift: true }
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_LEFT, alt) == .Some(.Back)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_RIGHT, alt) == .Some(.Forward)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_LEFT, none) == .Some(.Left)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_RIGHT, none) == .Some(.Right)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_UP, none) == .Some(.Up)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_DOWN, none) == .Some(.Down)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_TAB, none) == .Some(.Tab)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_TAB, shift) == .Some(.ShiftTab)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_RETURN, none) == .Some(.Enter)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_SPACE, none) == .Some(.Space)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_BACK, none) == .Some(.Backspace)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_ESCAPE, none) == .Some(.Escape)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_M, none) == .Some(.ToggleMute)
+    assert decode_keyboard_nav(0x41u16, none) == .None
 }
 
 test "dock zorder message classification and dib cache lifecycle" {
@@ -62,7 +65,7 @@ test "dock zorder message classification and dib cache lifecycle" {
 }
 
 test "bgra surface validation and premultiplied conversion" {
-    let s = tiledock.platform.BgraSurface {
+    let s = tiledock.core.BgraSurface {
         width: 2u32,
         height: 1u32,
         pixels: [128u8, 64u8, 32u8, 128u8, 10u8, 20u8, 30u8, 255u8],
@@ -76,7 +79,7 @@ test "bgra surface validation and premultiplied conversion" {
     assert rgba[6u64] == 10u8
     assert rgba[7u64] == 255u8
 
-    let too_small = tiledock.platform.BgraSurface {
+    let too_small = tiledock.core.BgraSurface {
         width: 4u32,
         height: 4u32,
         pixels: [0u8, 0u8, 0u8, 0u8],

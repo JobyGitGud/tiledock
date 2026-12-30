@@ -125,16 +125,40 @@ error: --staticlib is supported for arm64 Apple and Linux ELF targets only; 'x86
      - `wtsapi32.lib` — session lock/unlock recovery (`WTSRegisterSessionNotification`, `WTSUnRegisterSessionNotification`)
      - `winmm.lib` — low-latency video PCM audio playback (`waveOutOpen`, `waveOutPrepareHeader`, `waveOutWrite`, `waveOutUnprepareHeader`, `waveOutReset`, `waveOutClose`)
 
-### Native Windows Build Command (Phase 2)
+### Native Windows Build Command (Phase 2 Unified Executable)
+
+From the repository root on Windows (`x86_64-pc-windows-msvc`):
 
 ```powershell
-cd blood\platform
-blood check
-blood test
-blood build tiledock.platform.main --release -o tiledock-platform.exe
+.\blood\scripts\build-windows.ps1 -RunSnapshotDemo
 ```
 
-For the final GUI application binary (no console window), add `ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]` to the root application's `ffi.windows` `Link` block (supported natively by Blood 0.0.25 per `blood guide ffi`).
+Or run the workspace commands directly:
+
+```powershell
+cd blood
+blood check
+blood test
+blood lint
+blood build tiledock.main --release -o dist\tiledock.exe
+.\dist\tiledock.exe --version
+.\dist\tiledock.exe --snapshot-demo dist\snapshots-demo
+.\dist\tiledock.exe --restore-icons
+```
+
+For linking a cross-emitted Linux IR bundle on Windows (including `-GuiSubsystem` for `/SUBSYSTEM:WINDOWS`):
+
+```powershell
+.\blood\scripts\build-windows.ps1 -IrDir .\tiledock-win-msvc-ir -OutPath .\blood\dist\tiledock.exe -GuiSubsystem
+```
+
+To build only the portable CLI snapshot binary on Linux/macOS/Windows without Win32 GUI libraries:
+
+```sh
+cd blood
+blood build tiledock.cli.main --release -o ./tiledock-cli
+./tiledock-cli --snapshot-demo ./snapshots-demo
+```
 
 ### Cross-Compiling IR on Linux and Linking on Windows
 

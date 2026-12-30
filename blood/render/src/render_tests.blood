@@ -1,6 +1,6 @@
-namespace tiledock_render
+namespace tiledock.render
 
-priv fn assert_valid_premultiplied_bgra(surface: BgraSurface) {
+priv fn assert_valid_premultiplied_bgra(surface: tiledock.core.BgraSurface) {
     assert surface.width > 0
     assert surface.height > 0
     let expected = surface.width.to_u64() * surface.height.to_u64() * 4
@@ -23,7 +23,7 @@ priv fn assert_valid_premultiplied_bgra(surface: BgraSurface) {
     assert visible > 100
 }
 
-priv fn solid_rgba_image(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> RgbaImage {
+priv fn solid_rgba_image(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> tiledock.core.RgbaImage {
     let n = w.to_u64() * h.to_u64()
     let pixels = Vec.filled<u8>(n * 4, 0u8)
     for i in 0u64..n {
@@ -33,28 +33,28 @@ priv fn solid_rgba_image(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> RgbaImag
         pixels[base + 2] = b
         pixels[base + 3] = a
     }
-    RgbaImage { width: w, height: h, pixels }
+    tiledock.core.RgbaImage { width: w, height: h, pixels }
 }
 
-priv fn sample_menu_entries() -> Vec<MenuEntry> {
-    let sub = Vec.new<MenuEntry>()
-    sub.push(MenuEntry.action(10, "Screenshot 1.png"))
-    sub.push(MenuEntry.action(11, "Notes.txt"))
-    let out = Vec.new<MenuEntry>()
-    out.push(MenuEntry.checked(1, "Lock Bar", true))
-    out.push(MenuEntry.submenu("Add from Desktop", move sub, true))
-    out.push(MenuEntry.separator())
-    out.push(MenuEntry.action_enabled(2, "Disabled Item", false))
-    out.push(MenuEntry.danger(3, "Delete Category", true))
+priv fn sample_menu_entries() -> Vec<tiledock.core.MenuEntry> {
+    let sub = Vec.new<tiledock.core.MenuEntry>()
+    sub.push(tiledock.core.MenuEntry.action(10, "Screenshot 1.png"))
+    sub.push(tiledock.core.MenuEntry.action(11, "Notes.txt"))
+    let out = Vec.new<tiledock.core.MenuEntry>()
+    out.push(tiledock.core.MenuEntry.checked(1, "Lock Bar", true))
+    out.push(tiledock.core.MenuEntry.submenu("Add from Desktop", move sub, true))
+    out.push(tiledock.core.MenuEntry.separator())
+    out.push(tiledock.core.MenuEntry.action_enabled(2, "Disabled Item", false))
+    out.push(tiledock.core.MenuEntry.danger(3, "Delete Category", true))
     out
 }
 
 test "theme_default_dark_palette_and_text_metrics" {
-    let theme = Theme.default_dark()
-    assert theme.dock_bg == Color.rgba(20, 22, 29, 204)
-    assert theme.panel_bg == Color.rgba(22, 25, 34, 237)
-    assert theme.accent == Color.rgba(99, 179, 255, 255)
-    assert theme.dock_border == Color.rgba(255, 255, 255, 36)
+    let theme = tiledock.core.Theme.default_dark()
+    assert theme.dock_bg == tiledock.core.Color.rgba(20, 22, 29, 204)
+    assert theme.panel_bg == tiledock.core.Color.rgba(22, 25, 34, 237)
+    assert theme.accent == tiledock.core.Color.rgba(99, 179, 255, 255)
+    assert theme.dock_border == tiledock.core.Color.rgba(255, 255, 255, 36)
 
     let w_short = theme.measure_text("Games", 13.0, true)
     let w_long = theme.measure_text("Very Long Application Name Studio Suite", 13.0, true)
@@ -91,7 +91,7 @@ test "theme_default_dark_palette_and_text_metrics" {
 }
 
 test "theme_without_fonts_and_non_finite_safety" {
-    let no_font = Theme.without_fonts()
+    let no_font = tiledock.core.Theme.without_fonts()
     assert no_font.measure_text("Work", 12.0, false) > 0.0
     let lines = no_font.wrap_two_lines("Desktop Archive Organized Folder", 70.0, 12.0, false)
     assert !lines.is_empty()
@@ -101,7 +101,7 @@ test "theme_without_fonts_and_non_finite_safety" {
     assert rast.height > 0.0
     assert rast.glyphs.is_empty()
 
-    let theme = Theme.default_dark()
+    let theme = tiledock.core.Theme.default_dark()
     let bads = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -50.0f32, 0.0f32]
     for i in 0u64..5 {
         let bad = bads[i]
@@ -117,11 +117,11 @@ test "theme_without_fonts_and_non_finite_safety" {
 }
 
 test "rounded_dark_glass_chrome_and_frosted_backdrop_blur" {
-    let theme = Theme.default_dark()
+    let theme = tiledock.core.Theme.default_dark()
     let canvas = Canvas.new(120, 80)
-    let card = Rect.new(16.0, 14.0, 88.0, 52.0)
+    let card = tiledock.core.Rect.new(16.0, 14.0, 88.0, 52.0)
     draw_soft_shadow(mut canvas, card, 14.0, 1.0)
-    draw_frosted_glass_card(mut canvas, card, 14.0, theme.dock_bg, DOCK_TOP_SHEEN, theme.dock_border, 1.0)
+    draw_frosted_glass_card(mut canvas, card, 14.0, theme.dock_bg, tiledock.core.DOCK_TOP_SHEEN, theme.dock_border, 1.0)
     let surf = canvas.to_bgra()
     assert_valid_premultiplied_bgra(surf)
 
@@ -136,9 +136,9 @@ test "rounded_dark_glass_chrome_and_frosted_backdrop_blur" {
     assert surf.pixels[top_idx + 2] >= surf.pixels[bot_idx + 2]
 
     let blur_canvas = Canvas.new(60, 40)
-    fill_rounded_rect(mut blur_canvas, Rect.new(0.0, 0.0, 30.0, 40.0), 0.0, Color.rgba(220, 40, 40, 255), .None)
-    fill_rounded_rect(mut blur_canvas, Rect.new(30.0, 0.0, 30.0, 40.0), 0.0, Color.rgba(40, 40, 220, 255), .None)
-    apply_frosted_backdrop_blur(mut blur_canvas, Rect.new(10.0, 6.0, 40.0, 28.0), 8.0, 3)
+    fill_rounded_rect(mut blur_canvas, tiledock.core.Rect.new(0.0, 0.0, 30.0, 40.0), 0.0, tiledock.core.Color.rgba(220, 40, 40, 255), .None)
+    fill_rounded_rect(mut blur_canvas, tiledock.core.Rect.new(30.0, 0.0, 30.0, 40.0), 0.0, tiledock.core.Color.rgba(40, 40, 220, 255), .None)
+    apply_frosted_backdrop_blur(mut blur_canvas, tiledock.core.Rect.new(10.0, 6.0, 40.0, 28.0), 8.0, 3)
     let seam_idx = (20u64 * 60u64 + 30u64) * 4
     assert blur_canvas.pixels[seam_idx] > 70
     assert blur_canvas.pixels[seam_idx + 2] > 70
@@ -148,23 +148,23 @@ test "rounded_dark_glass_chrome_and_frosted_backdrop_blur" {
 }
 
 test "tile_2x2_preview_grid_composes_four_distinct_quadrants" {
-    let renderer = Renderer.new(Theme.default_dark())
+    let renderer = Renderer.new(tiledock.core.Theme.default_dark())
     let icons = IconStore.noop()
-    icons.insert("q0", ItemKind.Image, solid_rgba_image(32, 32, 230, 30, 30, 255))
-    icons.insert("q1", ItemKind.Image, solid_rgba_image(32, 32, 30, 220, 40, 255))
-    icons.insert("q2", ItemKind.Image, solid_rgba_image(32, 32, 35, 90, 235, 255))
-    icons.insert("q3", ItemKind.Image, solid_rgba_image(32, 32, 240, 200, 30, 255))
+    icons.insert("q0", tiledock.core.ItemKind.Image, solid_rgba_image(32, 32, 230, 30, 30, 255))
+    icons.insert("q1", tiledock.core.ItemKind.Image, solid_rgba_image(32, 32, 30, 220, 40, 255))
+    icons.insert("q2", tiledock.core.ItemKind.Image, solid_rgba_image(32, 32, 35, 90, 235, 255))
+    icons.insert("q3", tiledock.core.ItemKind.Image, solid_rgba_image(32, 32, 240, 200, 30, 255))
 
-    let items = Vec.new<TileItem>()
-    items.push(TileItem { id: "0", label: "Red", path: "q0", kind: ItemKind.Image, missing: false })
-    items.push(TileItem { id: "1", label: "Green", path: "q1", kind: ItemKind.Image, missing: false })
-    items.push(TileItem { id: "2", label: "Blue", path: "q2", kind: ItemKind.Image, missing: false })
-    items.push(TileItem { id: "3", label: "Amber", path: "q3", kind: ItemKind.Image, missing: false })
-    let cat = Category { id: "quads", name: "Quads", items }
+    let items = Vec.new<tiledock.core.TileItem>()
+    items.push(tiledock.core.TileItem { id: "0", label: "Red", path: "q0", kind: tiledock.core.ItemKind.Image, missing: false })
+    items.push(tiledock.core.TileItem { id: "1", label: "Green", path: "q1", kind: tiledock.core.ItemKind.Image, missing: false })
+    items.push(tiledock.core.TileItem { id: "2", label: "Blue", path: "q2", kind: tiledock.core.ItemKind.Image, missing: false })
+    items.push(tiledock.core.TileItem { id: "3", label: "Amber", path: "q3", kind: tiledock.core.ItemKind.Image, missing: false })
+    let cat = tiledock.core.Category { id: "quads", name: "Quads", items }
 
     let canvas = Canvas.new(100, 100)
-    let preview = Rect.new(8.0, 8.0, 84.0, 84.0)
-    fill_rounded_rect(mut canvas, preview, TILE_RADIUS, renderer.theme.tile_bg, .None)
+    let preview = tiledock.core.Rect.new(8.0, 8.0, 84.0, 84.0)
+    fill_rounded_rect(mut canvas, preview, tiledock.core.TILE_RADIUS, renderer.theme.tile_bg, .None)
     draw_tile_preview_grid(renderer, mut canvas, cat, preview, icons, 32, 1.0, 1.0, .None)
 
     let p0 = (32u64 * 100u64 + 32u64) * 4
@@ -182,34 +182,33 @@ test "tile_2x2_preview_grid_composes_four_distinct_quadrants" {
 }
 
 test "render_dock_paginated_unlocked_drag_hint_and_vertical" {
-    let renderer = Renderer.new(Theme.default_dark())
+    let renderer = Renderer.new(tiledock.core.Theme.default_dark())
     let cfg = build_demo_config()
-    let mon = MonitorInfo.fallback_primary()
+    let mon = tiledock.core.MonitorInfo.fallback_primary()
     let icons = IconStore.synthetic()
 
     for i in 0u64..22 {
-        cfg.bars[0].categories.push(Category { id: "extra-${i}", name: "Group ${i}", items: [] })
+        cfg.bars[0].categories.push(tiledock.core.Category { id: "extra-${i}", name: "Group ${i}", items: [] })
     }
     cfg.bars[0].locked = false
 
-    let drag = BarDragState {
+    let drag = tiledock.core.BarDragState {
         bar_idx: 0,
-        grab_offset_px: Point.new(16.0, 16.0),
+        grab_offset_px: tiledock.core.Point.new(16.0, 16.0),
         target_monitor_name: mon.name.clone(),
-        snapped_rel_x: 12,
-        snapped_rel_y: 12,
-        inferred_edge: DockEdge.Top,
-        snapped_x: .Some(SnapGuide.EdgeStart),
-        snapped_y: .Some(SnapGuide.EdgeStart),
+        snapped_rel_pos: (12i32, 12i32),
+        inferred_edge: tiledock.core.DockEdge.Top,
+        snapped_x: .Some(tiledock.core.SnapGuide.EdgeStart),
+        snapped_y: .Some(tiledock.core.SnapGuide.EdgeStart),
         hint_label: "DISPLAY1 · Top Left",
     }
 
-    let dock = compute_dock_layout(cfg.bars[0], mon, 80.0, .Some(drag.clone()))
+    let dock = tiledock.core.compute_dock_layout(cfg.bars[0], mon, 80.0, .Some(drag))
     assert dock.is_scrollable
-    let state = UiState {
-        mode: PanelMode.HoverPeek { bar_idx: 0, category_idx: 0 },
+    let state = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.HoverPeek { bar_idx: 0, category_idx: 0 },
         hovered_bar_idx: .Some(0u64),
-        hovered_dock_hit: .Some(DockHit.LockToggle),
+        hovered_dock_hit: .Some(tiledock.core.DockHit.LockToggle),
         dragging_bar: .Some(drag),
         edit_mode: true,
     }
@@ -217,167 +216,168 @@ test "render_dock_paginated_unlocked_drag_hint_and_vertical" {
     assert_valid_premultiplied_bgra(surf)
 
     let vbar = cfg.bars[0].clone()
-    vbar.orientation = BarOrientation.Vertical
-    vbar.dock_edge = DockEdge.Left
-    let vdock = compute_dock_layout(vbar, mon, 40.0, .None)
+    vbar.orientation = tiledock.core.BarOrientation.Vertical
+    vbar.dock_edge = tiledock.core.DockEdge.Left
+    let vdock = tiledock.core.compute_dock_layout(vbar, mon, 40.0, .None)
     let vsurf = renderer.render_dock(vbar, vdock, state, 0, IconStore.noop(), 1.0)
     assert_valid_premultiplied_bgra(vsurf)
 
-    let empty_vbar = DockBarConfig {
-        orientation: BarOrientation.Vertical,
-        dock_edge: DockEdge.Left,
+    let empty_vbar = tiledock.core.DockBarConfig {
+        id: "empty-v",
+        name: "Empty Vertical",
+        orientation: tiledock.core.BarOrientation.Vertical,
+        dock_edge: tiledock.core.DockEdge.Left,
         categories: [],
     }
-    let empty_vdock = compute_dock_layout(empty_vbar, mon, 0.0, .None)
-    let empty_vsurf = renderer.render_dock(empty_vbar, empty_vdock, UiState {}, 0, icons, 1.0)
+    let empty_vdock = tiledock.core.compute_dock_layout(empty_vbar, mon, 0.0, .None)
+    let empty_vsurf = renderer.render_dock(empty_vbar, empty_vdock, tiledock.core.UiState {}, 0, icons, 1.0)
     assert_valid_premultiplied_bgra(empty_vsurf)
 }
 
 test "render_panel_explorer_media_viewer_hover_preview_and_composite" {
-    let renderer = Renderer.new(Theme.default_dark())
+    let renderer = Renderer.new(tiledock.core.Theme.default_dark())
     let cfg = build_demo_config()
-    let mon = MonitorInfo {
+    let mon = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY1"#,
-        bounds: ScreenRect.new(0, 0, 960, 600),
-        work_area: ScreenRect.new(0, 0, 960, 560),
+        bounds: tiledock.core.ScreenRect.new(0, 0, 960, 600),
+        work_area: tiledock.core.ScreenRect.new(0, 0, 960, 560),
         dpi: 96,
         is_primary: true,
     }
     let icons = IconStore.synthetic()
-    let dock = compute_dock_layout(cfg.bars[0], mon, 0.0, .None)
+    let dock = tiledock.core.compute_dock_layout(cfg.bars[0], mon, 0.0, .None)
     let photos = cfg.bars[0].categories[3]
-    let panel = compute_panel_layout(photos, dock, 3, DockEdge.Top, mon, 0.0)
+    let panel = tiledock.core.compute_panel_layout(photos, dock, 3, tiledock.core.DockEdge.Top, mon, 0.0)
 
-    let cat_state = UiState {
-        mode: PanelMode.Locked { bar_idx: 0, category_idx: 3, focus_idx: .Some(0u64) },
+    let cat_state = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: 3, focus_idx: .Some(0u64) },
         hovered_item: .Some(0u64),
         status_banner: .Some("Saved layout"),
     }
     let cat_surf = renderer.render_panel(photos, panel, cat_state, icons, .None, 1.0)
     assert_valid_premultiplied_bgra(cat_surf)
 
-    let exp_entries = Vec.new<ExplorerEntry>()
-    exp_entries.push(ExplorerEntry { name: "DemoReel.mp4", path: "C:\\Demo\\DemoReel.mp4", kind: ItemKind.Video, is_dir: false, size_bytes: .Some(8420000u64) })
-    exp_entries.push(ExplorerEntry { name: "Aurora.png", path: "C:\\Demo\\Aurora.png", kind: ItemKind.Image, is_dir: false, size_bytes: .Some(512000u64) })
-    exp_entries.push(ExplorerEntry { name: "Subfolder", path: "C:\\Demo\\Subfolder", kind: ItemKind.Folder, is_dir: true, size_bytes: .None })
-    let exp = ExplorerState.new(0, 4, "C:\\Demo\\Media", move exp_entries)
+    let exp_entries = Vec.new<tiledock.core.ExplorerEntry>()
+    exp_entries.push(tiledock.core.ExplorerEntry { name: "DemoReel.mp4", path: "C:\\Demo\\DemoReel.mp4", kind: tiledock.core.ItemKind.Video, is_dir: false, size_bytes: .Some(8420000u64) })
+    exp_entries.push(tiledock.core.ExplorerEntry { name: "Aurora.png", path: "C:\\Demo\\Aurora.png", kind: tiledock.core.ItemKind.Image, is_dir: false, size_bytes: .Some(512000u64) })
+    exp_entries.push(tiledock.core.ExplorerEntry { name: "Subfolder", path: "C:\\Demo\\Subfolder", kind: tiledock.core.ItemKind.Folder, is_dir: true, size_bytes: .None })
+    let exp = tiledock.core.ExplorerState.new(0, 4, "C:\\Demo\\Media", move exp_entries)
     exp.history.push("C:\\Demo\\Media\\Clips")
     assert exp.can_go_forward()
 
-    let exp_state = UiState {
-        mode: PanelMode.Locked { bar_idx: 0, category_idx: 4, focus_idx: .Some(0u64) },
-        hovered_panel_hit: .Some(PanelHit.ForwardButton),
+    let exp_state = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: 4, focus_idx: .Some(0u64) },
+        hovered_panel_hit: .Some(tiledock.core.PanelHit.ForwardButton),
         explorer: .Some(exp.clone()),
     }
-    let exp_layout = compute_explorer_panel_layout(cfg.bars[0].categories[4], exp, dock, 4, DockEdge.Top, mon)
+    let exp_layout = tiledock.core.compute_explorer_panel_layout(cfg.bars[0].categories[4], exp, dock, 4, tiledock.core.DockEdge.Top, mon)
     let exp_surf = renderer.render_panel(cfg.bars[0].categories[4], exp_layout, exp_state, icons, .None, 1.0)
     assert_valid_premultiplied_bgra(exp_surf)
 
-    let playlist = Vec.new<MediaItemRef>()
-    playlist.push(MediaItemRef { label: "DemoClip.mp4", path: "C:\\Demo\\DemoClip.mp4", kind: ItemKind.Video })
-    playlist.push(MediaItemRef { label: "Wallpaper.png", path: "C:\\Demo\\Wallpaper.png", kind: ItemKind.Image })
-    let viewer = MediaViewerState {
-        origin: MediaViewerOrigin.Category { bar_idx: 0, category_idx: 3 },
+    let playlist = Vec.new<tiledock.core.MediaItemRef>()
+    playlist.push(tiledock.core.MediaItemRef { label: "DemoClip.mp4", path: "C:\\Demo\\DemoClip.mp4", kind: tiledock.core.ItemKind.Video })
+    playlist.push(tiledock.core.MediaItemRef { label: "Wallpaper.png", path: "C:\\Demo\\Wallpaper.png", kind: tiledock.core.ItemKind.Image })
+    let viewer = tiledock.core.MediaViewerState {
+        origin: tiledock.core.MediaViewerOrigin.Category { bar_idx: 0, category_idx: 3 },
         playlist,
         current_idx: 0,
         muted: false,
         paused: false,
     }
-    let mv_layout = compute_media_viewer_layout(viewer, dock, 3, DockEdge.Top, mon)
-    let mv_frame = make_synthetic_media_frame(160, 90, true, false)
-    let mv_state = UiState {
-        mode: PanelMode.Locked { bar_idx: 0, category_idx: 3, focus_idx: .None },
-        hovered_panel_hit: .Some(PanelHit.MediaToggleMute),
+    let mv_layout = tiledock.core.compute_media_viewer_layout(viewer, dock, 3, tiledock.core.DockEdge.Top, mon)
+    let mv_frame = make_synthetic_media_frame(160, 90, SyntheticMediaKind.Video, false)
+    let mv_state = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.Locked { bar_idx: 0, category_idx: 3, focus_idx: .None },
+        hovered_panel_hit: .Some(tiledock.core.PanelHit.MediaToggleMute),
         media_viewer: .Some(viewer),
     }
     let mv_surf = renderer.render_panel(photos, mv_layout, mv_state, icons, .Some(mv_frame), 1.0)
     assert_valid_premultiplied_bgra(mv_surf)
 
-    let hp = HoverPreviewState {
+    let hp = tiledock.core.HoverPreviewState {
         path: "C:\\Demo\\DemoClip.mp4",
         label: "DemoClip.mp4",
-        kind: ItemKind.Video,
-        item_screen_rect: Rect.new(420.0, 220.0, 92.0, 102.0),
+        kind: tiledock.core.ItemKind.Video,
+        item_screen_rect: tiledock.core.Rect.new(420.0, 220.0, 92.0, 102.0),
         muted: true,
     }
-    let pl = compute_preview_layout(hp.item_screen_rect, ScreenRect.new(260, 140, 680, 500), 1920, 1080, mon)
-    let muted_frame = make_synthetic_media_frame(160, 90, true, true)
+    let pl = tiledock.core.compute_preview_layout(hp.item_screen_rect, tiledock.core.ScreenRect.new(260, 140, 680, 500), (1920u32, 1080u32), mon)
+    let muted_frame = make_synthetic_media_frame(160, 90, SyntheticMediaKind.Video, true)
     let prev_surf = renderer.render_hover_preview(hp, .Some(muted_frame), pl)
     assert_valid_premultiplied_bgra(prev_surf)
 
-    let comp_state = UiState {
-        mode: PanelMode.HoverPeek { bar_idx: 0, category_idx: 3 },
+    let comp_state = tiledock.core.UiState {
+        mode: tiledock.core.PanelMode.HoverPeek { bar_idx: 0, category_idx: 3 },
         hovered_item: .Some(0u64),
         hover_preview: .Some(hp),
     }
-    let comp = renderer.render_composite_preview(cfg, mon, comp_state, icons, .None, .Some(make_synthetic_media_frame(160, 90, true, true)))
+    let comp = renderer.render_composite_preview(cfg, mon, comp_state, icons, .None, .Some(make_synthetic_media_frame(160, 90, SyntheticMediaKind.Video, true)))
     assert comp.width == 960
     assert comp.height == 600
     assert_valid_premultiplied_bgra(comp)
 }
 
 test "render_handles_degenerate_zero_one_nan_and_truncated_buffers" {
-    let dst = BgraSurface { width: 16, height: 16, pixels: Vec.filled<u8>(8, 0u8) }
-    let src = BgraSurface { width: 16, height: 16, pixels: Vec.filled<u8>(16, 255u8) }
+    let dst = tiledock.core.BgraSurface { width: 16, height: 16, pixels: Vec.filled<u8>(8, 0u8) }
+    let src = tiledock.core.BgraSurface { width: 16, height: 16, pixels: Vec.filled<u8>(16, 255u8) }
     composite_bgra_over(mut dst, src, 0, 0)
 
-    let dst2 = BgraSurface.empty(4, 4)
-    let src2 = BgraSurface.empty(4, 4)
+    let dst2 = tiledock.core.BgraSurface.empty(4, 4)
+    let src2 = tiledock.core.BgraSurface.empty(4, 4)
     composite_bgra_over(mut dst2, src2, 2147483647, -2147483648)
     composite_bgra_over(mut dst2, src2, -2147483648, 2147483647)
 
-    let renderer = Renderer.new(Theme.without_fonts())
+    let renderer = Renderer.new(tiledock.core.Theme.without_fonts())
     let cfg = build_demo_config()
-    let zero_mon = MonitorInfo {
+    let zero_mon = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY_ZERO"#,
-        bounds: ScreenRect.new(0, 0, 0, 0),
-        work_area: ScreenRect.new(0, 0, 0, 0),
+        bounds: tiledock.core.ScreenRect.new(0, 0, 0, 0),
+        work_area: tiledock.core.ScreenRect.new(0, 0, 0, 0),
         dpi: 0,
         is_primary: true,
     }
     let bar = cfg.bars[0]
-    let dock_zero = compute_dock_layout(bar, zero_mon, std.f32.NAN, .None)
+    let dock_zero = tiledock.core.compute_dock_layout(bar, zero_mon, std.f32.NAN, .None)
     dock_zero.width = 0.0
     dock_zero.height = 0.0
     let bad_scales = [0.0f32, 0.5f32, std.f32.NAN, std.f32.INFINITY, -3.0f32]
     for i in 0u64..5 {
-        let s = renderer.render_dock(bar, dock_zero, UiState {}, 0, IconStore.noop(), bad_scales[i])
+        let s = renderer.render_dock(bar, dock_zero, tiledock.core.UiState {}, 0, IconStore.noop(), bad_scales[i])
         assert s.width >= 1 && s.height >= 1
     }
 
-    let panel = compute_panel_layout(bar.categories[0], dock_zero, 0, DockEdge.Top, zero_mon, std.f32.NAN)
-    let s_half = renderer.render_panel(bar.categories[0], panel, UiState { scroll_offset: std.f32.NAN }, IconStore.noop(), .None, 0.5)
+    let panel = tiledock.core.compute_panel_layout(bar.categories[0], dock_zero, 0, tiledock.core.DockEdge.Top, zero_mon, std.f32.NAN)
+    let s_half = renderer.render_panel(bar.categories[0], panel, tiledock.core.UiState { scroll_offset: std.f32.NAN }, IconStore.noop(), .None, 0.5)
     assert s_half.width >= 1 && s_half.height >= 1
 
-    let bad_frame = MediaFrame {
-        image: RgbaImage { width: 4294967295, height: 4294967295, pixels: [] },
-        source_w: 0,
-        source_h: 0,
+    let bad_frame = tiledock.core.MediaFrame {
+        image: tiledock.core.RgbaImage { width: 4294967295, height: 4294967295, pixels: [] },
+        source_dims: (0u32, 0u32),
         is_video: true,
         is_animated: true,
         muted: true,
         paused: false,
         ffmpeg_available: true,
     }
-    let hp = HoverPreviewState {
+    let hp = tiledock.core.HoverPreviewState {
         path: "C:\\Demo\\clip.mp4",
         label: "clip.mp4",
-        kind: ItemKind.Video,
-        item_screen_rect: Rect.new(std.f32.NAN, 0.0, 0.0, 0.0),
+        kind: tiledock.core.ItemKind.Video,
+        item_screen_rect: tiledock.core.Rect.new(std.f32.NAN, 0.0, 0.0, 0.0),
         muted: true,
     }
-    let pl_zero = PreviewLayout {
+    let pl_zero = tiledock.core.PreviewLayout {
         window_width: 0,
         window_height: 0,
-        screen_rect: ScreenRect.new(0, 0, 0, 0),
-        card_rect: Rect.new(std.f32.NAN, 0.0, 0.0, 0.0),
-        media_rect: Rect.new(0.0, 0.0, 1.0, 1.0),
+        screen_rect: tiledock.core.ScreenRect.new(0, 0, 0, 0),
+        card_rect: tiledock.core.Rect.new(std.f32.NAN, 0.0, 0.0, 0.0),
+        media_rect: tiledock.core.Rect.new(0.0, 0.0, 1.0, 1.0),
         dpi_scale: std.f32.NAN,
     }
     let sp0 = renderer.render_hover_preview(hp, .Some(bad_frame), pl_zero)
     assert sp0.width >= 1 && sp0.height >= 1
 
-    let comp = renderer.render_composite_preview(cfg, zero_mon, UiState {}, IconStore.noop(), .None, .None)
+    let comp = renderer.render_composite_preview(cfg, zero_mon, tiledock.core.UiState {}, IconStore.noop(), .None, .None)
     assert comp.width >= 1 && comp.height >= 1
 }
 
@@ -423,10 +423,10 @@ test "png_checksums_roundtrip_multiblock_and_crc_rejection" {
 }
 
 test "offscreen_snapshot_and_snapshot_demo_write_verified_pngs" {
-    let mon = MonitorInfo {
+    let mon = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY1"#,
-        bounds: ScreenRect.new(0, 0, 640, 420),
-        work_area: ScreenRect.new(0, 0, 640, 396),
+        bounds: tiledock.core.ScreenRect.new(0, 0, 640, 420),
+        work_area: tiledock.core.ScreenRect.new(0, 0, 640, 396),
         dpi: 96,
         is_primary: true,
     }
@@ -466,8 +466,8 @@ test "offscreen_snapshot_and_snapshot_demo_write_verified_pngs" {
 }
 
 test "popup_menu_layout_clamping_auto_flip_and_scrolling" {
-    let theme = Theme.without_fonts()
-    let monitor = MonitorInfo.fallback_primary()
+    let theme = tiledock.core.Theme.without_fonts()
+    let monitor = tiledock.core.MonitorInfo.fallback_primary()
     let entries = sample_menu_entries()
 
     let layout = PopupMenuLayout.compute_root(theme, entries.view_of(), 1915, 1028, monitor)
@@ -477,9 +477,9 @@ test "popup_menu_layout_clamping_auto_flip_and_scrolling" {
     assert layout.card_screen_rect.bottom <= monitor.work_area.bottom
     assert layout.has_check_gutter
 
-    let sub_items = Vec.new<MenuEntry>()
-    sub_items.push(MenuEntry.action(100, "Item A"))
-    sub_items.push(MenuEntry.action(101, "Item B"))
+    let sub_items = Vec.new<tiledock.core.MenuEntry>()
+    sub_items.push(tiledock.core.MenuEntry.action(100, "Item A"))
+    sub_items.push(tiledock.core.MenuEntry.action(101, "Item B"))
     let sub_layout = PopupMenuLayout.compute_submenu(
         theme,
         sub_items.view_of(),
@@ -492,17 +492,17 @@ test "popup_menu_layout_clamping_auto_flip_and_scrolling" {
     assert sub_layout.card_screen_rect.right <= monitor.work_area.right
     assert sub_layout.card_screen_rect.bottom <= monitor.work_area.bottom
 
-    let dark = Theme.default_dark()
-    let mon2 = MonitorInfo {
+    let dark = tiledock.core.Theme.default_dark()
+    let mon2 = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY2"#,
-        bounds: ScreenRect.new(-1920, 0, 0, 600),
-        work_area: ScreenRect.new(-1920, 0, 0, 560),
+        bounds: tiledock.core.ScreenRect.new(-1920, 0, 0, 600),
+        work_area: tiledock.core.ScreenRect.new(-1920, 0, 0, 560),
         dpi: 96,
         is_primary: false,
     }
-    let long_items = Vec.new<MenuEntry>()
+    let long_items = Vec.new<tiledock.core.MenuEntry>()
     for i in 0u32..40 {
-        long_items.push(MenuEntry.action(i, "Desktop Item ${i}"))
+        long_items.push(tiledock.core.MenuEntry.action(i, "Desktop Item ${i}"))
     }
     let long_layout = PopupMenuLayout.compute_root(dark, long_items.view_of(), -100, 100, mon2)
     assert long_layout.max_scroll > 0.0
@@ -523,25 +523,25 @@ test "popup_menu_keyboard_step_hit_testing_and_shadow_routing" {
     assert step_enabled_index(entries.view_of(), .Some(4u64), 1) == Option.Some(0u64)
     assert step_enabled_index(entries.view_of(), .Some(0u64), -1) == Option.Some(4u64)
 
-    let theme = Theme.without_fonts()
+    let theme = tiledock.core.Theme.without_fonts()
     let dpis = [96u32, 144u32]
     for di in 0u64..2 {
         let dpi = dpis[di]
-        let monitor = MonitorInfo {
+        let monitor = tiledock.core.MonitorInfo {
             name: r#"\\.\DISPLAY1"#,
-            bounds: ScreenRect.new(0, 0, 1920, 1080),
-            work_area: ScreenRect.new(0, 0, 1920, 1032),
+            bounds: tiledock.core.ScreenRect.new(0, 0, 1920, 1080),
+            work_area: tiledock.core.ScreenRect.new(0, 0, 1920, 1032),
             dpi,
             is_primary: true,
         }
         let scale = monitor.dpi_scale()
         let root_items = sample_menu_entries()
         let root_layout = PopupMenuLayout.compute_root(theme, root_items.view_of(), 120, 140, monitor)
-        assert root_layout.hit_test_row(Point.new(4.0, 4.0), 0.0) == Option.None
+        assert root_layout.hit_test_row(tiledock.core.Point.new(4.0, 4.0), 0.0) == Option.None
 
         for idx in 0u64..root_layout.row_rects.len() {
             let row = root_layout.row_rects[idx]
-            let pt = Point.new(root_layout.viewport_rect.x + row.w * 0.5, root_layout.viewport_rect.y + row.y + row.h * 0.5)
+            let pt = tiledock.core.Point.new(root_layout.viewport_rect.x + row.w * 0.5, root_layout.viewport_rect.y + row.y + row.h * 0.5)
             assert root_layout.hit_test_row(pt, 0.0) == Option.Some(idx)
         }
 
@@ -552,14 +552,14 @@ test "popup_menu_keyboard_step_hit_testing_and_shadow_routing" {
         let sub_layout = session.levels[1].layout
         for idx in 0u64..sub_layout.row_rects.len() {
             let row = sub_layout.row_rects[idx]
-            let cx = round_i32((sub_layout.viewport_rect.x + row.w * 0.5) * scale)
-            let cy = round_i32((sub_layout.viewport_rect.y + row.y + row.h * 0.5) * scale)
-            let pt = Point.new(cx.to_f32() / scale, cy.to_f32() / scale)
+            let cx = tiledock.core.round_i32((sub_layout.viewport_rect.x + row.w * 0.5) * scale)
+            let cy = tiledock.core.round_i32((sub_layout.viewport_rect.y + row.y + row.h * 0.5) * scale)
+            let pt = tiledock.core.Point.new(cx.to_f32() / scale, cy.to_f32() / scale)
             assert sub_layout.hit_test_row(pt, 0.0) == Option.Some(idx)
         }
 
         let shadow_cx = 2i32
-        let shadow_cy = round_i32((sub_layout.viewport_rect.y + sub_layout.row_rects[0].h * 0.5) * scale)
+        let shadow_cy = tiledock.core.round_i32((sub_layout.viewport_rect.y + sub_layout.row_rects[0].h * 0.5) * scale)
         let sx = sub_layout.win_screen_x + shadow_cx
         let sy = sub_layout.win_screen_y + shadow_cy
         assert session.levels[0].layout.card_screen_rect.contains(sx, sy)
@@ -568,24 +568,24 @@ test "popup_menu_keyboard_step_hit_testing_and_shadow_routing" {
     }
 }
 
-priv fn make_cascade_root() -> Vec<MenuEntry> {
-    let sub = Vec.new<MenuEntry>()
-    sub.push(MenuEntry.checked(1502, "Horizontal", false))
-    sub.push(MenuEntry.checked(1503, "Vertical", true))
-    let out = Vec.new<MenuEntry>()
-    out.push(MenuEntry.action(1501, "Unlock to Move Bar"))
-    out.push(MenuEntry.submenu("Orientation", move sub, true))
-    out.push(MenuEntry.separator())
-    out.push(MenuEntry.action_enabled(1507, "Delete Bar", false))
+priv fn make_cascade_root() -> Vec<tiledock.core.MenuEntry> {
+    let sub = Vec.new<tiledock.core.MenuEntry>()
+    sub.push(tiledock.core.MenuEntry.checked(1502, "Horizontal", false))
+    sub.push(tiledock.core.MenuEntry.checked(1503, "Vertical", true))
+    let out = Vec.new<tiledock.core.MenuEntry>()
+    out.push(tiledock.core.MenuEntry.action(1501, "Unlock to Move Bar"))
+    out.push(tiledock.core.MenuEntry.submenu("Orientation", move sub, true))
+    out.push(tiledock.core.MenuEntry.separator())
+    out.push(tiledock.core.MenuEntry.action_enabled(1507, "Delete Bar", false))
     out
 }
 
 test "popup_menu_cascade_click_keyboard_and_modal_guard" {
-    let theme = Theme.default_dark()
-    let monitor = MonitorInfo {
+    let theme = tiledock.core.Theme.default_dark()
+    let monitor = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY1"#,
-        bounds: ScreenRect.new(0, 0, 1920, 1080),
-        work_area: ScreenRect.new(0, 0, 1920, 1032),
+        bounds: tiledock.core.ScreenRect.new(0, 0, 1920, 1080),
+        work_area: tiledock.core.ScreenRect.new(0, 0, 1920, 1032),
         dpi: 120,
         is_primary: true,
     }
@@ -593,22 +593,22 @@ test "popup_menu_cascade_click_keyboard_and_modal_guard" {
 
     let s1 = PopupMenuSession.open_root(theme, monitor, 40, 120, make_cascade_root())
     let r0 = s1.levels[0].layout.row_rects[0]
-    let c0x = round_i32((s1.levels[0].layout.viewport_rect.x + r0.w * 0.5) * scale)
-    let c0y = round_i32((s1.levels[0].layout.viewport_rect.y + r0.y + r0.h * 0.5) * scale)
+    let c0x = tiledock.core.round_i32((s1.levels[0].layout.viewport_rect.x + r0.w * 0.5) * scale)
+    let c0y = tiledock.core.round_i32((s1.levels[0].layout.viewport_rect.y + r0.y + r0.h * 0.5) * scale)
     let _ = s1.handle_mouse_up(0, c0x, c0y)
     assert !s1.done
     assert s1.result == Option.None
 
     let r2 = s1.levels[0].layout.row_rects[2]
-    let c2x = round_i32((s1.levels[0].layout.viewport_rect.x + r2.w * 0.5) * scale)
-    let c2y = round_i32((s1.levels[0].layout.viewport_rect.y + r2.y + r2.h * 0.5) * scale)
+    let c2x = tiledock.core.round_i32((s1.levels[0].layout.viewport_rect.x + r2.w * 0.5) * scale)
+    let c2y = tiledock.core.round_i32((s1.levels[0].layout.viewport_rect.y + r2.y + r2.h * 0.5) * scale)
     let _ = s1.handle_mouse_down(0, c2x, c2y)
     let _ = s1.handle_mouse_up(0, c2x, c2y)
     assert !s1.done
 
     let r3 = s1.levels[0].layout.row_rects[3]
-    let c3x = round_i32((s1.levels[0].layout.viewport_rect.x + r3.w * 0.5) * scale)
-    let c3y = round_i32((s1.levels[0].layout.viewport_rect.y + r3.y + r3.h * 0.5) * scale)
+    let c3x = tiledock.core.round_i32((s1.levels[0].layout.viewport_rect.x + r3.w * 0.5) * scale)
+    let c3y = tiledock.core.round_i32((s1.levels[0].layout.viewport_rect.y + r3.y + r3.h * 0.5) * scale)
     let _ = s1.handle_mouse_down(0, c3x, c3y)
     let _ = s1.handle_mouse_up(0, c3x, c3y)
     assert !s1.done
@@ -621,8 +621,8 @@ test "popup_menu_cascade_click_keyboard_and_modal_guard" {
 
     let s2 = PopupMenuSession.open_root(theme, monitor, 40, 120, make_cascade_root())
     let r1 = s2.levels[0].layout.row_rects[1]
-    let c1x = round_i32((s2.levels[0].layout.viewport_rect.x + r1.w * 0.5) * scale)
-    let c1y = round_i32((s2.levels[0].layout.viewport_rect.y + r1.y + r1.h * 0.5) * scale)
+    let c1x = tiledock.core.round_i32((s2.levels[0].layout.viewport_rect.x + r1.w * 0.5) * scale)
+    let c1y = tiledock.core.round_i32((s2.levels[0].layout.viewport_rect.y + r1.y + r1.h * 0.5) * scale)
     let open_act = s2.handle_mouse_move(0, c1x, c1y)
     assert open_act == PopupAction.OpenedSubmenu { parent_level: 0, row_idx: 1, select_first: false }
     assert s2.levels.len() == 2
@@ -634,8 +634,8 @@ test "popup_menu_cascade_click_keyboard_and_modal_guard" {
     }
 
     let sr0 = s2.levels[1].layout.row_rects[0]
-    let sc0x = round_i32((s2.levels[1].layout.viewport_rect.x + sr0.w * 0.5) * scale)
-    let sc0y = round_i32((s2.levels[1].layout.viewport_rect.y + sr0.y + sr0.h * 0.5) * scale)
+    let sc0x = tiledock.core.round_i32((s2.levels[1].layout.viewport_rect.x + sr0.w * 0.5) * scale)
+    let sc0y = tiledock.core.round_i32((s2.levels[1].layout.viewport_rect.y + sr0.y + sr0.h * 0.5) * scale)
     let _ = s2.handle_mouse_down(1, sc0x, sc0y)
     let sub_sel = s2.handle_mouse_up(1, sc0x, sc0y)
     assert sub_sel == PopupAction.Selected(1502)
@@ -668,26 +668,26 @@ test "popup_menu_cascade_click_keyboard_and_modal_guard" {
 }
 
 test "tray_and_context_menu_builders_and_decoders" {
-    let monitors = Vec.new<MonitorInfo>()
-    monitors.push(MonitorInfo.fallback_primary())
-    monitors.push(MonitorInfo {
+    let monitors = Vec.new<tiledock.core.MonitorInfo>()
+    monitors.push(tiledock.core.MonitorInfo.fallback_primary())
+    monitors.push(tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY2"#,
-        bounds: ScreenRect.new(1920, 0, 3840, 1080),
-        work_area: ScreenRect.new(1920, 0, 3840, 1040),
+        bounds: tiledock.core.ScreenRect.new(1920, 0, 3840, 1080),
+        work_area: tiledock.core.ScreenRect.new(1920, 0, 3840, 1040),
         dpi: 120,
         is_primary: false,
     })
 
-    let tray = build_tray_menu_entries(monitors.view_of(), true, false, true)
+    let tray = build_tray_menu_entries(monitors.view_of(), TrayMenuOptions { hide_categorized_icons: true, edit_mode: false, autostart: true })
     assert tray.len() == 12
     assert tray[0] is .Submenu { enabled: true, .. }
-    assert decode_tray_command(CMD_ADD_BAR_MON_BASE + 1, monitors.view_of()) == Option.Some(TrayCommand.AddBarOnMonitor(r#"\\.\DISPLAY2"#))
-    assert decode_tray_command(CMD_NEW_CATEGORY, monitors.view_of()) == Option.Some(TrayCommand.NewCategory)
-    assert decode_tray_command(CMD_TOGGLE_HIDE_ICONS, monitors.view_of()) == Option.Some(TrayCommand.ToggleHideCategorizedIcons)
-    assert decode_tray_command(CMD_EXIT, monitors.view_of()) == Option.Some(TrayCommand.Exit)
+    assert decode_tray_command(CMD_ADD_BAR_MON_BASE + 1, monitors.view_of()) == Option.Some(tiledock.core.TrayCommand.AddBarOnMonitor(r#"\\.\DISPLAY2"#))
+    assert decode_tray_command(CMD_NEW_CATEGORY, monitors.view_of()) == Option.Some(tiledock.core.TrayCommand.NewCategory)
+    assert decode_tray_command(CMD_TOGGLE_HIDE_ICONS, monitors.view_of()) == Option.Some(tiledock.core.TrayCommand.ToggleHideCategorizedIcons)
+    assert decode_tray_command(CMD_EXIT, monitors.view_of()) == Option.Some(tiledock.core.TrayCommand.Exit)
     assert decode_tray_command(9999, monitors.view_of()) == Option.None
 
-    let bar_menu = build_bar_context_menu(true, BarOrientation.Horizontal, monitors.view_of(), true, false, false)
+    let bar_menu = build_bar_context_menu(monitors.view_of(), BarContextMenuOptions { locked: true, orientation: tiledock.core.BarOrientation.Horizontal, hide_icons: true, edit_mode: false, can_delete: false })
     assert bar_menu.len() == 9
     assert bar_menu[0] is .Action { id: 1501, .. }
     assert bar_menu[8] is .Action { id: 1507, enabled: false, danger: true, .. }
@@ -715,8 +715,8 @@ test "text_edit_state_and_dark_glass_input_dialog" {
     assert st.cursor == 5
     assert st.selection_range() == Option.None
 
-    st.move_left(true, false)
-    st.move_left(true, false)
+    st.move_left(CursorMoveOptions { extend_selection: true, word: false })
+    st.move_left(CursorMoveOptions { extend_selection: true, word: false })
     assert st.selected_text() == "es"
     assert st.cut() == Option.Some("es")
     assert st.text() == "Gam"
@@ -738,10 +738,10 @@ test "text_edit_state_and_dark_glass_input_dialog" {
     st.insert_str("   \n\t  ")
     assert st.confirmed_trimmed() == Option.None
 
-    let mon3 = MonitorInfo {
+    let mon3 = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY3"#,
-        bounds: ScreenRect.new(-1920, -200, 0, 880),
-        work_area: ScreenRect.new(-1920, -200, 0, 840),
+        bounds: tiledock.core.ScreenRect.new(-1920, -200, 0, 880),
+        work_area: tiledock.core.ScreenRect.new(-1920, -200, 0, 840),
         dpi: 120,
         is_primary: false,
     }
@@ -751,7 +751,7 @@ test "text_edit_state_and_dark_glass_input_dialog" {
     assert layout.card_screen_rect.top >= mon3.work_area.top
     assert layout.card_screen_rect.bottom <= mon3.work_area.bottom
 
-    let dlg = InputDialogSession.new(Theme.default_dark(), mon3, "New Category", "Enter a name:", "Utilities", "Create")
+    let dlg = InputDialogSession.new(tiledock.core.Theme.default_dark(), mon3, InputDialogSpec { title: "New Category", prompt: "Enter a name:", initial: "Utilities", confirm_label: "Create" })
     let surf = render_input_dialog_surface(dlg)
     assert_valid_premultiplied_bgra(surf)
 
@@ -763,7 +763,7 @@ test "text_edit_state_and_dark_glass_input_dialog" {
     assert dlg.done
     assert dlg.result == Option.Some("Utilities")
 
-    let dlg2 = InputDialogSession.new(Theme.default_dark(), mon3, "Rename", "Name:", "   ", "Save")
+    let dlg2 = InputDialogSession.new(tiledock.core.Theme.default_dark(), mon3, InputDialogSpec { title: "Rename", prompt: "Name:", initial: "   ", confirm_label: "Save" })
     assert !dlg2.try_confirm()
     let disabled_surf = render_input_dialog_surface(dlg2)
     assert_valid_premultiplied_bgra(disabled_surf)

@@ -233,29 +233,34 @@ pub fn validate_gif_limits(
     frame_count <= MAX_GIF_FRAMES && total_rgba_bytes <= MAX_GIF_ANIMATION_MEMORY_BYTES
 }
 
+@derive(Copy, Eq, Show)
+pub struct MediaStartOptions {
+    pub max_w: u32,
+    pub max_h: u32,
+    pub muted: bool = true,
+    pub ffmpeg_available: bool = false,
+}
+
 pub fn select_media_dispatch(
     slot_id: u64,
     path: str,
-    kind: tiledock.platform.ItemKind,
-    max_w: u32,
-    max_h: u32,
-    muted: bool,
-    ffmpeg_available: bool,
+    kind: tiledock.core.ItemKind,
+    opts: MediaStartOptions,
 ) -> MediaDispatchPlan {
-    let clamped_w = if max_w < 32u32 { 32u32 } else { max_w }
-    let clamped_h = if max_h < 32u32 { 32u32 } else { max_h }
+    let clamped_w = if opts.max_w < 32u32 { 32u32 } else { opts.max_w }
+    let clamped_h = if opts.max_h < 32u32 { 32u32 } else { opts.max_h }
     let mode = if kind is .Video {
-        if ffmpeg_available {
+        if opts.ffmpeg_available {
             MediaPlaybackMode.VideoStream
         } else {
             MediaPlaybackMode.ShellVideoThumbnailFallback
         }
-    } else if tiledock.platform.is_gif_path(path) {
+    } else if tiledock.core.is_gif_path(path) {
         MediaPlaybackMode.AnimatedGif
     } else {
         MediaPlaybackMode.StaticImage
     }
-    let start_audio = (mode is .VideoStream) && !muted
+    let start_audio = (mode is .VideoStream) && !opts.muted
     MediaDispatchPlan {
         slot_id,
         mode,
@@ -323,13 +328,13 @@ pub struct PlaybackSlotState {
     pub slot_id: u64,
     pub generation: u64,
     pub current_path: Option<str>,
-    pub current_kind: Option<tiledock.platform.ItemKind>,
+    pub current_kind: Option<tiledock.core.ItemKind>,
     pub active_mode: Option<MediaPlaybackMode>,
     pub cancelled: bool,
     pub paused: bool,
     pub muted: bool,
     pub audio_active: bool,
-    pub frame: Option<tiledock.platform.MediaFrame>,
+    pub frame: Option<tiledock.core.MediaFrame>,
 }
 
 pub fn PlaybackSlotState.new(slot_id: u64) -> PlaybackSlotState {
@@ -363,27 +368,16 @@ pub fn PlaybackSlotState.stop(mut s: PlaybackSlotState) {
 pub fn PlaybackSlotState.start(
     mut s: PlaybackSlotState,
     path: str,
-    kind: tiledock.platform.ItemKind,
-    max_w: u32,
-    max_h: u32,
-    muted: bool,
-    ffmpeg_available: bool,
+    kind: tiledock.core.ItemKind,
+    opts: MediaStartOptions,
 ) -> MediaDispatchPlan {
     s.stop()
-    let plan = select_media_dispatch(
-        s.slot_id,
-        path,
-        kind,
-        max_w,
-        max_h,
-        muted,
-        ffmpeg_available,
-    )
+    let plan = select_media_dispatch(s.slot_id, path, kind, opts)
     s.cancelled = false
     s.current_path = .Some(path.clone())
     s.current_kind = .Some(kind)
     s.active_mode = .Some(plan.mode)
-    s.muted = muted
+    s.muted = opts.muted
     s.paused = false
     s.audio_active = plan.start_audio
     plan
@@ -392,7 +386,7 @@ pub fn PlaybackSlotState.start(
 pub fn PlaybackSlotState.set_muted(mut s: PlaybackSlotState, muted: bool) {
     s.muted = muted
     if s.frame is .Some(f) {
-        let updated = tiledock.platform.MediaFrame { muted, ..f.clone() }
+        let updated = tiledock.core.MediaFrame { muted, ..f.clone() }
         s.frame = .Some(move updated)
     }
     if muted {
@@ -405,7 +399,7 @@ pub fn PlaybackSlotState.set_muted(mut s: PlaybackSlotState, muted: bool) {
 pub fn PlaybackSlotState.set_paused(mut s: PlaybackSlotState, paused: bool) {
     s.paused = paused
     if s.frame is .Some(f) {
-        let updated = tiledock.platform.MediaFrame { paused, ..f.clone() }
+        let updated = tiledock.core.MediaFrame { paused, ..f.clone() }
         s.frame = .Some(move updated)
     }
     if paused {
@@ -418,7 +412,7 @@ pub fn PlaybackSlotState.set_paused(mut s: PlaybackSlotState, paused: bool) {
 pub fn PlaybackSlotState.publish(
     mut s: PlaybackSlotState,
     generation: u64,
-    move frame: tiledock.platform.MediaFrame,
+    move frame: tiledock.core.MediaFrame,
 ) -> bool {
     if s.cancelled || s.generation != generation {
         return false
@@ -447,22 +441,32 @@ pub fn MediaEngine.new(notify_hwnd: u64, ffmpeg_available: bool) -> MediaEngine 
 pub fn MediaEngine.start_preview(
     mut e: MediaEngine,
     path: str,
-    kind: tiledock.platform.ItemKind,
+    kind: tiledock.core.ItemKind,
     max_px: u32,
     muted: bool,
 ) -> MediaDispatchPlan {
-    e.preview.start(path, kind, max_px, max_px, muted, e.ffmpeg_available)
+    e.preview.start(path, kind, MediaStartOptions {
+        max_w: max_px,
+        max_h: max_px,
+        muted,
+        ffmpeg_available: e.ffmpeg_available,
+    })
 }
 
 pub fn MediaEngine.start_viewer(
     mut e: MediaEngine,
     path: str,
-    kind: tiledock.platform.ItemKind,
+    kind: tiledock.core.ItemKind,
     max_w: u32,
     max_h: u32,
     muted: bool,
 ) -> MediaDispatchPlan {
-    e.viewer.start(path, kind, max_w, max_h, muted, e.ffmpeg_available)
+    e.viewer.start(path, kind, MediaStartOptions {
+        max_w,
+        max_h,
+        muted,
+        ffmpeg_available: e.ffmpeg_available,
+    })
 }
 
 pub fn MediaEngine.set_preview_muted(mut e: MediaEngine, muted: bool) {

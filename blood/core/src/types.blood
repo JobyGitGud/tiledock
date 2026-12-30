@@ -123,6 +123,7 @@ pub struct TileItem {
     pub label: str,
     pub path: str,
     pub kind: ItemKind = ItemKind.File,
+    pub missing: bool = false,
 }
 
 @derive(Eq, Show)
@@ -281,6 +282,21 @@ pub fn Rect.union(a: Rect, b: Rect) -> Rect {
     )
 }
 
+pub fn Rect.is_finite(r: Rect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+}
+
+pub fn Rect.is_drawable(r: Rect) -> bool {
+    r.is_finite() && r.w > 0.0f32 && r.h > 0.0f32
+}
+
+pub fn scale_rect(r: Rect, scale: f32) -> Rect {
+    Rect.new(r.x * scale, r.y * scale, r.w * scale, r.h * scale)
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub struct ScreenRect {
     pub left: i32 = 0i32,
@@ -309,6 +325,29 @@ pub fn ScreenRect.height(r: ScreenRect) -> i32 {
 
 pub fn ScreenRect.contains(r: ScreenRect, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn ScreenRect.is_empty(r: ScreenRect) -> bool {
+    r.width() == 0i32 || r.height() == 0i32
+}
+
+pub fn ScreenRect.intersects(a: ScreenRect, b: ScreenRect) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+pub fn ScreenRect.clamp_to(r: ScreenRect, bounds: ScreenRect) -> ScreenRect {
+    let left = if r.left > bounds.left { r.left } else { bounds.left }
+    let top = if r.top > bounds.top { r.top } else { bounds.top }
+    let right = if r.right < bounds.right { r.right } else { bounds.right }
+    let bottom = if r.bottom < bounds.bottom { r.bottom } else { bounds.bottom }
+    if right <= left || bottom <= top {
+        ScreenRect.new(0i32, 0i32, 0i32, 0i32)
+    } else {
+        ScreenRect.new(left, top, right, bottom)
+    }
 }
 
 pub fn ScreenRect.to_rect(r: ScreenRect) -> Rect {
@@ -344,13 +383,17 @@ pub fn MonitorInfo.fallback_primary() -> MonitorInfo {
     }
 }
 
-pub fn MonitorInfo.short_name(mon: MonitorInfo) -> str {
+pub fn strip_device_prefix(name: str) -> str {
     let prefix = "\\\\.\\"
-    if mon.name.starts_with(prefix) {
-        mon.name[prefix.len()..mon.name.len()].clone()
+    if name.starts_with(prefix) {
+        name[prefix.len()..name.len()].clone()
     } else {
-        mon.name.clone()
+        name.clone()
     }
+}
+
+pub fn MonitorInfo.short_name(mon: MonitorInfo) -> str {
+    strip_device_prefix(mon.name)
 }
 
 @derive(Eq, Show)
@@ -358,6 +401,15 @@ pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+pub fn RgbaImage.empty(width: u32, height: u32) -> RgbaImage {
+    let len = width.to_u64() * height.to_u64() * 4u64
+    RgbaImage {
+        width,
+        height,
+        pixels: Vec.filled<u8>(len, 0u8),
+    }
 }
 
 @derive(Eq, Show)
@@ -374,6 +426,15 @@ pub fn BgraSurface.empty(width: u32, height: u32) -> BgraSurface {
         height,
         pixels: Vec.filled<u8>(len, 0u8),
     }
+}
+
+pub fn BgraSurface.expected_bytes(s: BgraSurface) -> Option<u64> {
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    if w > 32768u64 || h > 32768u64 {
+        return .None
+    }
+    .Some(w * h * 4u64)
 }
 
 pub fn BgraSurface.to_straight_rgba(surface: BgraSurface) -> Vec<u8> {
@@ -708,6 +769,14 @@ pub struct MediaFrame {
     pub ffmpeg_available: bool,
 }
 
+pub fn MediaFrame.source_w(f: MediaFrame) -> u32 {
+    f.source_dims.0
+}
+
+pub fn MediaFrame.source_h(f: MediaFrame) -> u32 {
+    f.source_dims.1
+}
+
 @derive(Eq, Show)
 pub struct HoverPreviewState {
     pub path: str,
@@ -743,6 +812,17 @@ pub fn MenuEntry.action(id: u32, label: str) -> MenuEntry {
         enabled: true,
         danger: false,
         shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.action_shortcut(id: u32, label: str, shortcut: str) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked: false,
+        enabled: true,
+        danger: false,
+        shortcut: .Some(shortcut.clone()),
     }
 }
 
@@ -923,6 +1003,38 @@ pub enum CliCommand {
     RunWorker,
     RunDirect,
     Snapshot { out_dir: str },
-    SnapshotDemo(str),
+    SnapshotDemo { out_dir: str },
     RestoreIcons,
+    Version,
+    Help,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavAction {
+    Back,
+    Forward,
+    Left,
+    Right,
+    Up,
+    Down,
+    Tab,
+    ShiftTab,
+    Enter,
+    Space,
+    Backspace,
+    Escape,
+    ToggleMute,
+}
+
+@derive(Eq, Show)
+pub enum TrayCommand {
+    AddBarOnMonitor(str),
+    NewCategory,
+    ToggleHideCategorizedIcons,
+    ToggleEditMode,
+    ReloadConfig,
+    OpenConfig,
+    OpenConfigFolder,
+    ToggleAutostart,
+    Exit,
 }

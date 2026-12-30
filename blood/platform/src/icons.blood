@@ -10,13 +10,13 @@ pub const NOTIFY_COALESCE_INTERVAL_MS: u64 = 30u64
 @derive(Eq, Hash, Show)
 pub struct CacheKey {
     pub path_lower: str,
-    pub kind: tiledock.platform.ItemKind,
+    pub kind: tiledock.core.ItemKind,
     pub size_px: u32,
 }
 
-pub fn CacheKey.new(path: str, kind: tiledock.platform.ItemKind, size_px: u32) -> CacheKey {
+pub fn CacheKey.new(path: str, kind: tiledock.core.ItemKind, size_px: u32) -> CacheKey {
     CacheKey {
-        path_lower: tiledock.platform.ascii_to_lower(path),
+        path_lower: tiledock.core.to_ascii_lower(path),
         kind,
         size_px: if size_px == 0u32 { 1u32 } else { size_px },
     }
@@ -25,7 +25,7 @@ pub fn CacheKey.new(path: str, kind: tiledock.platform.ItemKind, size_px: u32) -
 @derive(Eq, Show)
 pub enum CacheEntry {
     Pending,
-    Ready(tiledock.platform.RgbaImage),
+    Ready(tiledock.core.RgbaImage),
     Failed,
 }
 
@@ -87,9 +87,9 @@ pub fn IconCache.insert(mut cache: IconCache, move key: CacheKey, move entry: Ca
 pub fn IconCache.get(
     mut cache: IconCache,
     path: str,
-    kind: tiledock.platform.ItemKind,
+    kind: tiledock.core.ItemKind,
     size_px: u32,
-) -> Option<tiledock.platform.RgbaImage> {
+) -> Option<tiledock.core.RgbaImage> {
     let key = CacheKey.new(path, kind, size_px)
     let stamp = next_stamp(mut cache)
     let found = cache.entries.lookup(key)
@@ -110,7 +110,7 @@ pub fn IconCache.get(
 pub fn IconCache.mark_pending(
     mut cache: IconCache,
     path: str,
-    kind: tiledock.platform.ItemKind,
+    kind: tiledock.core.ItemKind,
     size_px: u32,
 ) -> bool {
     let key = CacheKey.new(path, kind, size_px)
@@ -184,11 +184,11 @@ pub fn validate_image_decode_limits(file_bytes: u64, width: u32, height: u32) ->
     alloc_bytes <= MAX_IMAGE_DECODE_ALLOC
 }
 
-pub fn shell_parsing_candidates(path: str, kind: tiledock.platform.ItemKind) -> Vec<str> {
+pub fn shell_parsing_candidates(path: str, kind: tiledock.core.ItemKind) -> Vec<str> {
     let out = Vec.new<str>()
     out.push(path.clone())
     if kind is .ShellSpecial
-        && tiledock.platform.ascii_eq_ignore_case(path, "shell:RecycleBinFolder")
+        && tiledock.core.eq_ignore_ascii_case(path, "shell:RecycleBinFolder")
     {
         out.push("shell:::{645FF040-5081-101B-9F08-00AA002F954E}")
         out.push("::{645FF040-5081-101B-9F08-00AA002F954E}")
@@ -284,12 +284,12 @@ pub fn apply_monochrome_mask(mut rgba: [u8], mask_bgra: [u8]) {
 }
 
 pub fn crop_square_and_resize_rgba(
-    img: tiledock.platform.RgbaImage,
+    img: tiledock.core.RgbaImage,
     target_px: u32,
-) -> tiledock.platform.RgbaImage {
+) -> tiledock.core.RgbaImage {
     let dst_px = if target_px == 0u32 { 1u32 } else { target_px }
     if img.width == 0u32 || img.height == 0u32 {
-        return tiledock.platform.RgbaImage.empty(dst_px, dst_px)
+        return tiledock.core.RgbaImage.empty(dst_px, dst_px)
     }
     if img.width == dst_px && img.height == dst_px {
         return img.clone()
@@ -316,7 +316,7 @@ pub fn crop_square_and_resize_rgba(
         }
         y = y + 1u32
     }
-    tiledock.platform.RgbaImage {
+    tiledock.core.RgbaImage {
         width: dst_px,
         height: dst_px,
         pixels: out,
@@ -396,7 +396,7 @@ pub fn read_hbitmap_bgra(hbitmap: u64) -> Option<(u32, u32, Vec<u8>)>
     .Some((w, h, move buf))
 }
 
-pub fn hicon_to_rgba(hicon: u64, size_px: u32) -> Option<tiledock.platform.RgbaImage>
+pub fn hicon_to_rgba(hicon: u64, size_px: u32) -> Option<tiledock.core.RgbaImage>
     needs { tiledock.platform.win32.User32, tiledock.platform.win32.Gdi32 }
 {
     if hicon == 0u64 {
@@ -430,7 +430,7 @@ pub fn hicon_to_rgba(hicon: u64, size_px: u32) -> Option<tiledock.platform.RgbaI
             match convert_bgra_to_straight_rgba(color_bgra) {
                 .Valid(rgba) => {
                     return .Some(crop_square_and_resize_rgba(
-                        tiledock.platform.RgbaImage { width: w, height: h, pixels: rgba },
+                        tiledock.core.RgbaImage { width: w, height: h, pixels: rgba },
                         size_px,
                     ))
                 }
@@ -442,7 +442,7 @@ pub fn hicon_to_rgba(hicon: u64, size_px: u32) -> Option<tiledock.platform.RgbaI
                         }
                     }
                     return .Some(crop_square_and_resize_rgba(
-                        tiledock.platform.RgbaImage { width: w, height: h, pixels },
+                        tiledock.core.RgbaImage { width: w, height: h, pixels },
                         size_px,
                     ))
                 }
@@ -457,7 +457,7 @@ pub fn extract_via_shgetfileinfo(
     path: str,
     size_px: u32,
     use_file_attributes: bool,
-) -> Option<tiledock.platform.RgbaImage>
+) -> Option<tiledock.core.RgbaImage>
     needs {
         tiledock.platform.win32.User32,
         tiledock.platform.win32.Gdi32,

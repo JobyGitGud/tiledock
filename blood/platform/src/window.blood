@@ -302,7 +302,7 @@ pub fn LayeredWindow.create_hidden_owner(user_data: i64) -> LayeredWindow
     create_popup_window(HOST_CLASS_NAME, "TileDock Host", ex, 0, 0, user_data, false, false)?
 }
 
-pub fn validate_surface_for_present(surface: tiledock.platform.BgraSurface) -> u64
+pub fn validate_surface_for_present(surface: tiledock.core.BgraSurface) -> u64
     fails { tiledock.platform.PlatformError }
 {
     let .Some(expected) = surface.expected_bytes() else {
@@ -318,7 +318,7 @@ pub fn validate_surface_for_present(surface: tiledock.platform.BgraSurface) -> u
 
 pub fn LayeredWindow.present(
     mut w: LayeredWindow,
-    surface: tiledock.platform.BgraSurface,
+    surface: tiledock.core.BgraSurface,
     screen_x: i32,
     screen_y: i32,
 )
@@ -712,7 +712,7 @@ pub fn unpack_xbutton(w_param: u64) -> u16 {
     ((w_param >> 16u64) & 0xFFFFu64).to_u16()
 }
 
-pub fn decode_xbutton_nav(w_param: u64) -> Option<tiledock.platform.NavAction> {
+pub fn decode_xbutton_nav(w_param: u64) -> Option<tiledock.core.NavAction> {
     let xbtn = unpack_xbutton(w_param)
     if xbtn == tiledock.platform.win32.XBUTTON1_ID {
         .Some(.Back)
@@ -723,21 +723,26 @@ pub fn decode_xbutton_nav(w_param: u64) -> Option<tiledock.platform.NavAction> {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub struct KeyModifiers {
+    pub alt: bool = false,
+    pub shift: bool = false,
+}
+
 pub fn decode_keyboard_nav(
     vk: u16,
-    alt_pressed: bool,
-    shift_pressed: bool,
-) -> Option<tiledock.platform.NavAction> {
+    mods: KeyModifiers,
+) -> Option<tiledock.core.NavAction> {
     if vk == tiledock.platform.win32.VK_LEFT {
-        .Some(if alt_pressed { .Back } else { .Left })
+        .Some(if mods.alt { .Back } else { .Left })
     } else if vk == tiledock.platform.win32.VK_RIGHT {
-        .Some(if alt_pressed { .Forward } else { .Right })
+        .Some(if mods.alt { .Forward } else { .Right })
     } else if vk == tiledock.platform.win32.VK_UP {
         .Some(.Up)
     } else if vk == tiledock.platform.win32.VK_DOWN {
         .Some(.Down)
     } else if vk == tiledock.platform.win32.VK_TAB {
-        .Some(if shift_pressed { .ShiftTab } else { .Tab })
+        .Some(if mods.shift { .ShiftTab } else { .Tab })
     } else if vk == tiledock.platform.win32.VK_RETURN {
         .Some(.Enter)
     } else if vk == tiledock.platform.win32.VK_SPACE {

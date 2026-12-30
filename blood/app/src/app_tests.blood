@@ -1,0 +1,235 @@
+namespace tiledock
+
+test "cli parser supports all TileDock flags and defaults" {
+    let empty: Vec<str> = []
+    assert parse_cli_args(empty) == tiledock.core.CliCommand.Run
+    assert parse_cli_args(["--worker"]) == tiledock.core.CliCommand.RunWorker
+    assert parse_cli_args(["--no-watchdog"]) == tiledock.core.CliCommand.RunDirect
+    assert parse_cli_args(["--restore-icons"]) == tiledock.core.CliCommand.RestoreIcons
+    assert parse_cli_args(["--version"]) == tiledock.core.CliCommand.Version
+    assert parse_cli_args(["-V"]) == tiledock.core.CliCommand.Version
+    assert parse_cli_args(["--help"]) == tiledock.core.CliCommand.Help
+    assert parse_cli_args(["-h"]) == tiledock.core.CliCommand.Help
+    assert parse_cli_args(["--snapshot"]) == tiledock.core.CliCommand.Snapshot { out_dir: "snapshots" }
+    assert parse_cli_args(["--snapshot", "custom-out"]) == tiledock.core.CliCommand.Snapshot { out_dir: "custom-out" }
+    assert parse_cli_args(["--snapshot-demo"]) == tiledock.core.CliCommand.SnapshotDemo { out_dir: "snapshots-demo" }
+    assert parse_cli_args(["--snapshot-demo", "demo-dir"]) == tiledock.core.CliCommand.SnapshotDemo { out_dir: "demo-dir" }
+    assert format_version_text().contains("0.3.0")
+    assert format_help_text().contains("--snapshot-demo")
+}
+
+test "unified app controller wires core layout render surfaces explorer nav and media viewer" {
+    let cfg = tiledock.render.build_demo_config()
+    let mon = tiledock.core.MonitorInfo.fallback_primary()
+    let app = TileDockApp.new(move cfg, [mon.clone()], 0u64, true)
+
+    let .Some(dock_layout) = app.dock_layout(0u64) else {
+        assert false
+        return
+    }
+    let tile0_center = dock_layout.tile_rects[0u64].center()
+    let hover_cmds = app.on_dock_hover(0u64, tile0_center)
+    assert !hover_cmds.is_empty()
+    assert app.ui.mode == tiledock.core.PanelMode.HoverPeek { bar_idx: 0u64, category_idx: 0u64 }
+
+    let click_cmds = app.on_dock_click(0u64, tile0_center)
+    assert !click_cmds.is_empty()
+    assert app.ui.mode.is_locked()
+
+    let .Some(dock_surf) = app.render_dock_surface(0u64) else {
+        assert false
+        return
+    }
+    assert dock_surf.width > 0u32 && dock_surf.height > 0u32
+
+    let .Some(panel_surf) = app.render_panel_surface() else {
+        assert false
+        return
+    }
+    assert panel_surf.width > 0u32 && panel_surf.height > 0u32
+
+    let exp_entries: Vec<tiledock.core.ExplorerEntry> = [
+        tiledock.core.ExplorerEntry {
+            name: "Subfolder",
+            path: "C:\\Demo\\Projects\\Subfolder",
+            kind: tiledock.core.ItemKind.Folder,
+            is_dir: true,
+            size_bytes: .None,
+        },
+        tiledock.core.ExplorerEntry {
+            name: "Aurora.png",
+            path: "C:\\Demo\\Projects\\Aurora.png",
+            kind: tiledock.core.ItemKind.Image,
+            is_dir: false,
+            size_bytes: .Some(1024u64),
+        },
+    ]
+    let _ = app.open_explorer_with_entries(0u64, 1u64, "C:\\Demo\\Projects", move exp_entries)
+    assert app.ui.is_explorer_open()
+    if app.ui.explorer is .Some(existing) {
+        let exp = existing.clone()
+        exp.navigate_to("C:\\Demo\\Projects\\Subfolder")
+        app.ui.explorer = .Some(move exp)
+    }
+
+    let xb1 = (tiledock.platform.win32.XBUTTON1_ID.to_u64()) << 16u64
+    let xb2 = (tiledock.platform.win32.XBUTTON2_ID.to_u64()) << 16u64
+    let .Some(nav_back) = tiledock.platform.window.decode_xbutton_nav(xb1) else {
+        assert false
+        return
+    }
+    let .Some(nav_fwd) = tiledock.platform.window.decode_xbutton_nav(xb2) else {
+        assert false
+        return
+    }
+    let _ = app.on_nav_action(nav_back)
+    assert app.ui.explorer is .Some(_)
+    let _ = app.on_nav_action(nav_fwd)
+    if app.ui.explorer is .Some(exp) {
+        assert exp.current_dir() == .Some("C:\\Demo\\Projects\\Subfolder")
+    } else {
+        assert false
+    }
+
+    let alt_left = tiledock.platform.window.decode_keyboard_nav(
+        tiledock.platform.win32.VK_LEFT,
+        tiledock.platform.window.KeyModifiers { alt: true, shift: false },
+    )
+    assert alt_left == .Some(tiledock.core.NavAction.Back)
+    let _ = app.on_nav_action(tiledock.core.NavAction.Back)
+    if app.ui.explorer is .Some(exp) {
+        assert exp.current_dir() == .Some("C:\\Demo\\Projects")
+    } else {
+        assert false
+    }
+
+    let _ = app.open_media_viewer_for_category(0u64, 3u64, "C:\\Demo\\p0")
+    assert app.ui.is_media_viewer_open()
+    let _ = app.on_nav_action(tiledock.core.NavAction.Right)
+    let _ = app.on_nav_action(tiledock.core.NavAction.Space)
+    let _ = app.on_nav_action(tiledock.core.NavAction.ToggleMute)
+    if app.ui.media_viewer is .Some(mv) {
+        assert mv.current_idx == 1u64
+        assert mv.paused
+        assert mv.muted
+    } else {
+        assert false
+    }
+    let _ = app.on_nav_action(tiledock.core.NavAction.Escape)
+    assert !app.ui.is_media_viewer_open()
+}
+
+test "bar drag uses 24px grid snap and 16px magnetic snap with v3 json roundtrip" {
+    let cfg = tiledock.render.build_demo_config()
+    cfg.bars[0u64].locked = false
+    let mon1 = tiledock.core.MonitorInfo.fallback_primary()
+    let mon2 = tiledock.core.MonitorInfo {
+        name: r#"\\.\DISPLAY2"#,
+        bounds: tiledock.core.ScreenRect.new(1920, 0, 3840, 1080),
+        work_area: tiledock.core.ScreenRect.new(1920, 0, 3840, 1040),
+        dpi: 96u32,
+        is_primary: false,
+    }
+    let app = TileDockApp.new(move cfg, [mon1, mon2], 0u64, true)
+    let _ = app.on_bar_drag_move(0u64, (2000, 10))
+    assert app.ui.dragging_bar.is_some()
+    let commit_cmds = app.on_bar_drag_commit(0u64)
+    assert !commit_cmds.is_empty()
+    assert app.config.bars[0u64].monitor_name == .Some(r#"\\.\DISPLAY2"#)
+    assert app.config.bars[0u64].position.is_some()
+
+    let encoded = tiledock.core.encode_config_json(app.config)
+    let decoded = tiledock.core.decode_config_json(encoded)?
+    assert decoded.version == 3u32
+    assert decoded.bars.len() == 1u64
+    assert decoded.bars[0u64].monitor_name == .Some(r#"\\.\DISPLAY2"#)
+}
+
+test "primary monitor only desktop icon mask leaves secondary monitor and uncategorized icons visible" {
+    let cfg = tiledock.render.build_demo_config()
+    cfg.bars[0u64].categories[0u64].items.push(tiledock.core.TileItem {
+        id: "desk-game",
+        label: "Game Launcher",
+        path: r#"C:\Users\Demo\Desktop\Game Launcher.lnk"#,
+        kind: tiledock.core.ItemKind.App,
+        missing: false,
+    })
+    let mon1 = tiledock.core.MonitorInfo.fallback_primary()
+    let mon2 = tiledock.core.MonitorInfo {
+        name: r#"\\.\DISPLAY2"#,
+        bounds: tiledock.core.ScreenRect.new(1920, 0, 3840, 1080),
+        work_area: tiledock.core.ScreenRect.new(1920, 0, 3840, 1040),
+        dpi: 96u32,
+        is_primary: false,
+    }
+    let app = TileDockApp.new(move cfg, [mon1, mon2], 0u64, true)
+    let desktop_icons = [
+        tiledock.platform.desktop_icons.EnumeratedDesktopIcon {
+            index: 0u64,
+            name: "Game Launcher",
+            lv_x: 40,
+            lv_y: 40,
+            screen_x: 40,
+            screen_y: 40,
+            item_rect: .Some(tiledock.core.ScreenRect.new(10, 10, 90, 90)),
+        },
+        tiledock.platform.desktop_icons.EnumeratedDesktopIcon {
+            index: 1u64,
+            name: "Uncategorized Note",
+            lv_x: 140,
+            lv_y: 40,
+            screen_x: 140,
+            screen_y: 40,
+            item_rect: .Some(tiledock.core.ScreenRect.new(110, 10, 190, 90)),
+        },
+        tiledock.platform.desktop_icons.EnumeratedDesktopIcon {
+            index: 2u64,
+            name: "Game Launcher",
+            lv_x: 2040,
+            lv_y: 40,
+            screen_x: 2040,
+            screen_y: 40,
+            item_rect: .Some(tiledock.core.ScreenRect.new(2010, 10, 2090, 90)),
+        },
+    ]
+    let lv_rect = tiledock.core.ScreenRect.new(0, 0, 3840, 1080)
+    let plan = app.plan_primary_icon_mask(desktop_icons, lv_rect)
+    assert plan.cutout_rects.len() == 1u64
+    assert plan.uncategorized_visible_count == 1u64
+    assert plan.non_target_monitor_count == 1u64
+
+    let toggle_cmds = app.on_tray_command(tiledock.core.TrayCommand.ToggleHideCategorizedIcons)
+    assert !app.hide_categorized_icons
+    assert !toggle_cmds.is_empty()
+    let restored_plan = app.plan_primary_icon_mask(desktop_icons, lv_rect)
+    assert restored_plan.cutout_rects.is_empty()
+}
+
+test "dark glass tray menu and snapshot demo end to end pipeline" {
+    let cfg = tiledock.render.build_demo_config()
+    let mon = tiledock.core.MonitorInfo.fallback_primary()
+    let app = TileDockApp.new(move cfg, [mon.clone()], 0u64, true)
+
+    let menu_cmds = app.open_tray_menu(tiledock.core.Point.new(1600.0f32, 980.0f32))
+    assert !menu_cmds.is_empty()
+    assert app.active_menu.is_some()
+    if app.active_menu is .Some(sess) {
+        let .Some(surf) = sess.render_level(0u64) else {
+            assert false
+            return
+        }
+        assert surf.width > 100u32 && surf.height > 100u32
+    }
+
+    provide { std.sys.MemFs } {
+        let written = run_snapshot_demo_to("demo-snapshots", mon)?
+        assert written.len() == 5u64
+        for i in 0u64..written.len() {
+            let bytes = std.sys.Fs.read(written[i])?
+            let decoded = tiledock.render.decode_and_verify_png(bytes.view_of())?
+            assert decoded.width == 1920u32
+            assert decoded.height == 1080u32
+            assert decoded.rgba.len() == 1920u64 * 1080u64 * 4u64
+        }
+    }
+}

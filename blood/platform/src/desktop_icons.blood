@@ -12,7 +12,7 @@ pub struct EnumeratedDesktopIcon {
     pub lv_y: i32,
     pub screen_x: i32,
     pub screen_y: i32,
-    pub item_rect: Option<tiledock.platform.ScreenRect>,
+    pub item_rect: Option<tiledock.core.ScreenRect>,
 }
 
 @derive(Copy, Eq, Show)
@@ -33,7 +33,7 @@ pub struct RestoreMove {
 
 @derive(Eq, Show)
 pub struct OffscreenParkPlan {
-    pub next_backup_icons: Vec<tiledock.platform.DesktopIconPos>,
+    pub next_backup_icons: Vec<tiledock.core.DesktopIconPos>,
     pub to_park: Vec<ParkMove>,
     pub to_restore: Vec<RestoreMove>,
     pub already_parked_count: u64,
@@ -48,7 +48,7 @@ pub fn OffscreenParkPlan.total_parked_count(p: OffscreenParkPlan) -> u64 {
 
 @derive(Eq, Show)
 pub struct IconMaskPlan {
-    pub cutout_rects: Vec<tiledock.platform.ScreenRect>,
+    pub cutout_rects: Vec<tiledock.core.ScreenRect>,
     pub masked_names: Vec<str>,
     pub uncategorized_visible_count: u64,
     pub non_target_monitor_count: u64,
@@ -74,16 +74,16 @@ pub fn set_per_monitor_dpi_awareness() -> bool needs { tiledock.platform.win32.U
 }
 
 pub fn resolve_monitor(
-    monitors: [tiledock.platform.MonitorInfo],
+    monitors: [tiledock.core.MonitorInfo],
     name: Option<str>,
-) -> tiledock.platform.MonitorInfo {
+) -> tiledock.core.MonitorInfo {
     if name is .Some(target) {
-        let target_short = tiledock.platform.strip_device_prefix(target)
+        let target_short = tiledock.core.strip_device_prefix(target)
         let i: u64 = 0u64
         while i < monitors.len() {
             let m = monitors[i]
-            if tiledock.platform.ascii_eq_ignore_case(m.name, target)
-                || tiledock.platform.ascii_eq_ignore_case(m.short_name(), target_short)
+            if tiledock.core.eq_ignore_ascii_case(m.name, target)
+                || tiledock.core.eq_ignore_ascii_case(m.short_name(), target_short)
             {
                 return m.clone()
             }
@@ -100,14 +100,14 @@ pub fn resolve_monitor(
     if monitors.len() > 0u64 {
         return monitors[0u64].clone()
     }
-    tiledock.platform.MonitorInfo.fallback_primary()
+    tiledock.core.MonitorInfo.fallback_primary()
 }
 
 pub fn monitor_for_point(
-    monitors: [tiledock.platform.MonitorInfo],
+    monitors: [tiledock.core.MonitorInfo],
     x: i32,
     y: i32,
-) -> tiledock.platform.MonitorInfo {
+) -> tiledock.core.MonitorInfo {
     let i: u64 = 0u64
     while i < monitors.len() {
         if monitors[i].bounds.contains(x, y) {
@@ -120,7 +120,7 @@ pub fn monitor_for_point(
 
 pub fn icon_matches_categorized_names(icon_name: str, categorized_names: Set<str>) -> bool {
     let trimmed = icon_name.trim()
-    let lower = tiledock.platform.ascii_to_lower(trimmed)
+    let lower = tiledock.core.to_ascii_lower(trimmed)
     if lower.is_empty() {
         return false
     }
@@ -146,7 +146,7 @@ pub fn icon_matches_categorized_names(icon_name: str, categorized_names: Set<str
 }
 
 pub fn compute_stash_y_lv(
-    all_monitors: [tiledock.platform.MonitorInfo],
+    all_monitors: [tiledock.core.MonitorInfo],
     origin_x: i32,
     origin_y: i32,
 ) -> i32 {
@@ -170,14 +170,14 @@ pub fn is_parked_lv_y(lv_y: i32, stash_y: i32) -> bool {
 pub fn is_icon_on_primary_monitor(
     screen_x: i32,
     screen_y: i32,
-    primary_bounds: tiledock.platform.ScreenRect,
+    primary_bounds: tiledock.core.ScreenRect,
 ) -> bool {
     primary_bounds.contains(screen_x, screen_y)
 }
 
 pub fn filter_primary_monitor_icons(
     icons: [EnumeratedDesktopIcon],
-    primary_bounds: tiledock.platform.ScreenRect,
+    primary_bounds: tiledock.core.ScreenRect,
 ) -> Vec<EnumeratedDesktopIcon> {
     let out = Vec.new<EnumeratedDesktopIcon>()
     let i: u64 = 0u64
@@ -192,7 +192,7 @@ pub fn filter_primary_monitor_icons(
 }
 
 priv fn point_in_any_monitor(
-    monitors: [tiledock.platform.MonitorInfo],
+    monitors: [tiledock.core.MonitorInfo],
     screen_x: i32,
     screen_y: i32,
 ) -> bool {
@@ -208,11 +208,11 @@ priv fn point_in_any_monitor(
 
 pub fn plan_icon_mask_rects(
     icons: [EnumeratedDesktopIcon],
-    target_monitors: [tiledock.platform.MonitorInfo],
+    target_monitors: [tiledock.core.MonitorInfo],
     categorized_names: Set<str>,
-    lv_window_rect: tiledock.platform.ScreenRect,
+    lv_window_rect: tiledock.core.ScreenRect,
 ) -> IconMaskPlan {
-    let cutout_rects = Vec.new<tiledock.platform.ScreenRect>()
+    let cutout_rects = Vec.new<tiledock.core.ScreenRect>()
     let masked_names = Vec.new<str>()
     let uncategorized_visible_count: u64 = 0u64
     let non_target_monitor_count: u64 = 0u64
@@ -251,7 +251,7 @@ priv fn abs_i32(v: i32) -> i32 {
 
 priv fn find_matching_parked_backup_idx(
     icon: EnumeratedDesktopIcon,
-    existing: [tiledock.platform.DesktopIconPos],
+    existing: [tiledock.core.DesktopIconPos],
     used: Set<u64>,
 ) -> Option<u64> {
     let best_idx: Option<u64> = .None
@@ -266,11 +266,11 @@ priv fn find_matching_parked_backup_idx(
                 let matched = if pass == 0u32 {
                     s.name == icon.name && dx <= 4
                 } else if pass == 1u32 {
-                    tiledock.platform.ascii_eq_ignore_case(s.name, icon.name) && dx <= 4
+                    tiledock.core.eq_ignore_ascii_case(s.name, icon.name) && dx <= 4
                 } else if pass == 2u32 {
                     s.name == icon.name
                 } else {
-                    tiledock.platform.ascii_eq_ignore_case(s.name, icon.name)
+                    tiledock.core.eq_ignore_ascii_case(s.name, icon.name)
                 }
                 if matched && dx < best_dist {
                     best_dist = dx
@@ -289,9 +289,9 @@ priv fn find_matching_parked_backup_idx(
 
 priv fn find_matching_original_backup_idx(
     icon: EnumeratedDesktopIcon,
-    existing: [tiledock.platform.DesktopIconPos],
+    existing: [tiledock.core.DesktopIconPos],
     used: Set<u64>,
-    target_monitors: [tiledock.platform.MonitorInfo],
+    target_monitors: [tiledock.core.MonitorInfo],
     origin_x: i32,
     origin_y: i32,
     stash_y: i32,
@@ -310,7 +310,7 @@ priv fn find_matching_original_backup_idx(
                     let name_ok = if pass == 0u32 {
                         s.name == icon.name
                     } else {
-                        tiledock.platform.ascii_eq_ignore_case(s.name, icon.name)
+                        tiledock.core.eq_ignore_ascii_case(s.name, icon.name)
                     }
                     if name_ok {
                         let dist = abs_i32(s.lv_x - icon.lv_x) + abs_i32(s.lv_y - icon.lv_y)
@@ -333,19 +333,19 @@ priv fn find_matching_original_backup_idx(
 
 pub fn plan_offscreen_park_sync(
     current_icons: [EnumeratedDesktopIcon],
-    existing_backup: Option<tiledock.platform.DesktopIconBackup>,
-    target_monitors: [tiledock.platform.MonitorInfo],
+    existing_backup: Option<tiledock.core.DesktopIconBackup>,
+    target_monitors: [tiledock.core.MonitorInfo],
     categorized_names: Set<str>,
     origin_x: i32,
     origin_y: i32,
     stash_y: i32,
 ) -> OffscreenParkPlan {
-    let existing_list: Vec<tiledock.platform.DesktopIconPos> = match existing_backup {
+    let existing_list: Vec<tiledock.core.DesktopIconPos> = match existing_backup {
         .Some(b) => b.icons.clone(),
-        .None => Vec.new<tiledock.platform.DesktopIconPos>(),
+        .None => Vec.new<tiledock.core.DesktopIconPos>(),
     }
     let used_backup = Set.new<u64>()
-    let next_backup_icons = Vec.new<tiledock.platform.DesktopIconPos>()
+    let next_backup_icons = Vec.new<tiledock.core.DesktopIconPos>()
     let to_park = Vec.new<ParkMove>()
     let to_restore = Vec.new<RestoreMove>()
     let already_parked_count: u64 = 0u64
@@ -400,7 +400,7 @@ pub fn plan_offscreen_park_sync(
                         let _ = used_backup.insert(bak_idx)
                         existing_list[bak_idx].clone()
                     }
-                    .None => tiledock.platform.DesktopIconPos {
+                    .None => tiledock.core.DesktopIconPos {
                         name: icon.name.clone(),
                         lv_x: icon.lv_x,
                         lv_y: icon.lv_y,
@@ -439,7 +439,7 @@ pub fn plan_offscreen_park_sync(
 
 pub fn is_icon_parked_offscreen(
     icon: EnumeratedDesktopIcon,
-    all_monitors: [tiledock.platform.MonitorInfo],
+    all_monitors: [tiledock.core.MonitorInfo],
     stash_y: i32,
 ) -> bool {
     if is_parked_lv_y(icon.lv_y, stash_y) {
@@ -469,7 +469,7 @@ pub fn is_icon_parked_offscreen(
 
 pub fn is_restore_candidate(
     icon: EnumeratedDesktopIcon,
-    main_monitor: tiledock.platform.ScreenRect,
+    main_monitor: tiledock.core.ScreenRect,
 ) -> bool {
     let in_primary_x = icon.screen_x >= main_monitor.left && icon.screen_x < main_monitor.right
     in_primary_x
@@ -477,7 +477,7 @@ pub fn is_restore_candidate(
 }
 
 priv fn match_saved_against_candidates(
-    saved_icons: [tiledock.platform.DesktopIconPos],
+    saved_icons: [tiledock.core.DesktopIconPos],
     candidates: [EnumeratedDesktopIcon],
 ) -> Vec<RestoreMove> {
     let used_indices = Set.new<u64>()
@@ -498,11 +498,11 @@ priv fn match_saved_against_candidates(
                     let ok = if pass == 0u32 {
                         ic.name == saved.name && dx <= 4
                     } else if pass == 1u32 {
-                        tiledock.platform.ascii_eq_ignore_case(ic.name, saved.name) && dx <= 4
+                        tiledock.core.eq_ignore_ascii_case(ic.name, saved.name) && dx <= 4
                     } else if pass == 2u32 {
                         ic.name == saved.name
                     } else {
-                        tiledock.platform.ascii_eq_ignore_case(ic.name, saved.name)
+                        tiledock.core.eq_ignore_ascii_case(ic.name, saved.name)
                     }
                     if ok && dx < best_dist {
                         best_dist = dx
@@ -531,9 +531,9 @@ priv fn match_saved_against_candidates(
 }
 
 pub fn match_parked_restore_candidates(
-    saved_icons: [tiledock.platform.DesktopIconPos],
+    saved_icons: [tiledock.core.DesktopIconPos],
     current_icons: [EnumeratedDesktopIcon],
-    all_monitors: [tiledock.platform.MonitorInfo],
+    all_monitors: [tiledock.core.MonitorInfo],
     stash_y: i32,
 ) -> Vec<RestoreMove> {
     let parked = Vec.new<EnumeratedDesktopIcon>()
@@ -549,9 +549,9 @@ pub fn match_parked_restore_candidates(
 }
 
 pub fn match_restore_candidates(
-    saved_icons: [tiledock.platform.DesktopIconPos],
+    saved_icons: [tiledock.core.DesktopIconPos],
     current_icons: [EnumeratedDesktopIcon],
-    main_monitor: tiledock.platform.ScreenRect,
+    main_monitor: tiledock.core.ScreenRect,
 ) -> Vec<RestoreMove> {
     let candidates = Vec.new<EnumeratedDesktopIcon>()
     let i: u64 = 0u64
@@ -610,21 +610,21 @@ pub fn compute_categorized_fingerprint(categorized_names: Set<str>) -> (u64, u64
     (categorized_names.len(), xor_acc ^ sum_acc)
 }
 
-pub fn encode_backup_json(backup: tiledock.platform.DesktopIconBackup) -> str {
+pub fn encode_backup_json(backup: tiledock.core.DesktopIconBackup) -> str {
     std.json.encode(backup)
 }
 
-pub fn decode_backup_json(raw: str) -> tiledock.platform.DesktopIconBackup
+pub fn decode_backup_json(raw: str) -> tiledock.core.DesktopIconBackup
     fails { tiledock.platform.PlatformError }
 {
     try {
-        std.json.decode<tiledock.platform.DesktopIconBackup>(raw)?
+        std.json.decode<tiledock.core.DesktopIconBackup>(raw)?
     } catch {
         std.json.Bad { .. } => fail tiledock.platform.PlatformError.malformed("invalid icon backup JSON")
     }
 }
 
-pub fn load_backup(path: str) -> Option<tiledock.platform.DesktopIconBackup> needs { std.sys.Fs } {
+pub fn load_backup(path: str) -> Option<tiledock.core.DesktopIconBackup> needs { std.sys.Fs } {
     let content = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -639,7 +639,7 @@ pub fn load_backup(path: str) -> Option<tiledock.platform.DesktopIconBackup> nee
 }
 
 pub fn save_backup_atomic(
-    backup: tiledock.platform.DesktopIconBackup,
+    backup: tiledock.core.DesktopIconBackup,
     path: str,
 )
     needs { std.sys.Fs }
@@ -854,8 +854,8 @@ pub fn clear_legacy_listview_rgn(lv_hwnd: u64) -> bool needs { tiledock.platform
 
 pub fn apply_listview_icon_mask_rgn(
     lv_hwnd: u64,
-    lv_window_rect: tiledock.platform.ScreenRect,
-    cutout_rects: [tiledock.platform.ScreenRect],
+    lv_window_rect: tiledock.core.ScreenRect,
+    cutout_rects: [tiledock.core.ScreenRect],
 )
     needs { tiledock.platform.win32.Gdi32 }
     fails { tiledock.platform.PlatformError }
@@ -905,7 +905,7 @@ pub fn read_icon_rect_via_lvm(
     hproc: u64,
     remote_rect: u64,
     index: u64,
-) -> tiledock.platform.ScreenRect
+) -> tiledock.core.ScreenRect
     needs { tiledock.platform.win32.User32, tiledock.platform.win32.Kernel32 }
     fails { tiledock.platform.PlatformError }
 {
@@ -952,7 +952,7 @@ pub fn read_icon_rect_via_lvm(
     let top = (rdr.u32_le() ?? 0u32).to_i32()
     let right = (rdr.u32_le() ?? 0u32).to_i32()
     let bottom = (rdr.u32_le() ?? 0u32).to_i32()
-    tiledock.platform.ScreenRect.new(left, top, right, bottom)
+    tiledock.core.ScreenRect.new(left, top, right, bottom)
 }
 
 pub fn write_icon_position(

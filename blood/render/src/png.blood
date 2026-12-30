@@ -1,4 +1,4 @@
-namespace tiledock_render
+namespace tiledock.render
 
 @derive(Copy, Eq)
 pub enum PngError {
@@ -96,7 +96,7 @@ priv fn read_u16_le(data: [u8], offset: u64) -> u16 fails { PngError } {
 }
 
 pub fn encode_rgba_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { PngError } {
-    if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+    if width == 0 || height == 0 || width > tiledock.core.MAX_SURFACE_DIM || height > tiledock.core.MAX_SURFACE_DIM {
         fail PngError.InvalidDimensions
     }
     let row_bytes = width.to_u64() * 4
@@ -163,12 +163,12 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { P
     out
 }
 
-pub fn encode_surface_png(surface: BgraSurface) -> Vec<u8> fails { PngError } {
+pub fn encode_surface_png(surface: tiledock.core.BgraSurface) -> Vec<u8> fails { PngError } {
     let rgba = surface.to_straight_rgba()
     encode_rgba_png(surface.width, surface.height, rgba.view_of())?
 }
 
-pub fn save_surface_png(surface: BgraSurface, path: str) needs { std.sys.Fs } fails { PngError } {
+pub fn save_surface_png(surface: tiledock.core.BgraSurface, path: str) needs { std.sys.Fs } fails { PngError } {
     let bytes = encode_surface_png(surface)?
     try {
         std.sys.Fs.write(path, bytes)?

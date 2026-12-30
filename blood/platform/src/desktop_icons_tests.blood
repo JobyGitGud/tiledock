@@ -1,28 +1,28 @@
 namespace tiledock.platform.desktop_icons
 
-priv fn three_monitor_setup() -> (tiledock.platform.MonitorInfo, Vec<tiledock.platform.MonitorInfo>) {
-    let far_left = tiledock.platform.MonitorInfo {
+priv fn three_monitor_setup() -> (tiledock.core.MonitorInfo, Vec<tiledock.core.MonitorInfo>) {
+    let far_left = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY3"#,
-        bounds: tiledock.platform.ScreenRect.new(-1920, 0, 0, 1080),
-        work_area: tiledock.platform.ScreenRect.new(-1920, 0, -92, 1080),
+        bounds: tiledock.core.ScreenRect.new(-1920, 0, 0, 1080),
+        work_area: tiledock.core.ScreenRect.new(-1920, 0, -92, 1080),
         dpi: 96u32,
         is_primary: false,
     }
-    let primary = tiledock.platform.MonitorInfo {
+    let primary = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY1"#,
-        bounds: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
-        work_area: tiledock.platform.ScreenRect.new(0, 0, 1920, 1032),
+        bounds: tiledock.core.ScreenRect.new(0, 0, 1920, 1080),
+        work_area: tiledock.core.ScreenRect.new(0, 0, 1920, 1032),
         dpi: 96u32,
         is_primary: true,
     }
-    let right = tiledock.platform.MonitorInfo {
+    let right = tiledock.core.MonitorInfo {
         name: r#"\\.\DISPLAY2"#,
-        bounds: tiledock.platform.ScreenRect.new(1920, 0, 3840, 1080),
-        work_area: tiledock.platform.ScreenRect.new(1920, 0, 3840, 1080),
+        bounds: tiledock.core.ScreenRect.new(1920, 0, 3840, 1080),
+        work_area: tiledock.core.ScreenRect.new(1920, 0, 3840, 1080),
         dpi: 144u32,
         is_primary: false,
     }
-    let all = Vec.new<tiledock.platform.MonitorInfo>()
+    let all = Vec.new<tiledock.core.MonitorInfo>()
     all.push(move far_left)
     all.push(primary.clone())
     all.push(move right)
@@ -44,7 +44,7 @@ priv fn make_icon(
         lv_y,
         screen_x,
         screen_y,
-        item_rect: .Some(tiledock.platform.ScreenRect.new(
+        item_rect: .Some(tiledock.core.ScreenRect.new(
             screen_x,
             screen_y,
             screen_x + 76,
@@ -58,17 +58,17 @@ test "stash y is strictly above every connected monitor" {
     assert compute_stash_y_lv(horiz_mons, -1920, 0) == -2000
 
     let stacked = [
-        tiledock.platform.MonitorInfo {
+        tiledock.core.MonitorInfo {
             name: r#"\\.\DISPLAY_TOP"#,
-            bounds: tiledock.platform.ScreenRect.new(0, -1440, 2560, 0),
-            work_area: tiledock.platform.ScreenRect.new(0, -1440, 2560, 0),
+            bounds: tiledock.core.ScreenRect.new(0, -1440, 2560, 0),
+            work_area: tiledock.core.ScreenRect.new(0, -1440, 2560, 0),
             dpi: 96u32,
             is_primary: false,
         },
-        tiledock.platform.MonitorInfo {
+        tiledock.core.MonitorInfo {
             name: r#"\\.\DISPLAY1"#,
-            bounds: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
-            work_area: tiledock.platform.ScreenRect.new(0, 0, 1920, 1032),
+            bounds: tiledock.core.ScreenRect.new(0, 0, 1920, 1080),
+            work_area: tiledock.core.ScreenRect.new(0, 0, 1920, 1032),
             dpi: 96u32,
             is_primary: true,
         },
@@ -77,19 +77,19 @@ test "stash y is strictly above every connected monitor" {
     assert stash_stacked == -2000
     assert stash_stacked + (-1440) == -3440
     assert compute_stash_y_lv(stacked, 0, 0) == -3440
-    let empty: Vec<tiledock.platform.MonitorInfo> = Vec.new<tiledock.platform.MonitorInfo>()
+    let empty: Vec<tiledock.core.MonitorInfo> = Vec.new<tiledock.core.MonitorInfo>()
     assert compute_stash_y_lv(empty, 0, 0) == -2000
 }
 
 test "backup json roundtrip and legacy had snap to grid default" {
-    let backup = tiledock.platform.DesktopIconBackup {
+    let backup = tiledock.core.DesktopIconBackup {
         virtual_origin_x: -1920,
         virtual_origin_y: 0,
-        main_monitor: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
+        main_monitor: tiledock.core.ScreenRect.new(0, 0, 1920, 1080),
         stashed: true,
         had_snap_to_grid: true,
         icons: [
-            tiledock.platform.DesktopIconPos {
+            tiledock.core.DesktopIconPos {
                 name: "Recycle Bin",
                 lv_x: 1920,
                 lv_y: 2,
@@ -119,13 +119,13 @@ test "primary monitor lvm getitemrect mask leaves secondary monitors untouched" 
     let cats = Set.new<str>()
     let _ = cats.insert("code editor")
     let _ = cats.insert("shell:recyclebinfolder")
-    let lv_window = tiledock.platform.ScreenRect.new(-1920, 0, 3840, 1080)
+    let lv_window = tiledock.core.ScreenRect.new(-1920, 0, 3840, 1080)
 
     let plan = plan_icon_mask_rects(icons, [primary], cats, lv_window)
     assert plan.cutout_rects.len() == 2u64
     assert plan.masked_names == ["Code Editor", "Recycle Bin"]
-    assert plan.cutout_rects[0u64] == tiledock.platform.ScreenRect.new(40, 40, 116, 132)
-    assert plan.cutout_rects[1u64] == tiledock.platform.ScreenRect.new(40, 140, 116, 232)
+    assert plan.cutout_rects[0u64] == tiledock.core.ScreenRect.new(40, 40, 116, 132)
+    assert plan.cutout_rects[1u64] == tiledock.core.ScreenRect.new(40, 140, 116, 232)
     assert plan.uncategorized_visible_count == 1u64
     assert plan.non_target_monitor_count == 2u64
 }
@@ -155,7 +155,7 @@ test "incremental offscreen park sync preserves originals across add remove and 
     assert plan1.non_target_monitor_count == 2u64
     assert plan1.to_park[0u64].target_lv_y == -2000
 
-    let backup1 = tiledock.platform.DesktopIconBackup {
+    let backup1 = tiledock.core.DesktopIconBackup {
         virtual_origin_x: -1920,
         virtual_origin_y: 0,
         main_monitor: primary.bounds,
@@ -194,7 +194,7 @@ test "incremental offscreen park sync preserves originals across add remove and 
     assert plan2.next_backup_icons[1u64].lv_y == 140
     assert plan2.next_backup_icons[2u64].lv_y == 140
 
-    let backup2 = tiledock.platform.DesktopIconBackup {
+    let backup2 = tiledock.core.DesktopIconBackup {
         icons: plan2.next_backup_icons.clone(),
         ..backup1.clone()
     }
@@ -229,7 +229,7 @@ test "incremental offscreen park sync preserves originals across add remove and 
         make_icon(4u64, "Notes", 2160, 98, 240, 98),
         make_icon(5u64, "Code Editor", 3900, 40, 1980, 40),
     ]
-    let backup3 = tiledock.platform.DesktopIconBackup {
+    let backup3 = tiledock.core.DesktopIconBackup {
         icons: plan3.next_backup_icons.clone(),
         ..backup2
     }
@@ -252,9 +252,9 @@ test "duplicate names restore to exact slots and exclude secondary monitors" {
     let stash_y = compute_stash_y_lv(all_mons, -1920, 0)
 
     let saved = [
-        tiledock.platform.DesktopIconPos { name: "Bambu Studio", lv_x: 2148, lv_y: 296 },
-        tiledock.platform.DesktopIconPos { name: "Bambu Studio", lv_x: 2224, lv_y: 394 },
-        tiledock.platform.DesktopIconPos { name: "SharedName.jpg", lv_x: 2220, lv_y: 196 },
+        tiledock.core.DesktopIconPos { name: "Bambu Studio", lv_x: 2148, lv_y: 296 },
+        tiledock.core.DesktopIconPos { name: "Bambu Studio", lv_x: 2224, lv_y: 394 },
+        tiledock.core.DesktopIconPos { name: "SharedName.jpg", lv_x: 2220, lv_y: 196 },
     ]
     let current = [
         make_icon(0u64, "SharedName.jpg", 1125, 980, -795, 980),
@@ -270,7 +270,7 @@ test "duplicate names restore to exact slots and exclude secondary monitors" {
     ]
 
     let legacy_saved = [
-        tiledock.platform.DesktopIconPos { name: "Photo Editor", lv_x: 2520, lv_y: 98 },
+        tiledock.core.DesktopIconPos { name: "Photo Editor", lv_x: 2520, lv_y: 98 },
     ]
     let legacy_current = [
         make_icon(0u64, "Photo Editor", 1125, 980, -795, 980),
@@ -338,14 +338,14 @@ test "monitor resolution dpi scale icon matching and fingerprint" {
 
 test "backup persistence roundtrips via memfs" {
     provide { std.sys.MemFs } {
-        let backup = tiledock.platform.DesktopIconBackup {
+        let backup = tiledock.core.DesktopIconBackup {
             virtual_origin_x: 0,
             virtual_origin_y: 0,
-            main_monitor: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
+            main_monitor: tiledock.core.ScreenRect.new(0, 0, 1920, 1080),
             stashed: true,
             had_snap_to_grid: true,
             icons: [
-                tiledock.platform.DesktopIconPos { name: "Notes", lv_x: 120, lv_y: 80 },
+                tiledock.core.DesktopIconPos { name: "Notes", lv_x: 120, lv_y: 80 },
             ],
         }
         save_backup_atomic(backup, "icon_positions_backup.json")?

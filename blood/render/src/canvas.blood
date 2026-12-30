@@ -1,4 +1,4 @@
-namespace tiledock_render
+namespace tiledock.render
 
 pub struct Canvas {
     pub width: u32,
@@ -7,8 +7,8 @@ pub struct Canvas {
 }
 
 pub fn Canvas.new(width: u32, height: u32) -> Canvas {
-    let w = clamp_u32(width, 1, MAX_SURFACE_DIM)
-    let h = clamp_u32(height, 1, MAX_SURFACE_DIM)
+    let w = tiledock.core.clamp_u32(width, 1, tiledock.core.MAX_SURFACE_DIM)
+    let h = tiledock.core.clamp_u32(height, 1, tiledock.core.MAX_SURFACE_DIM)
     Canvas {
         width: w,
         height: h,
@@ -16,7 +16,7 @@ pub fn Canvas.new(width: u32, height: u32) -> Canvas {
     }
 }
 
-pub fn Canvas.to_bgra(canvas: Canvas) -> BgraSurface {
+pub fn Canvas.to_bgra(canvas: Canvas) -> tiledock.core.BgraSurface {
     let n = canvas.pixels.len()
     let out = Vec.filled<u8>(n, 0u8)
     let count = n / 4
@@ -27,7 +27,7 @@ pub fn Canvas.to_bgra(canvas: Canvas) -> BgraSurface {
         out[base + 2] = canvas.pixels[base]
         out[base + 3] = canvas.pixels[base + 3]
     }
-    BgraSurface {
+    tiledock.core.BgraSurface {
         width: canvas.width,
         height: canvas.height,
         pixels: out,
@@ -37,28 +37,28 @@ pub fn Canvas.to_bgra(canvas: Canvas) -> BgraSurface {
 priv fn compute_clip_bounds(
     w: i32,
     h: i32,
-    rect: Rect,
+    rect: tiledock.core.Rect,
     pad: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) -> (i32, i32, i32, i32) {
-    let x0 = floor_i32(rect.x - pad)
-    let y0 = floor_i32(rect.y - pad)
-    let x1 = ceil_i32(rect.right() + pad)
-    let y1 = ceil_i32(rect.bottom() + pad)
+    let x0 = tiledock.core.floor_i32(rect.x - pad)
+    let y0 = tiledock.core.floor_i32(rect.y - pad)
+    let x1 = tiledock.core.ceil_i32(rect.right() + pad)
+    let y1 = tiledock.core.ceil_i32(rect.bottom() + pad)
 
-    let min_x = clamp_i32(x0, 0, w)
-    let min_y = clamp_i32(y0, 0, h)
-    let max_x = clamp_i32(x1, 0, w)
-    let max_y = clamp_i32(y1, 0, h)
+    let min_x = tiledock.core.clamp_i32(x0, 0, w)
+    let min_y = tiledock.core.clamp_i32(y0, 0, h)
+    let max_x = tiledock.core.clamp_i32(x1, 0, w)
+    let max_y = tiledock.core.clamp_i32(y1, 0, h)
 
     if clip is .Some(c) {
         if !c.is_finite() {
             return (0, 0, 0, 0)
         }
-        let cx0 = clamp_i32(floor_i32(c.x), 0, w)
-        let cy0 = clamp_i32(floor_i32(c.y), 0, h)
-        let cx1 = clamp_i32(ceil_i32(c.right()), 0, w)
-        let cy1 = clamp_i32(ceil_i32(c.bottom()), 0, h)
+        let cx0 = tiledock.core.clamp_i32(tiledock.core.floor_i32(c.x), 0, w)
+        let cy0 = tiledock.core.clamp_i32(tiledock.core.floor_i32(c.y), 0, h)
+        let cx1 = tiledock.core.clamp_i32(tiledock.core.ceil_i32(c.right()), 0, w)
+        let cy1 = tiledock.core.clamp_i32(tiledock.core.ceil_i32(c.bottom()), 0, h)
         if cx0 > min_x { min_x = cx0 }
         if cy0 > min_y { min_y = cy0 }
         if cx1 < max_x { max_x = cx1 }
@@ -104,7 +104,7 @@ priv fn blend_premul_at(
 priv fn blend_color_cov(
     mut canvas: Canvas,
     idx: u64,
-    color: Color,
+    color: tiledock.core.Color,
     cov_u8: u32,
 ) {
     if cov_u8 == 0 || color.a == 0 {
@@ -120,10 +120,10 @@ priv fn blend_color_cov(
     blend_premul_at(mut canvas, idx, sr, sg, sb, eff_a)
 }
 
-pub fn rounded_rect_sdf(px: f32, py: f32, rect: Rect, radius: f32) -> f32 {
+pub fn rounded_rect_sdf(px: f32, py: f32, rect: tiledock.core.Rect, radius: f32) -> f32 {
     let half_w = rect.w * 0.5
     let half_h = rect.h * 0.5
-    let r = clamp_f32(radius, 0.0, std.f32.min(half_w, half_h))
+    let r = tiledock.core.clamp_f32(radius, 0.0, std.f32.min(half_w, half_h))
     let cx = rect.x + half_w
     let cy = rect.y + half_h
     let dx = (px - cx).abs() - (half_w - r)
@@ -137,10 +137,10 @@ pub fn rounded_rect_sdf(px: f32, py: f32, rect: Rect, radius: f32) -> f32 {
 
 pub fn fill_rounded_rect(
     mut canvas: Canvas,
-    rect: Rect,
+    rect: tiledock.core.Rect,
     radius: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !rect.is_drawable() || color.a == 0 {
         return
@@ -151,7 +151,7 @@ pub fn fill_rounded_rect(
     if min_x >= max_x || min_y >= max_y {
         return
     }
-    let r = clamp_f32(radius, 0.0, std.f32.min(rect.w, rect.h) * 0.5)
+    let r = tiledock.core.clamp_f32(radius, 0.0, std.f32.min(rect.w, rect.h) * 0.5)
     let half_w = rect.w * 0.5
     let half_h = rect.h * 0.5
     let cx = rect.x + half_w
@@ -192,9 +192,9 @@ pub fn fill_rounded_rect(
                 let dx = (px - cx).abs() - bx
                 let ox = std.f32.max(dx, 0.0)
                 let dist = (ox * ox + oy * oy).sqrt() + std.f32.min(std.f32.max(dx, dy), 0.0) - r
-                let cov = clamp_f32(0.5 - dist, 0.0, 1.0)
+                let cov = tiledock.core.clamp_f32(0.5 - dist, 0.0, 1.0)
                 if cov > 0.0 {
-                    let cov_u8 = round_f32(cov * 255.0).to_u32_sat()
+                    let cov_u8 = tiledock.core.round_f32(cov * 255.0).to_u32_sat()
                     blend_color_cov(mut canvas, idx, color, cov_u8)
                 }
             }
@@ -204,11 +204,11 @@ pub fn fill_rounded_rect(
 
 pub fn stroke_rounded_rect(
     mut canvas: Canvas,
-    rect: Rect,
+    rect: tiledock.core.Rect,
     radius: f32,
     stroke_w: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !rect.is_drawable() || !stroke_w.is_finite() || stroke_w <= 0.0 || color.a == 0 {
         return
@@ -220,7 +220,7 @@ pub fn stroke_rounded_rect(
     if min_x >= max_x || min_y >= max_y {
         return
     }
-    let r = clamp_f32(radius, 0.0, std.f32.min(rect.w, rect.h) * 0.5)
+    let r = tiledock.core.clamp_f32(radius, 0.0, std.f32.min(rect.w, rect.h) * 0.5)
     let half_w = rect.w * 0.5
     let half_h = rect.h * 0.5
     let cx = rect.x + half_w
@@ -250,10 +250,10 @@ pub fn stroke_rounded_rect(
             let ox = std.f32.max(dx, 0.0)
             let dist = (ox * ox + oy * oy).sqrt() + std.f32.min(std.f32.max(dx, dy), 0.0) - r
             let sd = dist.abs() - half_sw
-            let cov = clamp_f32(0.5 - sd, 0.0, 1.0)
+            let cov = tiledock.core.clamp_f32(0.5 - sd, 0.0, 1.0)
             if cov > 0.0 {
                 let idx = (row_base + px_i.to_u64()) * 4
-                let cov_u8 = round_f32(cov * 255.0).to_u32_sat()
+                let cov_u8 = tiledock.core.round_f32(cov * 255.0).to_u32_sat()
                 blend_color_cov(mut canvas, idx, color, cov_u8)
             }
         }
@@ -262,17 +262,17 @@ pub fn stroke_rounded_rect(
 
 pub fn stroke_dashed_rounded_rect(
     mut canvas: Canvas,
-    rect: Rect,
+    rect: tiledock.core.Rect,
     radius: f32,
     stroke_w: f32,
-    color: Color,
+    color: tiledock.core.Color,
     scale: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !rect.is_drawable() || !stroke_w.is_finite() || stroke_w <= 0.0 || color.a == 0 {
         return
     }
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let dash = 6.0 * sc
     let period = 10.0 * sc
     let w = canvas.width.to_i32()
@@ -282,7 +282,7 @@ pub fn stroke_dashed_rounded_rect(
     if min_x >= max_x || min_y >= max_y {
         return
     }
-    let r = clamp_f32(radius, 0.0, std.f32.min(rect.w, rect.h) * 0.5)
+    let r = tiledock.core.clamp_f32(radius, 0.0, std.f32.min(rect.w, rect.h) * 0.5)
     let half_w = rect.w * 0.5
     let half_h = rect.h * 0.5
     let cx = rect.x + half_w
@@ -312,7 +312,7 @@ pub fn stroke_dashed_rounded_rect(
             let ox = std.f32.max(dx, 0.0)
             let dist = (ox * ox + oy * oy).sqrt() + std.f32.min(std.f32.max(dx, dy), 0.0) - r
             let sd = dist.abs() - half_sw
-            let cov = clamp_f32(0.5 - sd, 0.0, 1.0)
+            let cov = tiledock.core.clamp_f32(0.5 - sd, 0.0, 1.0)
             if cov > 0.0 {
                 let perim_coord = if (py - cy).abs() * rect.w > (px - cx).abs() * rect.h {
                     px - rect.x
@@ -322,7 +322,7 @@ pub fn stroke_dashed_rounded_rect(
                 let phase = std.f32.rem_euclid(perim_coord, period)
                 if phase <= dash {
                     let idx = (row_base + px_i.to_u64()) * 4
-                    let cov_u8 = round_f32(cov * 255.0).to_u32_sat()
+                    let cov_u8 = tiledock.core.round_f32(cov * 255.0).to_u32_sat()
                     blend_color_cov(mut canvas, idx, color, cov_u8)
                 }
             }
@@ -332,10 +332,10 @@ pub fn stroke_dashed_rounded_rect(
 
 pub fn draw_vertical_sheen(
     mut canvas: Canvas,
-    rect: Rect,
+    rect: tiledock.core.Rect,
     radius: f32,
-    top_color: Color,
-    clip: Option<Rect>,
+    top_color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !rect.is_drawable() || top_color.a == 0 {
         return
@@ -344,7 +344,7 @@ pub fn draw_vertical_sheen(
     if sheen_h <= 0.5 {
         return
     }
-    let sheen_rect = Rect.new(rect.x, rect.y, rect.w, sheen_h)
+    let sheen_rect = tiledock.core.Rect.new(rect.x, rect.y, rect.w, sheen_h)
     let w = canvas.width.to_i32()
     let h = canvas.height.to_i32()
     let (min_x, min_y, max_x, max_y) = compute_clip_bounds(w, h, sheen_rect, 1.0, clip)
@@ -354,20 +354,20 @@ pub fn draw_vertical_sheen(
     let stride = canvas.width.to_u64()
     for py_i in min_y..max_y {
         let py = py_i.to_f32() + 0.5
-        let t = clamp_f32((py - rect.y) / sheen_h, 0.0, 1.0)
-        let row_alpha = round_f32(top_color.a.to_f32() * (1.0 - t)).to_u32_sat()
+        let t = tiledock.core.clamp_f32((py - rect.y) / sheen_h, 0.0, 1.0)
+        let row_alpha = tiledock.core.round_f32(top_color.a.to_f32() * (1.0 - t)).to_u32_sat()
         if row_alpha == 0 {
             continue
         }
-        let row_col = Color.rgba(top_color.r, top_color.g, top_color.b, row_alpha.to_u8())
+        let row_col = tiledock.core.Color.rgba(top_color.r, top_color.g, top_color.b, row_alpha.to_u8())
         let row_base = py_i.to_u64() * stride
         for px_i in min_x..max_x {
             let px = px_i.to_f32() + 0.5
             let dist = rounded_rect_sdf(px, py, rect, radius)
-            let cov = clamp_f32(0.5 - dist, 0.0, 1.0)
+            let cov = tiledock.core.clamp_f32(0.5 - dist, 0.0, 1.0)
             if cov > 0.0 {
                 let idx = (row_base + px_i.to_u64()) * 4
-                let cov_u8 = round_f32(cov * 255.0).to_u32_sat()
+                let cov_u8 = tiledock.core.round_f32(cov * 255.0).to_u32_sat()
                 blend_color_cov(mut canvas, idx, row_col, cov_u8)
             }
         }
@@ -376,7 +376,7 @@ pub fn draw_vertical_sheen(
 
 pub fn apply_frosted_backdrop_blur(
     mut canvas: Canvas,
-    rect: Rect,
+    rect: tiledock.core.Rect,
     radius: f32,
     blur_px: i32,
 ) {
@@ -403,7 +403,7 @@ pub fn apply_frosted_backdrop_blur(
         return
     }
 
-    let rad = clamp_i32(blur_px, 1, 6)
+    let rad = tiledock.core.clamp_i32(blur_px, 1, 6)
     let tmp = Vec.filled<u8>(bw * bh * 4, 0u8)
 
     for y_off in 0u64..bh {
@@ -416,8 +416,8 @@ pub fn apply_frosted_backdrop_blur(
             let sb = 0u32
             let sa = 0u32
             let cnt = 0u32
-            let kx0 = clamp_i32(px - rad, min_x, max_x - 1)
-            let kx1 = clamp_i32(px + rad, min_x, max_x - 1)
+            let kx0 = tiledock.core.clamp_i32(px - rad, min_x, max_x - 1)
+            let kx1 = tiledock.core.clamp_i32(px + rad, min_x, max_x - 1)
             for kx in kx0..=kx1 {
                 let sidx = (src_row + kx.to_u64()) * 4
                 sr = sr + canvas.pixels[sidx].to_u32()
@@ -448,8 +448,8 @@ pub fn apply_frosted_backdrop_blur(
             let sb = 0u32
             let sa = 0u32
             let cnt = 0u32
-            let ky0 = clamp_i32(y_off.to_i32() - rad, 0, bh.to_i32() - 1)
-            let ky1 = clamp_i32(y_off.to_i32() + rad, 0, bh.to_i32() - 1)
+            let ky0 = tiledock.core.clamp_i32(y_off.to_i32() - rad, 0, bh.to_i32() - 1)
+            let ky1 = tiledock.core.clamp_i32(y_off.to_i32() + rad, 0, bh.to_i32() - 1)
             for ky in ky0..=ky1 {
                 let tidx = (ky.to_u64() * bw + x_off) * 4
                 sr = sr + tmp[tidx].to_u32()
@@ -471,43 +471,43 @@ pub fn apply_frosted_backdrop_blur(
     }
 }
 
-pub fn draw_soft_shadow(mut canvas: Canvas, rect: Rect, radius: f32, scale: f32) {
-    let sc = sanitize_dpi_scale(scale)
+pub fn draw_soft_shadow(mut canvas: Canvas, rect: tiledock.core.Rect, radius: f32, scale: f32) {
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let spreads = [8.5f32, 5.0f32, 2.8f32, 1.0f32]
     let y_offs = [4.0f32, 2.5f32, 1.4f32, 0.7f32]
     let alphas = [14u8, 22u8, 30u8, 36u8]
     for i in 0u64..4 {
         let spread = spreads[i]
         let srect = rect.inflate(spread * sc)
-        let shifted = Rect.new(srect.x, srect.y + y_offs[i] * sc, srect.w, srect.h)
-        let col = Color.rgba(SHADOW_COLOR.r, SHADOW_COLOR.g, SHADOW_COLOR.b, alphas[i])
+        let shifted = tiledock.core.Rect.new(srect.x, srect.y + y_offs[i] * sc, srect.w, srect.h)
+        let col = tiledock.core.Color.rgba(tiledock.core.SHADOW_COLOR.r, tiledock.core.SHADOW_COLOR.g, tiledock.core.SHADOW_COLOR.b, alphas[i])
         fill_rounded_rect(mut canvas, shifted, radius + spread * 0.6 * sc, col, .None)
     }
 }
 
 pub fn draw_frosted_glass_card(
     mut canvas: Canvas,
-    rect: Rect,
+    rect: tiledock.core.Rect,
     radius: f32,
-    bg: Color,
-    top_sheen: Color,
-    border: Color,
+    bg: tiledock.core.Color,
+    top_sheen: tiledock.core.Color,
+    border: tiledock.core.Color,
     scale: f32,
 ) {
-    let sc = sanitize_dpi_scale(scale)
-    apply_frosted_backdrop_blur(mut canvas, rect, radius, round_i32(3.0 * sc))
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
+    apply_frosted_backdrop_blur(mut canvas, rect, radius, tiledock.core.round_i32(3.0 * sc))
     fill_rounded_rect(mut canvas, rect, radius, bg, .None)
     draw_vertical_sheen(mut canvas, rect, radius, top_sheen, .None)
     stroke_rounded_rect(mut canvas, rect, radius, std.f32.max(1.0 * sc, 1.0), border, .None)
     let rim_w = std.f32.max(rect.w - radius * 1.5, 0.0)
     if rim_w > 4.0 {
-        let rim = Rect.new(
+        let rim = tiledock.core.Rect.new(
             rect.x + radius * 0.75,
             rect.y + std.f32.max(1.0 * sc, 1.0),
             rim_w,
             std.f32.max(1.0 * sc, 1.0),
         )
-        fill_rounded_rect(mut canvas, rim, 0.5, Color.rgba(255, 255, 255, 34), .None)
+        fill_rounded_rect(mut canvas, rim, 0.5, tiledock.core.Color.rgba(255, 255, 255, 34), .None)
     }
 }
 
@@ -518,8 +518,8 @@ pub fn draw_line_aa(
     x1: f32,
     y1: f32,
     width: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite()
         || !width.is_finite() || width <= 0.0 || color.a == 0
@@ -531,7 +531,7 @@ pub fn draw_line_aa(
     let by0 = std.f32.min(y0, y1)
     let bx1 = std.f32.max(x0, x1)
     let by1 = std.f32.max(y0, y1)
-    let bbox = Rect.new(bx0, by0, bx1 - bx0 + 0.01, by1 - by0 + 0.01)
+    let bbox = tiledock.core.Rect.new(bx0, by0, bx1 - bx0 + 0.01, by1 - by0 + 0.01)
     let cw = canvas.width.to_i32()
     let ch = canvas.height.to_i32()
     let (min_x, min_y, max_x, max_y) = compute_clip_bounds(cw, ch, bbox, half_w + 1.5, clip)
@@ -548,7 +548,7 @@ pub fn draw_line_aa(
         for px_i in min_x..max_x {
             let px = px_i.to_f32() + 0.5
             let t = if len_sq > 0.0001 {
-                clamp_f32(((px - x0) * vx + (py - y0) * vy) / len_sq, 0.0, 1.0)
+                tiledock.core.clamp_f32(((px - x0) * vx + (py - y0) * vy) / len_sq, 0.0, 1.0)
             } else {
                 0.0
             }
@@ -557,10 +557,10 @@ pub fn draw_line_aa(
             let dx = px - cx
             let dy = py - cy
             let dist = (dx * dx + dy * dy).sqrt() - half_w
-            let cov = clamp_f32(0.5 - dist, 0.0, 1.0)
+            let cov = tiledock.core.clamp_f32(0.5 - dist, 0.0, 1.0)
             if cov > 0.0 {
                 let idx = (row_base + px_i.to_u64()) * 4
-                let cov_u8 = round_f32(cov * 255.0).to_u32_sat()
+                let cov_u8 = tiledock.core.round_f32(cov * 255.0).to_u32_sat()
                 blend_color_cov(mut canvas, idx, color, cov_u8)
             }
         }
@@ -585,8 +585,8 @@ pub fn draw_triangle_aa(
     y1: f32,
     x2: f32,
     y2: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite()
         || !x2.is_finite() || !y2.is_finite() || color.a == 0
@@ -602,7 +602,7 @@ pub fn draw_triangle_aa(
     let by0 = std.f32.min(y0, std.f32.min(y1, y2))
     let bx1 = std.f32.max(x0, std.f32.max(x1, x2))
     let by1 = std.f32.max(y0, std.f32.max(y1, y2))
-    let bbox = Rect.new(bx0, by0, bx1 - bx0, by1 - by0)
+    let bbox = tiledock.core.Rect.new(bx0, by0, bx1 - bx0, by1 - by0)
     let cw = canvas.width.to_i32()
     let ch = canvas.height.to_i32()
     let (min_x, min_y, max_x, max_y) = compute_clip_bounds(cw, ch, bbox, 1.5, clip)
@@ -619,10 +619,10 @@ pub fn draw_triangle_aa(
             let d1 = edge_signed_dist(px, py, x1, y1, x2, y2) * sign
             let d2 = edge_signed_dist(px, py, x2, y2, x0, y0) * sign
             let dmax = std.f32.max(d0, std.f32.max(d1, d2))
-            let cov = clamp_f32(0.5 - dmax, 0.0, 1.0)
+            let cov = tiledock.core.clamp_f32(0.5 - dmax, 0.0, 1.0)
             if cov > 0.0 {
                 let idx = (row_base + px_i.to_u64()) * 4
-                let cov_u8 = round_f32(cov * 255.0).to_u32_sat()
+                let cov_u8 = tiledock.core.round_f32(cov * 255.0).to_u32_sat()
                 blend_color_cov(mut canvas, idx, color, cov_u8)
             }
         }
@@ -634,8 +634,8 @@ pub fn draw_play_triangle(
     cx: f32,
     cy: f32,
     size: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !cx.is_finite() || !cy.is_finite() || !size.is_finite() || size <= 0.0 {
         return
@@ -659,10 +659,10 @@ pub fn draw_left_chevron(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sw = std.f32.max(1.6 * sanitize_dpi_scale(scale), 1.2)
+    let sw = std.f32.max(1.6 * tiledock.core.sanitize_dpi_scale(scale), 1.2)
     draw_line_aa(mut canvas, cx + size * 0.45, cy - size, cx - size * 0.55, cy, sw, color, clip)
     draw_line_aa(mut canvas, cx - size * 0.55, cy, cx + size * 0.45, cy + size, sw, color, clip)
 }
@@ -673,10 +673,10 @@ pub fn draw_right_chevron(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sw = std.f32.max(1.6 * sanitize_dpi_scale(scale), 1.2)
+    let sw = std.f32.max(1.6 * tiledock.core.sanitize_dpi_scale(scale), 1.2)
     draw_line_aa(mut canvas, cx - size * 0.45, cy - size, cx + size * 0.55, cy, sw, color, clip)
     draw_line_aa(mut canvas, cx + size * 0.55, cy, cx - size * 0.45, cy + size, sw, color, clip)
 }
@@ -687,10 +687,10 @@ pub fn draw_up_chevron(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sw = std.f32.max(1.6 * sanitize_dpi_scale(scale), 1.2)
+    let sw = std.f32.max(1.6 * tiledock.core.sanitize_dpi_scale(scale), 1.2)
     draw_line_aa(mut canvas, cx - size, cy + size * 0.45, cx, cy - size * 0.55, sw, color, clip)
     draw_line_aa(mut canvas, cx, cy - size * 0.55, cx + size, cy + size * 0.45, sw, color, clip)
 }
@@ -701,10 +701,10 @@ pub fn draw_down_chevron(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sw = std.f32.max(1.6 * sanitize_dpi_scale(scale), 1.2)
+    let sw = std.f32.max(1.6 * tiledock.core.sanitize_dpi_scale(scale), 1.2)
     draw_line_aa(mut canvas, cx - size, cy - size * 0.45, cx, cy + size * 0.55, sw, color, clip)
     draw_line_aa(mut canvas, cx, cy + size * 0.55, cx + size, cy - size * 0.45, sw, color, clip)
 }
@@ -715,9 +715,9 @@ pub fn draw_left_arrow(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
+    color: tiledock.core.Color,
 ) {
-    let sw = std.f32.max(1.5 * sanitize_dpi_scale(scale), 1.2)
+    let sw = std.f32.max(1.5 * tiledock.core.sanitize_dpi_scale(scale), 1.2)
     draw_line_aa(mut canvas, cx + size, cy, cx - size * 0.85, cy, sw, color, .None)
     draw_line_aa(mut canvas, cx - size * 0.05, cy - size * 0.78, cx - size * 0.9, cy, sw, color, .None)
     draw_line_aa(mut canvas, cx - size * 0.9, cy, cx - size * 0.05, cy + size * 0.78, sw, color, .None)
@@ -729,9 +729,9 @@ pub fn draw_right_arrow(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
+    color: tiledock.core.Color,
 ) {
-    let sw = std.f32.max(1.5 * sanitize_dpi_scale(scale), 1.2)
+    let sw = std.f32.max(1.5 * tiledock.core.sanitize_dpi_scale(scale), 1.2)
     draw_line_aa(mut canvas, cx - size, cy, cx + size * 0.85, cy, sw, color, .None)
     draw_line_aa(mut canvas, cx + size * 0.05, cy - size * 0.78, cx + size * 0.9, cy, sw, color, .None)
     draw_line_aa(mut canvas, cx + size * 0.9, cy, cx + size * 0.05, cy + size * 0.78, sw, color, .None)
@@ -743,9 +743,9 @@ pub fn draw_external_arrow(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
+    color: tiledock.core.Color,
 ) {
-    let sw = std.f32.max(1.4 * sanitize_dpi_scale(scale), 1.15)
+    let sw = std.f32.max(1.4 * tiledock.core.sanitize_dpi_scale(scale), 1.15)
     draw_line_aa(mut canvas, cx - size * 0.8, cy + size * 0.8, cx + size * 0.8, cy - size * 0.8, sw, color, .None)
     draw_line_aa(mut canvas, cx - size * 0.1, cy - size * 0.8, cx + size * 0.8, cy - size * 0.8, sw, color, .None)
     draw_line_aa(mut canvas, cx + size * 0.8, cy - size * 0.8, cx + size * 0.8, cy + size * 0.1, sw, color, .None)
@@ -756,10 +756,10 @@ pub fn draw_checkmark(
     cx: f32,
     cy: f32,
     scale: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let sw = std.f32.max(1.8 * sc, 1.5)
     draw_line_aa(mut canvas, cx - 4.5 * sc, cy + 0.2 * sc, cx - 1.3 * sc, cy + 3.4 * sc, sw, color, clip)
     draw_line_aa(mut canvas, cx - 1.3 * sc, cy + 3.4 * sc, cx + 4.8 * sc, cy - 3.3 * sc, sw, color, clip)
@@ -771,20 +771,20 @@ pub fn draw_grip_dots(
     center_y: f32,
     count: u64,
     scale: f32,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if count == 0 {
         return
     }
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let dot_d = std.f32.max(2.6 * sc, 2.0)
     let gap = 4.6 * sc
     let total_w = (count - 1).to_f32() * gap
     let start_x = center_x - total_w * 0.5
     for i in 0u64..count {
         let cx = start_x + i.to_f32() * gap
-        let r = Rect.new(cx - dot_d * 0.5, center_y - dot_d * 0.5, dot_d, dot_d)
+        let r = tiledock.core.Rect.new(cx - dot_d * 0.5, center_y - dot_d * 0.5, dot_d, dot_d)
         fill_rounded_rect(mut canvas, r, dot_d * 0.5, color, clip)
     }
 }
@@ -795,9 +795,9 @@ pub fn draw_six_dot_grip(
     center_y: f32,
     horizontal_bar: bool,
     scale: f32,
-    color: Color,
+    color: tiledock.core.Color,
 ) {
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let dot_d = std.f32.max(3.1 * sc, 2.2)
     let gap = 6.0 * sc
     let cols = if horizontal_bar { 2u64 } else { 3u64 }
@@ -812,7 +812,7 @@ pub fn draw_six_dot_grip(
             let y = sy + r.to_f32() * gap
             fill_rounded_rect(
                 mut canvas,
-                Rect.new(x - dot_d * 0.5, y - dot_d * 0.5, dot_d, dot_d),
+                tiledock.core.Rect.new(x - dot_d * 0.5, y - dot_d * 0.5, dot_d, dot_d),
                 dot_d * 0.5,
                 color,
                 .None,
@@ -823,26 +823,26 @@ pub fn draw_six_dot_grip(
 
 pub fn draw_folder_expand_cue(
     mut canvas: Canvas,
-    icon_rect: Rect,
+    icon_rect: tiledock.core.Rect,
     highlighted: bool,
     scale: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let sz = 14.5 * sc
-    let badge = Rect.new(
+    let badge = tiledock.core.Rect.new(
         icon_rect.right() - sz * 0.85,
         icon_rect.bottom() - sz * 0.85,
         sz,
         sz,
     )
-    fill_rounded_rect(mut canvas, badge, sz * 0.5, FOLDER_CUE_BG, clip)
+    fill_rounded_rect(mut canvas, badge, sz * 0.5, tiledock.core.FOLDER_CUE_BG, clip)
     stroke_rounded_rect(
         mut canvas,
         badge,
         sz * 0.5,
         std.f32.max(1.0 * sc, 0.9),
-        if highlighted { ACCENT_RING } else { Color.rgba(255, 255, 255, 58) },
+        if highlighted { tiledock.core.ACCENT_RING } else { tiledock.core.Color.rgba(255, 255, 255, 58) },
         clip,
     )
     draw_right_chevron(
@@ -851,33 +851,33 @@ pub fn draw_folder_expand_cue(
         badge.center().y,
         2.6 * sc,
         sc,
-        if highlighted { Color.rgba(185, 224, 255, 255) } else { Color.rgba(225, 232, 245, 230) },
+        if highlighted { tiledock.core.Color.rgba(185, 224, 255, 255) } else { tiledock.core.Color.rgba(225, 232, 245, 230) },
         clip,
     )
 }
 
 pub fn draw_video_play_badge(
     mut canvas: Canvas,
-    icon_rect: Rect,
+    icon_rect: tiledock.core.Rect,
     highlighted: bool,
     scale: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let sz = 17.5 * sc
-    let badge = Rect.new(
+    let badge = tiledock.core.Rect.new(
         icon_rect.right() - sz * 0.88,
         icon_rect.bottom() - sz * 0.88,
         sz,
         sz,
     )
-    fill_rounded_rect(mut canvas, badge, sz * 0.5, VIDEO_BADGE_BG, clip)
+    fill_rounded_rect(mut canvas, badge, sz * 0.5, tiledock.core.VIDEO_BADGE_BG, clip)
     stroke_rounded_rect(
         mut canvas,
         badge,
         sz * 0.5,
         std.f32.max(1.1 * sc, 1.0),
-        if highlighted { ACCENT_RING } else { VIDEO_BADGE_BORDER },
+        if highlighted { tiledock.core.ACCENT_RING } else { tiledock.core.VIDEO_BADGE_BORDER },
         clip,
     )
     draw_play_triangle(
@@ -885,55 +885,61 @@ pub fn draw_video_play_badge(
         badge.center().x + 0.8 * sc,
         badge.center().y,
         3.9 * sc,
-        if highlighted { Color.rgba(196, 232, 255, 255) } else { Color.rgba(246, 248, 255, 248) },
+        if highlighted { tiledock.core.Color.rgba(196, 232, 255, 255) } else { tiledock.core.Color.rgba(246, 248, 255, 248) },
         clip,
     )
 }
 
 pub fn draw_mini_video_cue(
     mut canvas: Canvas,
-    slot: Rect,
+    slot: tiledock.core.Rect,
     scale: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !slot.is_drawable() {
         return
     }
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let lo = 10.0 * sc
     let hi = std.f32.max(13.0 * sc, lo)
-    let sz = clamp_f32(slot.w * 0.42, lo, hi)
-    let badge = Rect.new(
+    let sz = tiledock.core.clamp_f32(slot.w * 0.42, lo, hi)
+    let badge = tiledock.core.Rect.new(
         slot.right() - sz - 1.5 * sc,
         slot.bottom() - sz - 1.5 * sc,
         sz,
         sz,
     )
-    fill_rounded_rect(mut canvas, badge, sz * 0.5, VIDEO_BADGE_BG, clip)
+    fill_rounded_rect(mut canvas, badge, sz * 0.5, tiledock.core.VIDEO_BADGE_BG, clip)
     draw_play_triangle(
         mut canvas,
         badge.center().x + 0.5 * sc,
         badge.center().y,
         sz * 0.24,
-        Color.rgba(246, 248, 255, 240),
+        tiledock.core.Color.rgba(246, 248, 255, 240),
         clip,
     )
 }
 
+@derive(Copy, Eq)
+pub enum StageNavDirection {
+    Prev,
+    Next,
+}
+
 pub fn draw_floating_stage_nav_button(
     mut canvas: Canvas,
-    rect: Rect,
-    is_prev: bool,
+    rect: tiledock.core.Rect,
+    dir: StageNavDirection,
     hovered: bool,
     scale: f32,
 ) {
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     let r = rect.h * 0.5
     fill_rounded_rect(
         mut canvas,
         rect,
         r,
-        if hovered { MEDIA_FLOAT_BTN_HOVER_BG } else { MEDIA_FLOAT_BTN_BG },
+        if hovered { tiledock.core.MEDIA_FLOAT_BTN_HOVER_BG } else { tiledock.core.MEDIA_FLOAT_BTN_BG },
         .None,
     )
     stroke_rounded_rect(
@@ -941,14 +947,13 @@ pub fn draw_floating_stage_nav_button(
         rect,
         r,
         1.1 * sc,
-        if hovered { ACCENT_RING } else { Color.rgba(255, 255, 255, 58) },
+        if hovered { tiledock.core.ACCENT_RING } else { tiledock.core.Color.rgba(255, 255, 255, 58) },
         .None,
     )
-    let fg = if hovered { Color.rgba(255, 255, 255, 255) } else { Color.rgba(226, 234, 248, 235) }
-    if is_prev {
-        draw_left_chevron(mut canvas, rect.center().x - 1.0 * sc, rect.center().y, 6.2 * sc, sc, fg, .None)
-    } else {
-        draw_right_chevron(mut canvas, rect.center().x + 1.0 * sc, rect.center().y, 6.2 * sc, sc, fg, .None)
+    let fg = if hovered { tiledock.core.Color.rgba(255, 255, 255, 255) } else { tiledock.core.Color.rgba(226, 234, 248, 235) }
+    match dir {
+        .Prev => draw_left_chevron(mut canvas, rect.center().x - 1.0 * sc, rect.center().y, 6.2 * sc, sc, fg, .None),
+        .Next => draw_right_chevron(mut canvas, rect.center().x + 1.0 * sc, rect.center().y, 6.2 * sc, sc, fg, .None),
     }
 }
 
@@ -969,9 +974,9 @@ pub fn draw_footer_glyph(
     cy: f32,
     size: f32,
     scale: f32,
-    color: Color,
+    color: tiledock.core.Color,
 ) {
-    let sc = sanitize_dpi_scale(scale)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
     match glyph {
         .Prev => draw_left_chevron(mut canvas, cx, cy, size * 0.9, sc, color, .None),
         .Next => draw_right_chevron(mut canvas, cx, cy, size * 0.9, sc, color, .None),
@@ -980,13 +985,13 @@ pub fn draw_footer_glyph(
             let bar_w = std.f32.max(2.2 * sc, 1.6)
             let bar_h = size * 1.9
             let gap = 2.4 * sc
-            fill_rounded_rect(mut canvas, Rect.new(cx - gap * 0.5 - bar_w, cy - bar_h * 0.5, bar_w, bar_h), bar_w * 0.4, color, .None)
-            fill_rounded_rect(mut canvas, Rect.new(cx + gap * 0.5, cy - bar_h * 0.5, bar_w, bar_h), bar_w * 0.4, color, .None)
+            fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx - gap * 0.5 - bar_w, cy - bar_h * 0.5, bar_w, bar_h), bar_w * 0.4, color, .None)
+            fill_rounded_rect(mut canvas, tiledock.core.Rect.new(cx + gap * 0.5, cy - bar_h * 0.5, bar_w, bar_h), bar_w * 0.4, color, .None)
         }
         .Muted | .AudioOn => {
             fill_rounded_rect(
                 mut canvas,
-                Rect.new(cx - size, cy - size * 0.42, size * 0.7, size * 0.84),
+                tiledock.core.Rect.new(cx - size, cy - size * 0.42, size * 0.7, size * 0.84),
                 0.5,
                 color,
                 .None,
@@ -1016,14 +1021,14 @@ pub fn draw_footer_glyph(
 
 pub fn draw_text_line(
     mut canvas: Canvas,
-    theme: Theme,
+    theme: tiledock.core.Theme,
     text: str,
     x: f32,
     y: f32,
     size_px: f32,
     semibold: bool,
-    color: Color,
-    clip: Option<Rect>,
+    color: tiledock.core.Color,
+    clip: Option<tiledock.core.Rect>,
 ) {
     if !x.is_finite() || !y.is_finite() || !size_px.is_finite() || size_px <= 0.0 || color.a == 0 {
         return
@@ -1042,17 +1047,17 @@ pub fn draw_text_line(
         if !c.is_finite() {
             return
         }
-        clip_min_x = clamp_i32(floor_i32(c.x), 0, pm_w)
-        clip_min_y = clamp_i32(floor_i32(c.y), 0, pm_h)
-        clip_max_x = clamp_i32(ceil_i32(c.right()), 0, pm_w)
-        clip_max_y = clamp_i32(ceil_i32(c.bottom()), 0, pm_h)
+        clip_min_x = tiledock.core.clamp_i32(tiledock.core.floor_i32(c.x), 0, pm_w)
+        clip_min_y = tiledock.core.clamp_i32(tiledock.core.floor_i32(c.y), 0, pm_h)
+        clip_max_x = tiledock.core.clamp_i32(tiledock.core.ceil_i32(c.right()), 0, pm_w)
+        clip_max_y = tiledock.core.clamp_i32(tiledock.core.ceil_i32(c.bottom()), 0, pm_h)
     }
     if clip_min_x >= clip_max_x || clip_min_y >= clip_max_y {
         return
     }
 
-    let origin_x = round_i32(x)
-    let origin_y = round_i32(y)
+    let origin_x = tiledock.core.round_i32(x)
+    let origin_y = tiledock.core.round_i32(y)
     let stride = canvas.width.to_u64()
 
     for gi in 0u64..line.glyphs.len() {
@@ -1089,47 +1094,47 @@ pub fn draw_text_line(
 
 pub fn draw_text_line_shadowed(
     mut canvas: Canvas,
-    theme: Theme,
+    theme: tiledock.core.Theme,
     text: str,
     x: f32,
     y: f32,
     size_px: f32,
     semibold: bool,
-    color: Color,
+    color: tiledock.core.Color,
     scale: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    let sc = sanitize_dpi_scale(scale)
-    draw_text_line(mut canvas, theme, text, x, y + 1.0 * sc, size_px, semibold, TEXT_SHADOW, clip)
+    let sc = tiledock.core.sanitize_dpi_scale(scale)
+    draw_text_line(mut canvas, theme, text, x, y + 1.0 * sc, size_px, semibold, tiledock.core.TEXT_SHADOW, clip)
     draw_text_line(mut canvas, theme, text, x, y, size_px, semibold, color, clip)
 }
 
-priv fn sample_rgba_nearest(img: RgbaImage, u: f32, v: f32) -> Color {
-    let sx = clamp_i32(floor_i32(u * img.width.to_f32()), 0, img.width.to_i32() - 1)
-    let sy = clamp_i32(floor_i32(v * img.height.to_f32()), 0, img.height.to_i32() - 1)
+priv fn sample_rgba_nearest(img: tiledock.core.RgbaImage, u: f32, v: f32) -> tiledock.core.Color {
+    let sx = tiledock.core.clamp_i32(tiledock.core.floor_i32(u * img.width.to_f32()), 0, img.width.to_i32() - 1)
+    let sy = tiledock.core.clamp_i32(tiledock.core.floor_i32(v * img.height.to_f32()), 0, img.height.to_i32() - 1)
     let idx = (sy.to_u64() * img.width.to_u64() + sx.to_u64()) * 4
     if idx + 4 > img.pixels.len() {
-        return Color.rgba(0, 0, 0, 0)
+        return tiledock.core.Color.rgba(0, 0, 0, 0)
     }
-    Color.rgba(img.pixels[idx], img.pixels[idx + 1], img.pixels[idx + 2], img.pixels[idx + 3])
+    tiledock.core.Color.rgba(img.pixels[idx], img.pixels[idx + 1], img.pixels[idx + 2], img.pixels[idx + 3])
 }
 
 pub fn draw_rounded_image(
     mut canvas: Canvas,
-    img: RgbaImage,
-    dst: Rect,
+    img: tiledock.core.RgbaImage,
+    dst: tiledock.core.Rect,
     radius: f32,
     opacity: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
-    if img.width == 0 || img.height == 0 || img.width > MAX_SURFACE_DIM || img.height > MAX_SURFACE_DIM || !dst.is_drawable() {
+    if img.width == 0 || img.height == 0 || img.width > tiledock.core.MAX_SURFACE_DIM || img.height > tiledock.core.MAX_SURFACE_DIM || !dst.is_drawable() {
         return
     }
     let expected = img.width.to_u64() * img.height.to_u64() * 4
     if expected == 0 || img.pixels.len() < expected {
         return
     }
-    let op = sanitize_opacity(opacity)
+    let op = tiledock.core.sanitize_opacity(opacity)
     if op <= 0.0 {
         return
     }
@@ -1142,28 +1147,28 @@ pub fn draw_rounded_image(
     let stride = canvas.width.to_u64()
     for py_i in min_y..max_y {
         let py = py_i.to_f32() + 0.5
-        let v = clamp_f32((py - dst.y) / dst.h, 0.0, 0.9999)
+        let v = tiledock.core.clamp_f32((py - dst.y) / dst.h, 0.0, 0.9999)
         let row_base = py_i.to_u64() * stride
         for px_i in min_x..max_x {
             let px = px_i.to_f32() + 0.5
             let dist = rounded_rect_sdf(px, py, dst, radius)
-            let cov = clamp_f32(0.5 - dist, 0.0, 1.0) * op
+            let cov = tiledock.core.clamp_f32(0.5 - dist, 0.0, 1.0) * op
             if cov <= 0.0 {
                 continue
             }
-            let u = clamp_f32((px - dst.x) / dst.w, 0.0, 0.9999)
+            let u = tiledock.core.clamp_f32((px - dst.x) / dst.w, 0.0, 0.9999)
             let c = sample_rgba_nearest(img, u, v)
             if c.a == 0 {
                 continue
             }
             let idx = (row_base + px_i.to_u64()) * 4
-            let cov_u8 = round_f32(cov * 255.0).to_u32_sat()
+            let cov_u8 = tiledock.core.round_f32(cov * 255.0).to_u32_sat()
             blend_color_cov(mut canvas, idx, c, cov_u8)
         }
     }
 }
 
-pub fn fit_rect_preserving_aspect(src_w: u32, src_h: u32, dst: Rect) -> Rect {
+pub fn fit_rect_preserving_aspect(src_w: u32, src_h: u32, dst: tiledock.core.Rect) -> tiledock.core.Rect {
     if src_w == 0 || src_h == 0 || !dst.is_drawable() {
         return dst
     }
@@ -1172,15 +1177,15 @@ pub fn fit_rect_preserving_aspect(src_w: u32, src_h: u32, dst: Rect) -> Rect {
     let scale = std.f32.min(dst.w / sw, dst.h / sh)
     let fw = sw * scale
     let fh = sh * scale
-    Rect.new(dst.x + (dst.w - fw) * 0.5, dst.y + (dst.h - fh) * 0.5, fw, fh)
+    tiledock.core.Rect.new(dst.x + (dst.w - fw) * 0.5, dst.y + (dst.h - fh) * 0.5, fw, fh)
 }
 
 pub fn draw_aspect_fit_image(
     mut canvas: Canvas,
-    img: RgbaImage,
-    dst: Rect,
+    img: tiledock.core.RgbaImage,
+    dst: tiledock.core.Rect,
     opacity: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     let fitted = fit_rect_preserving_aspect(img.width, img.height, dst)
     draw_rounded_image(mut canvas, img, fitted, 0.0, opacity, clip)
@@ -1188,25 +1193,25 @@ pub fn draw_aspect_fit_image(
 
 pub fn draw_aspect_fit_rounded_image(
     mut canvas: Canvas,
-    img: RgbaImage,
-    dst: Rect,
+    img: tiledock.core.RgbaImage,
+    dst: tiledock.core.Rect,
     radius: f32,
     opacity: f32,
-    clip: Option<Rect>,
+    clip: Option<tiledock.core.Rect>,
 ) {
     let fitted = fit_rect_preserving_aspect(img.width, img.height, dst)
     draw_rounded_image(mut canvas, img, fitted, radius, opacity, clip)
 }
 
 pub fn composite_bgra_over(
-    mut dst: BgraSurface,
-    src: BgraSurface,
+    mut dst: tiledock.core.BgraSurface,
+    src: tiledock.core.BgraSurface,
     dst_x: i32,
     dst_y: i32,
 ) {
     if dst.width == 0 || dst.height == 0 || src.width == 0 || src.height == 0
-        || dst.width > MAX_SURFACE_DIM || dst.height > MAX_SURFACE_DIM
-        || src.width > MAX_SURFACE_DIM || src.height > MAX_SURFACE_DIM
+        || dst.width > tiledock.core.MAX_SURFACE_DIM || dst.height > tiledock.core.MAX_SURFACE_DIM
+        || src.width > tiledock.core.MAX_SURFACE_DIM || src.height > tiledock.core.MAX_SURFACE_DIM
     {
         return
     }
@@ -1272,9 +1277,9 @@ pub fn composite_bgra_over(
     }
 }
 
-pub fn render_desktop_backdrop(monitor: MonitorInfo) -> BgraSurface {
-    let w = clamp_i32(monitor.bounds.width(), 1, MAX_SURFACE_DIM.to_i32()).to_u32()
-    let h = clamp_i32(monitor.bounds.height(), 1, MAX_SURFACE_DIM.to_i32()).to_u32()
+pub fn render_desktop_backdrop(monitor: tiledock.core.MonitorInfo) -> tiledock.core.BgraSurface {
+    let w = tiledock.core.clamp_i32(monitor.bounds.width(), 1, tiledock.core.MAX_SURFACE_DIM.to_i32()).to_u32()
+    let h = tiledock.core.clamp_i32(monitor.bounds.height(), 1, tiledock.core.MAX_SURFACE_DIM.to_i32()).to_u32()
     let canvas = Canvas.new(w, h)
     let fw = w.to_f32()
     let fh = h.to_f32()
@@ -1285,7 +1290,7 @@ pub fn render_desktop_backdrop(monitor: MonitorInfo) -> BgraSurface {
         let yf = y.to_f32()
         let row = y.to_u64() * stride
         for x in 0u32..w {
-            let t = clamp_f32((x.to_f32() + yf) * inv_sum, 0.0, 1.0)
+            let t = tiledock.core.clamp_f32((x.to_f32() + yf) * inv_sum, 0.0, 1.0)
             let r = 0.0f32
             let g = 0.0f32
             let b = 0.0f32
@@ -1301,24 +1306,24 @@ pub fn render_desktop_backdrop(monitor: MonitorInfo) -> BgraSurface {
                 b = 52.0 + (28.0 - 52.0) * u
             }
             let idx = (row + x.to_u64()) * 4
-            canvas.pixels[idx] = round_f32(r).to_u8()
-            canvas.pixels[idx + 1] = round_f32(g).to_u8()
-            canvas.pixels[idx + 2] = round_f32(b).to_u8()
+            canvas.pixels[idx] = tiledock.core.round_f32(r).to_u8()
+            canvas.pixels[idx + 1] = tiledock.core.round_f32(g).to_u8()
+            canvas.pixels[idx + 2] = tiledock.core.round_f32(b).to_u8()
             canvas.pixels[idx + 3] = 255u8
         }
     }
 
-    let bloom1 = Rect.new(fw * 0.18, fh * 0.25, fw * 0.64, fh * 0.52)
-    fill_rounded_rect(mut canvas, bloom1, fh * 0.26, Color.rgba(52, 108, 198, 24), .None)
-    let bloom2 = Rect.new(fw * 0.28, fh * 0.34, fw * 0.44, fh * 0.36)
-    fill_rounded_rect(mut canvas, bloom2, fh * 0.18, Color.rgba(110, 92, 214, 20), .None)
+    let bloom1 = tiledock.core.Rect.new(fw * 0.18, fh * 0.25, fw * 0.64, fh * 0.52)
+    fill_rounded_rect(mut canvas, bloom1, fh * 0.26, tiledock.core.Color.rgba(52, 108, 198, 24), .None)
+    let bloom2 = tiledock.core.Rect.new(fw * 0.28, fh * 0.34, fw * 0.44, fh * 0.36)
+    fill_rounded_rect(mut canvas, bloom2, fh * 0.18, tiledock.core.Color.rgba(110, 92, 214, 20), .None)
 
-    let tb_y_i = clamp_i32(monitor.work_area.bottom - monitor.bounds.top, 0, h.to_i32())
+    let tb_y_i = tiledock.core.clamp_i32(monitor.work_area.bottom - monitor.bounds.top, 0, h.to_i32())
     let tb_y = tb_y_i.to_f32()
     let tb_h = std.f32.max(fh - tb_y, 0.0)
     if tb_h >= 2.0 {
-        fill_rounded_rect(mut canvas, Rect.new(0.0, tb_y, fw, tb_h), 0.0, Color.rgba(16, 18, 26, 232), .None)
-        fill_rounded_rect(mut canvas, Rect.new(0.0, tb_y, fw, 1.0), 0.0, Color.rgba(255, 255, 255, 24), .None)
+        fill_rounded_rect(mut canvas, tiledock.core.Rect.new(0.0, tb_y, fw, tb_h), 0.0, tiledock.core.Color.rgba(16, 18, 26, 232), .None)
+        fill_rounded_rect(mut canvas, tiledock.core.Rect.new(0.0, tb_y, fw, 1.0), 0.0, tiledock.core.Color.rgba(255, 255, 255, 24), .None)
     }
 
     canvas.to_bgra()

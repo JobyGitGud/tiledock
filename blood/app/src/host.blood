@@ -1,0 +1,689 @@
+namespace tiledock
+
+pub struct Win32Host {
+    pub app: TileDockApp,
+    pub icon_manager: tiledock.platform.desktop_icons.DesktopIconManager,
+    pub tray: Option<tiledock.platform.tray.TrayIcon>,
+    pub dock_windows: Vec<tiledock.platform.window.LayeredWindow>,
+    pub panel_window: Option<tiledock.platform.window.LayeredWindow>,
+    pub preview_window: Option<tiledock.platform.window.LayeredWindow>,
+    pub host_window: Option<tiledock.platform.window.LayeredWindow>,
+    pub taskbar_created_msg: u32,
+}
+
+priv fn log_app_error(tag: str, err: tiledock.core.AppError)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    tiledock.core.append_event_log(tag, err.display())
+}
+
+priv fn log_platform_error(tag: str, err: tiledock.platform.PlatformError)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    tiledock.core.append_event_log(tag, err.message)
+}
+
+pub fn run_restore_icons() -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+    }
+{
+    let _ = tiledock.platform.desktop_icons.set_per_monitor_dpi_awareness()
+    let backup_path = try {
+        tiledock.core.icon_backup_path()?
+    } catch {
+        err => {
+            log_app_error("restore_icons", err)
+            "icon_positions_backup.json"
+        }
+    }
+    let mgr = tiledock.platform.desktop_icons.DesktopIconManager.new(backup_path)
+    let _ = try {
+        let _ = mgr.restore_main_monitor_icons()?
+        0u64
+    } catch {
+        err => {
+            log_platform_error("restore_icons", err)
+            tiledock.platform.desktop_icons.emergency_restore_listview_rgn()
+            0u64
+        }
+    }
+    print_line("TileDock desktop icons restored.")
+    0u8
+}
+
+priv fn present_dock_bar(mut host: Win32Host, bar_idx: u64)
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        std.Unsafe,
+    }
+{
+    if bar_idx >= host.dock_windows.len() {
+        return
+    }
+    let .Some(layout) = host.app.dock_layout(bar_idx) else {
+        return
+    }
+    let .Some(surf) = host.app.render_dock_surface(bar_idx) else {
+        return
+    }
+    let win = host.dock_windows[bar_idx]
+    let _ = try {
+        win.present(surf, layout.screen_rect.left, layout.screen_rect.top)?
+        0u8
+    } catch {
+        err => {
+            log_platform_error("present_dock", err)
+            0u8
+        }
+    }
+    host.dock_windows[bar_idx] = win
+}
+
+priv fn present_active_panel(mut host: Win32Host, focus_locked: bool)
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        std.Unsafe,
+    }
+{
+    let .Some(win) = host.panel_window else {
+        return
+    }
+    let .Some(layout) = host.app.active_panel_layout() else {
+        win.hide()
+        host.panel_window = .Some(win)
+        return
+    }
+    let .Some(surf) = host.app.render_panel_surface() else {
+        win.hide()
+        host.panel_window = .Some(win)
+        return
+    }
+    let _ = try {
+        win.present(surf, layout.screen_rect.left, layout.screen_rect.top)?
+        0u8
+    } catch {
+        err => {
+            log_platform_error("present_panel", err)
+            0u8
+        }
+    }
+    if focus_locked && host.app.ui.mode.is_locked() {
+        win.show_and_focus()
+    } else {
+        win.show_no_activate(true)
+    }
+    host.panel_window = .Some(win)
+}
+
+priv fn present_active_preview(mut host: Win32Host)
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        std.Unsafe,
+    }
+{
+    let .Some(win) = host.preview_window else {
+        return
+    }
+    let .Some((surf, layout)) = host.app.render_preview_surface() else {
+        win.hide()
+        host.preview_window = .Some(win)
+        return
+    }
+    let _ = try {
+        win.present(surf, layout.screen_rect.left, layout.screen_rect.top)?
+        0u8
+    } catch {
+        err => {
+            log_platform_error("present_preview", err)
+            0u8
+        }
+    }
+    win.show_no_activate(true)
+    host.preview_window = .Some(win)
+}
+
+priv fn sync_desktop_icon_mask(mut host: Win32Host)
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+    }
+{
+    if !host.app.hide_categorized_icons {
+        let _ = try {
+            let _ = host.icon_manager.restore_main_monitor_icons()?
+            0u64
+        } catch {
+            err => {
+                log_platform_error("restore_icons", err)
+                tiledock.platform.desktop_icons.emergency_restore_listview_rgn()
+                0u64
+            }
+        }
+        return
+    }
+    let .Some(lv_hwnd) = tiledock.platform.desktop_icons.find_desktop_listview_hwnd() else {
+        return
+    }
+    let _ = tiledock.platform.desktop_icons.clear_legacy_listview_rgn(lv_hwnd)
+    let rect = tiledock.platform.win32.Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    if tiledock.platform.win32.User32.get_window_rect(lv_hwnd, mut rect) == 0 {
+        return
+    }
+    let lv_rect = tiledock.core.ScreenRect.new(rect.left, rect.top, rect.right, rect.bottom)
+    let plan = host.app.plan_primary_icon_mask([], lv_rect)
+    let _ = try {
+        tiledock.platform.desktop_icons.apply_listview_icon_mask_rgn(
+            lv_hwnd,
+            lv_rect,
+            plan.cutout_rects.view_of(),
+        )?
+        0u8
+    } catch {
+        err => {
+            log_platform_error("icon_mask", err)
+            0u8
+        }
+    }
+}
+
+priv fn open_folder_in_explorer(
+    mut host: Win32Host,
+    bar_idx: u64,
+    cat_idx: u64,
+    dir: str,
+) -> Vec<HostCommand>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let entries: Vec<tiledock.core.ExplorerEntry> = try {
+        tiledock.core.list_directory_entries(dir)?
+    } catch {
+        err => {
+            log_app_error("explorer", err)
+            []
+        }
+    }
+    host.app.open_explorer_with_entries(bar_idx, cat_idx, dir, move entries)
+}
+
+pub fn execute_host_commands(mut host: Win32Host, cmds: [HostCommand]) -> bool
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        tiledock.platform.win32.Shell32,
+        std.Unsafe,
+    }
+{
+    let should_quit = false
+    for i in 0u64..cmds.len() {
+        match cmds[i] {
+            .RepaintDock(bar_idx) => present_dock_bar(mut host, bar_idx),
+            .RepaintAllDocks => {
+                for b in 0u64..host.dock_windows.len() {
+                    present_dock_bar(mut host, b)
+                }
+            }
+            .RepaintPanel => present_active_panel(mut host, false),
+            .ShowPanel => present_active_panel(mut host, true),
+            .HidePanel => {
+                if host.panel_window is .Some(win) {
+                    win.hide()
+                }
+            }
+            .SyncHoverPreview => present_active_preview(mut host),
+            .StopHoverPreview => {
+                if host.preview_window is .Some(win) {
+                    win.hide()
+                }
+            }
+            .LaunchItem(item) => {
+                if item.kind is .Folder {
+                    let (bar_idx, cat_idx) = host.app.ui.mode.active_target() ?? (0u64, 0u64)
+                    let sub_cmds = open_folder_in_explorer(mut host, bar_idx, cat_idx, item.path)
+                    let _ = execute_host_commands(mut host, sub_cmds.view_of())
+                } else {
+                    let _ = try {
+                        tiledock.platform.launcher.launch_item(item)?
+                        0u8
+                    } catch {
+                        err => {
+                            log_platform_error("launch", err)
+                            0u8
+                        }
+                    }
+                }
+            }
+            .RevealPath(path) => {
+                let _ = try {
+                    tiledock.platform.launcher.open_file_location(path)?
+                    0u8
+                } catch {
+                    err => {
+                        log_platform_error("reveal", err)
+                        0u8
+                    }
+                }
+            }
+            .OpenPathExternal(path) => {
+                let _ = try {
+                    tiledock.platform.launcher.open_path_external(path)?
+                    0u8
+                } catch {
+                    err => {
+                        log_platform_error("open_external", err)
+                        0u8
+                    }
+                }
+            }
+            .SyncDesktopIconMask => sync_desktop_icon_mask(mut host),
+            .RestoreDesktopIcons => {
+                let _ = try {
+                    let _ = host.icon_manager.restore_main_monitor_icons()?
+                    0u64
+                } catch {
+                    err => {
+                        log_platform_error("restore_icons", err)
+                        tiledock.platform.desktop_icons.emergency_restore_listview_rgn()
+                        0u64
+                    }
+                }
+            }
+            .OpenConfigFile => {
+                let _ = try {
+                    let p = tiledock.core.config_path()?
+                    let _ = try {
+                        tiledock.platform.launcher.open_path_external(p)?
+                        0u8
+                    } catch {
+                        err => {
+                            log_platform_error("open_config", err)
+                            0u8
+                        }
+                    }
+                    0u8
+                } catch {
+                    err => {
+                        log_app_error("open_config", err)
+                        0u8
+                    }
+                }
+            }
+            .OpenConfigFolder => {
+                let _ = try {
+                    let p = tiledock.core.app_data_dir()?
+                    let _ = try {
+                        tiledock.platform.launcher.open_path_external(p)?
+                        0u8
+                    } catch {
+                        err => {
+                            log_platform_error("open_config_dir", err)
+                            0u8
+                        }
+                    }
+                    0u8
+                } catch {
+                    err => {
+                        log_app_error("open_config_dir", err)
+                        0u8
+                    }
+                }
+            }
+            .ReloadConfig => {
+                let (cfg, _warn) = tiledock.core.load_or_create_config_safe()
+                host.app.config = move cfg
+                for b in 0u64..host.dock_windows.len() {
+                    present_dock_bar(mut host, b)
+                }
+                sync_desktop_icon_mask(mut host)
+            }
+            .SaveConfig => {
+                let _ = try {
+                    tiledock.core.save_config(host.app.config)?
+                    0u8
+                } catch {
+                    err => {
+                        log_app_error("save_config", err)
+                        0u8
+                    }
+                }
+            }
+            .ToggleAutostart => {}
+            .OpenPopupMenu(_) => {}
+            .OpenInputDialog(_) => {}
+            .Quit => {
+                should_quit = true
+                tiledock.platform.window.post_quit()
+            }
+        }
+    }
+    should_quit
+}
+
+priv fn find_dock_index_for_hwnd(host: Win32Host, hwnd: u64) -> Option<u64> {
+    for i in 0u64..host.dock_windows.len() {
+        if host.dock_windows[i].hwnd_raw() == hwnd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_panel_hwnd(host: Win32Host, hwnd: u64) -> bool {
+    match host.panel_window {
+        .Some(w) => w.hwnd_raw() == hwnd,
+        .None => false,
+    }
+}
+
+pub fn dispatch_win32_message(
+    mut host: Win32Host,
+    hwnd: u64,
+    msg: u32,
+    w_param: u64,
+    l_param: i64,
+) -> i64
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        tiledock.platform.win32.Shell32,
+        std.Unsafe,
+    }
+{
+    if msg == host.taskbar_created_msg && host.taskbar_created_msg != 0u32 {
+        if host.tray is .Some(tray_copy) {
+            let tray = tray_copy
+            let _ = try {
+                tray.re_add()?
+                0u8
+            } catch {
+                err => {
+                    log_platform_error("tray_readd", err)
+                    0u8
+                }
+            }
+            host.tray = .Some(tray)
+        }
+        return 0
+    }
+    if find_dock_index_for_hwnd(host, hwnd) is .Some(bar_idx) {
+        if msg == tiledock.platform.win32.WM_MOUSEMOVE {
+            let (px, py) = tiledock.platform.window.unpack_lparam_xy(l_param)
+            if host.app.ui.dragging_bar.is_some() {
+                let (sx, sy) = tiledock.platform.window.client_to_screen(hwnd, px, py)
+                let cmds = host.app.on_bar_drag_move(bar_idx, (sx, sy))
+                let _ = execute_host_commands(mut host, cmds.view_of())
+            } else {
+                let scale = host.app.monitor_for_bar(bar_idx).dpi_scale()
+                let pt = tiledock.core.Point.new(px.to_f32() / scale, py.to_f32() / scale)
+                let cmds = host.app.on_dock_hover(bar_idx, pt)
+                let _ = execute_host_commands(mut host, cmds.view_of())
+            }
+            return 0
+        }
+        if msg == tiledock.platform.win32.WM_LBUTTONDOWN {
+            let (px, py) = tiledock.platform.window.unpack_lparam_xy(l_param)
+            let scale = host.app.monitor_for_bar(bar_idx).dpi_scale()
+            let pt = tiledock.core.Point.new(px.to_f32() / scale, py.to_f32() / scale)
+            let cmds = host.app.on_dock_click(bar_idx, pt)
+            let _ = execute_host_commands(mut host, cmds.view_of())
+            return 0
+        }
+        if msg == tiledock.platform.win32.WM_LBUTTONUP {
+            if host.app.ui.dragging_bar.is_some() {
+                let cmds = host.app.on_bar_drag_commit(bar_idx)
+                let _ = execute_host_commands(mut host, cmds.view_of())
+                return 0
+            }
+        }
+        if msg == tiledock.platform.win32.WM_RBUTTONUP {
+            let (px, py) = tiledock.platform.window.unpack_lparam_xy(l_param)
+            let scale = host.app.monitor_for_bar(bar_idx).dpi_scale()
+            let logical_pt = tiledock.core.Point.new(px.to_f32() / scale, py.to_f32() / scale)
+            let (sx, sy) = tiledock.platform.window.client_to_screen(hwnd, px, py)
+            let screen_pt = tiledock.core.Point.new(sx.to_f32(), sy.to_f32())
+            let cmds = host.app.on_dock_right_click(bar_idx, logical_pt, screen_pt)
+            let _ = execute_host_commands(mut host, cmds.view_of())
+            return 0
+        }
+    }
+    if is_panel_hwnd(host, hwnd) {
+        let bar_idx = host.app.ui.mode.active_bar() ?? 0u64
+        let scale = host.app.monitor_for_bar(bar_idx).dpi_scale()
+        if msg == tiledock.platform.win32.WM_MOUSEMOVE {
+            let (px, py) = tiledock.platform.window.unpack_lparam_xy(l_param)
+            let pt = tiledock.core.Point.new(px.to_f32() / scale, py.to_f32() / scale)
+            let cmds = host.app.on_panel_hover(pt)
+            let _ = execute_host_commands(mut host, cmds.view_of())
+            return 0
+        }
+        if msg == tiledock.platform.win32.WM_LBUTTONDOWN {
+            let (px, py) = tiledock.platform.window.unpack_lparam_xy(l_param)
+            let pt = tiledock.core.Point.new(px.to_f32() / scale, py.to_f32() / scale)
+            let cmds = host.app.on_panel_click(pt)
+            let _ = execute_host_commands(mut host, cmds.view_of())
+            return 0
+        }
+    }
+    if msg == tiledock.platform.win32.WM_XBUTTONDOWN {
+        if tiledock.platform.window.decode_xbutton_nav(w_param) is .Some(action) {
+            let cmds = host.app.on_nav_action(action)
+            let _ = execute_host_commands(mut host, cmds.view_of())
+            return 1
+        }
+    }
+    if msg == tiledock.platform.win32.WM_KEYDOWN || msg == tiledock.platform.win32.WM_SYSKEYDOWN {
+        let mods = tiledock.platform.window.KeyModifiers {
+            alt: tiledock.platform.window.is_alt_pressed(),
+            shift: tiledock.platform.window.is_shift_pressed(),
+        }
+        if tiledock.platform.window.decode_keyboard_nav(w_param.to_u16(), mods) is .Some(action) {
+            let cmds = host.app.on_nav_action(action)
+            let _ = execute_host_commands(mut host, cmds.view_of())
+            return 0
+        }
+    }
+    if msg == tiledock.platform.win32.WM_DROPFILES {
+        let payload = tiledock.platform.window.extract_drop_files(w_param)
+        let cmds = host.app.on_external_drop(0u64, payload)
+        let _ = execute_host_commands(mut host, cmds.view_of())
+        return 0
+    }
+    if msg == tiledock.platform.win32.WM_APP_TRAY_ICON {
+        let low = (l_param.to_u64() & 0xFFFFu64).to_u32()
+        if low == tiledock.platform.win32.WM_RBUTTONUP || low == tiledock.platform.win32.WM_CONTEXTMENU {
+            let (cx, cy) = tiledock.platform.window.get_cursor_screen_pos() ?? (0, 0)
+            let cmds = host.app.open_tray_menu(tiledock.core.Point.new(cx.to_f32(), cy.to_f32()))
+            let _ = execute_host_commands(mut host, cmds.view_of())
+            return 0
+        }
+    }
+    if msg == tiledock.platform.win32.WM_DESTROY || msg == tiledock.platform.win32.WM_CLOSE {
+        let cmds = host.app.on_tray_command(tiledock.core.TrayCommand.Exit)
+        let _ = execute_host_commands(mut host, cmds.view_of())
+        return 0
+    }
+    tiledock.platform.win32.User32.def_window_proc_w(hwnd, msg, w_param, l_param)
+}
+
+pub fn run_win32_session(direct: bool) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        tiledock.platform.win32.Dwmapi,
+        tiledock.platform.win32.Shell32,
+        tiledock.platform.win32.Ole32,
+        tiledock.platform.win32.Kernel32,
+        tiledock.platform.win32.Wtsapi32,
+        std.Unsafe,
+    }
+{
+    let _ = direct
+    let com = tiledock.platform.icons.ComGuard.init_sta()
+    defer com.uninit()
+    defer tiledock.platform.desktop_icons.emergency_restore_listview_rgn()
+
+    let _ = tiledock.platform.desktop_icons.set_per_monitor_dpi_awareness()
+    let (cfg, _warn) = tiledock.core.load_or_create_config_safe()
+    let monitors: Vec<tiledock.core.MonitorInfo> = [tiledock.core.MonitorInfo.fallback_primary()]
+    let backup_path = try {
+        tiledock.core.icon_backup_path()?
+    } catch {
+        err => {
+            log_app_error("session_init", err)
+            "icon_positions_backup.json"
+        }
+    }
+    let icon_manager = tiledock.platform.desktop_icons.DesktopIconManager.new(backup_path)
+    let app = TileDockApp.new(move cfg, move monitors, 0u64, true)
+    let host_win: Option<tiledock.platform.window.LayeredWindow> = try {
+        .Some(tiledock.platform.window.LayeredWindow.create_hidden_owner(0)?)
+    } catch {
+        err => {
+            log_platform_error("create_host_window", err)
+            .None
+        }
+    }
+    let host_hwnd = match host_win {
+        .Some(w) => w.hwnd_raw(),
+        .None => 0u64,
+    }
+    if host_hwnd != 0u64 {
+        let _ = tiledock.platform.window.register_session_notification(host_hwnd)
+    }
+    let tray: Option<tiledock.platform.tray.TrayIcon> = if host_hwnd != 0u64 {
+        try {
+            .Some(tiledock.platform.tray.TrayIcon.create(host_hwnd, tiledock.platform.win32.WM_APP_TRAY_ICON)?)
+        } catch {
+            err => {
+                log_platform_error("create_tray", err)
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let dock_windows: Vec<tiledock.platform.window.LayeredWindow> = []
+    let desktop_owner = tiledock.platform.desktop_icons.find_desktop_host_hwnd()
+    for _ in 0u64..app.config.bars.len() {
+        let created: Option<tiledock.platform.window.LayeredWindow> = try {
+            let w = tiledock.platform.window.LayeredWindow.create_dock(0)?
+            tiledock.platform.window.disable_dwm_transitions(w.hwnd_raw())
+            w.attach_to_desktop_owner(desktop_owner)
+            .Some(w)
+        } catch {
+            err => {
+                log_platform_error("create_dock", err)
+                .None
+            }
+        }
+        if created is .Some(w) {
+            dock_windows.push(w)
+        }
+    }
+    let panel_window: Option<tiledock.platform.window.LayeredWindow> = try {
+        let w = tiledock.platform.window.LayeredWindow.create_panel(0)?
+        tiledock.platform.window.disable_dwm_transitions(w.hwnd_raw())
+        .Some(w)
+    } catch {
+        err => {
+            log_platform_error("create_panel", err)
+            .None
+        }
+    }
+    let preview_window: Option<tiledock.platform.window.LayeredWindow> = try {
+        let w = tiledock.platform.window.LayeredWindow.create_preview(0)?
+        tiledock.platform.window.disable_dwm_transitions(w.hwnd_raw())
+        .Some(w)
+    } catch {
+        err => {
+            log_platform_error("create_preview", err)
+            .None
+        }
+    }
+
+    let host = Win32Host {
+        app: move app,
+        icon_manager: move icon_manager,
+        tray,
+        dock_windows: move dock_windows,
+        panel_window,
+        preview_window,
+        host_window: host_win,
+        taskbar_created_msg: tiledock.platform.window.register_taskbar_created_msg(),
+    }
+
+    let _ = execute_host_commands(mut host, [HostCommand.RepaintAllDocks, HostCommand.SyncDesktopIconMask])
+
+    let msg = tiledock.platform.win32.Msg {
+        hwnd: 0u64,
+        message: 0u32,
+        w_param: 0u64,
+        l_param: 0,
+        time: 0u32,
+        pt: tiledock.platform.win32.Point { x: 0, y: 0 },
+        l_private: 0u32,
+    }
+    while tiledock.platform.win32.User32.get_message_w(mut msg, 0u64, 0u32, 0u32) > 0 {
+        let _ = tiledock.platform.win32.User32.translate_message(msg)
+        let _ = dispatch_win32_message(mut host, msg.hwnd, msg.message, msg.w_param, msg.l_param)
+        let _ = tiledock.platform.win32.User32.dispatch_message_w(msg)
+    }
+
+    let _ = execute_host_commands(mut host, [HostCommand.RestoreDesktopIcons])
+    host.app.media.stop_all()
+    if host.tray is .Some(t_copy) {
+        let t = t_copy
+        t.destroy()
+        host.tray = .Some(t)
+    }
+    if host.host_window is .Some(hw_copy) {
+        let hw = hw_copy
+        tiledock.platform.window.unregister_session_notification(hw.hwnd_raw())
+        hw.destroy()
+        host.host_window = .Some(hw)
+    }
+    if host.panel_window is .Some(pw_copy) {
+        let pw = pw_copy
+        pw.destroy()
+        host.panel_window = .Some(pw)
+    }
+    if host.preview_window is .Some(pvw_copy) {
+        let pvw = pvw_copy
+        pvw.destroy()
+        host.preview_window = .Some(pvw)
+    }
+    for i in 0u64..host.dock_windows.len() {
+        let w = host.dock_windows[i]
+        w.destroy()
+    }
+    0u8
+}

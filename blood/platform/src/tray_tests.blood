@@ -15,47 +15,6 @@ test "programmatic tray icon has opaque interior and transparent corners" {
     assert pixels[3u64] == 0u8
 }
 
-test "tray menu lists monitors and decodes all commands" {
-    let monitors = [
-        tiledock.platform.MonitorInfo {
-            name: r#"\\.\DISPLAY1"#,
-            bounds: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
-            work_area: tiledock.platform.ScreenRect.new(0, 0, 1920, 1032),
-            dpi: 96u32,
-            is_primary: true,
-        },
-        tiledock.platform.MonitorInfo {
-            name: r#"\\.\DISPLAY2"#,
-            bounds: tiledock.platform.ScreenRect.new(1920, 0, 3840, 1080),
-            work_area: tiledock.platform.ScreenRect.new(1920, 0, 3840, 1080),
-            dpi: 96u32,
-            is_primary: false,
-        },
-    ]
-    let entries = build_tray_menu_entries(monitors, true, false, true)
-    assert entries.len() == 12u64
-    match entries[0u64] {
-        .Submenu { label, enabled, items } => {
-            assert label == "Add Bar on Monitor"
-            assert enabled
-            assert items.len() == 2u64
-        }
-        _ => assert false,
-    }
-    assert decode_tray_command(CMD_ADD_BAR_MON_BASE + 1u32, monitors)
-        == .Some(.AddBarOnMonitor(r#"\\.\DISPLAY2"#))
-    assert decode_tray_command(CMD_ADD_BAR_MON_BASE + 9u32, monitors) == .None
-    assert decode_tray_command(CMD_TOGGLE_HIDE_ICONS, monitors)
-        == .Some(.ToggleHideCategorizedIcons)
-    assert decode_tray_command(CMD_TOGGLE_EDIT_MODE, monitors) == .Some(.ToggleEditMode)
-    assert decode_tray_command(CMD_RELOAD_CONFIG, monitors) == .Some(.ReloadConfig)
-    assert decode_tray_command(CMD_OPEN_CONFIG, monitors) == .Some(.OpenConfig)
-    assert decode_tray_command(CMD_OPEN_CONFIG_FOLDER, monitors) == .Some(.OpenConfigFolder)
-    assert decode_tray_command(CMD_TOGGLE_AUTOSTART, monitors) == .Some(.ToggleAutostart)
-    assert decode_tray_command(CMD_EXIT, monitors) == .Some(.Exit)
-    assert decode_tray_command(99999u32, monitors) == .None
-}
-
 test "notify icon data builder sets cb size flags and utf16 tooltip" {
     let nid = build_notify_icon_data(0x1234u64, tiledock.platform.win32.WM_APP_TRAY_ICON, 0x5678u64, "TileDock")
     assert nid.cb_size == 976u32

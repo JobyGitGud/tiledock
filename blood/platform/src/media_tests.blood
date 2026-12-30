@@ -113,10 +113,9 @@ test "media engine dispatch audio gating and wavehdr safety invariants" {
     assert engine.viewer.audio_active
 
     let gen = engine.viewer.generation
-    let frame = tiledock.platform.MediaFrame {
-        image: tiledock.platform.RgbaImage.empty(16u32, 16u32),
-        source_width: 640u32,
-        source_height: 360u32,
+    let frame = tiledock.core.MediaFrame {
+        image: tiledock.core.RgbaImage.empty(16u32, 16u32),
+        source_dims: (640u32, 360u32),
         is_video: true,
         is_animated: true,
         muted: false,
@@ -152,15 +151,4 @@ test "media engine dispatch audio gating and wavehdr safety invariants" {
     assert aargs.len() == 14u64
     let cands = ffmpeg_candidate_paths(.Some(r#"C:\Users\demo\AppData\Local"#))
     assert cands.len() == 5u64
-}
-
-test "cli parser handles restore icons guardian worker and snapshot modes" {
-    let empty: Vec<str> = Vec.new<str>()
-    assert tiledock.platform.parse_cli_args(empty) == .Run
-    assert tiledock.platform.parse_cli_args(["--worker"]) == .RunWorker
-    assert tiledock.platform.parse_cli_args(["--no-watchdog"]) == .RunDirect
-    assert tiledock.platform.parse_cli_args(["--restore-icons"]) == .RestoreIcons
-    assert tiledock.platform.parse_cli_args(["--snapshot", "out"]) == .Snapshot { out_dir: "out" }
-    assert tiledock.platform.parse_cli_args(["--snapshot-demo", "demo"])
-        == .SnapshotDemo { out_dir: "demo" }
 }

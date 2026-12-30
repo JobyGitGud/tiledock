@@ -16,6 +16,16 @@ pub fn Color.to_array(c: Color) -> [u8; 4] {
     [c.r, c.g, c.b, c.a]
 }
 
+pub fn Color.with_alpha(c: Color, a: u8) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn Color.scale_alpha(c: Color, opacity: f32) -> Color {
+    let op = sanitize_opacity(opacity)
+    let na = clamp_f32(round_f32(c.a.to_f32() * op), 0.0f32, 255.0f32).to_u8()
+    Color { r: c.r, g: c.g, b: c.b, a: na }
+}
+
 pub const DOCK_TOP_SHEEN: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 20u8 }
 pub const PANEL_TOP_SHEEN: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 16u8 }
 pub const PANEL_DIVIDER: Color = Color { r: 255u8, g: 255u8, b: 255u8, a: 24u8 }
@@ -88,8 +98,16 @@ pub struct PositionedGlyph {
     pub bitmap: Vec<u8>,
 }
 
+@derive(Eq, Show)
+pub struct RasterizedLine {
+    pub width: f32,
+    pub height: f32,
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
 @derive(Copy, Eq, Show)
 pub struct Theme {
+    pub has_font: bool,
     pub dock_bg: Color,
     pub dock_border: Color,
     pub tile_bg: Color,
@@ -153,6 +171,7 @@ priv fn join_words(words: Vec<str>, from_idx: u64) -> str {
 
 pub fn Theme.default_dark() -> Theme {
     Theme {
+        has_font: true,
         dock_bg: Color.rgba(20u8, 22u8, 29u8, 204u8),
         dock_border: Color.rgba(255u8, 255u8, 255u8, 36u8),
         tile_bg: Color.rgba(255u8, 255u8, 255u8, 20u8),
@@ -169,23 +188,41 @@ pub fn Theme.default_dark() -> Theme {
 }
 
 pub fn Theme.without_fonts() -> Theme {
-    Theme.default_dark()
+    let base = Theme.default_dark()
+    Theme { has_font: false, ..base }
 }
 
-pub fn Theme.line_height(_theme: Theme, size_px: f32, _semibold: bool) -> f32 {
-    sanitize_font_size(size_px) * 1.28f32
+pub fn Theme.line_height(theme: Theme, size_px: f32, semibold: bool) -> f32 {
+    let eff = sanitize_font_size(size_px)
+    if theme.has_font {
+        if semibold { eff * 1.24f32 } else { eff * 1.22f32 }
+    } else {
+        eff * 1.28f32
+    }
 }
 
-pub fn Theme.ascent(_theme: Theme, size_px: f32, _semibold: bool) -> f32 {
-    sanitize_font_size(size_px) * 0.82f32
+pub fn Theme.ascent(theme: Theme, size_px: f32, semibold: bool) -> f32 {
+    let eff = sanitize_font_size(size_px)
+    if theme.has_font {
+        if semibold { eff * 0.84f32 } else { eff * 0.82f32 }
+    } else {
+        eff * 0.82f32
+    }
 }
 
-pub fn Theme.measure_text(_theme: Theme, text: str, size_px: f32, _semibold: bool) -> f32 {
+pub fn Theme.measure_text(theme: Theme, text: str, size_px: f32, semibold: bool) -> f32 {
     if text.is_empty() {
         return 0.0f32
     }
     let eff = sanitize_font_size(size_px)
-    count_chars(text).to_f32() * eff * 0.56f32
+    if !theme.has_font {
+        return count_chars(text).to_f32() * eff * 0.56f32
+    }
+    let width = 0.0f32
+    for cp in text.chars() {
+        width = width + eff * glyph_advance_ratio(cp, semibold)
+    }
+    std.f32.max(width, 0.0f32)
 }
 
 pub fn Theme.truncate_single_line(
@@ -318,12 +355,37 @@ pub fn Theme.rasterize_line(
     text: str,
     size_px: f32,
     semibold: bool,
-) -> (f32, f32, Vec<PositionedGlyph>) {
+) -> RasterizedLine {
     let eff = sanitize_font_size(size_px)
     let line_h = theme.line_height(eff, semibold)
     if text.is_empty() {
-        return (0.0f32, line_h, [])
+        return RasterizedLine { width: 0.0f32, height: line_h, glyphs: [] }
     }
-    let w = theme.measure_text(text, eff, semibold)
-    (w, line_h, [])
+    if !theme.has_font {
+        let w = theme.measure_text(text, eff, semibold)
+        return RasterizedLine { width: w, height: line_h, glyphs: [] }
+    }
+    let baseline = theme.ascent(eff, semibold)
+    let cursor_x = 0.0f32
+    let glyphs: Vec<PositionedGlyph> = []
+    for cp in text.chars() {
+        let r = rasterize_glyph_bitmap(cp, eff, semibold)
+        if r.width > 0u64 && r.height > 0u64 {
+            let gx = round_i32(cursor_x)
+            let gy = round_i32(baseline - r.height.to_f32())
+            glyphs.push(PositionedGlyph {
+                x: gx,
+                y: gy,
+                width: r.width,
+                height: r.height,
+                bitmap: r.bitmap,
+            })
+        }
+        cursor_x = cursor_x + r.advance
+    }
+    RasterizedLine {
+        width: std.f32.max(cursor_x, 0.0f32),
+        height: line_h,
+        glyphs,
+    }
 }
