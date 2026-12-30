@@ -1,0 +1,495 @@
+namespace tiledock.platform
+
+@derive(Copy, Eq, Show)
+pub enum PlatformErrorKind {
+    Win32,
+    Launch,
+    Media,
+    Io,
+    Malformed,
+}
+
+@derive(Eq, Show)
+pub struct PlatformError {
+    pub kind: PlatformErrorKind,
+    pub message: str,
+}
+
+pub fn PlatformError.win32(message: str) -> PlatformError {
+    PlatformError { kind: .Win32, message: message.clone() }
+}
+
+pub fn PlatformError.launch(message: str) -> PlatformError {
+    PlatformError { kind: .Launch, message: message.clone() }
+}
+
+pub fn PlatformError.media(message: str) -> PlatformError {
+    PlatformError { kind: .Media, message: message.clone() }
+}
+
+pub fn PlatformError.io(message: str) -> PlatformError {
+    PlatformError { kind: .Io, message: message.clone() }
+}
+
+pub fn PlatformError.malformed(message: str) -> PlatformError {
+    PlatformError { kind: .Malformed, message: message.clone() }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ItemKind {
+    App,
+    Folder,
+    Image,
+    Video,
+    Url,
+    File,
+    ShellSpecial,
+}
+
+pub fn ItemKind.is_image(k: ItemKind) -> bool {
+    k is .Image
+}
+
+pub fn ItemKind.is_video(k: ItemKind) -> bool {
+    k is .Video
+}
+
+pub fn ItemKind.is_media(k: ItemKind) -> bool {
+    k is .Image | .Video
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+pub fn ScreenRect.new(left: i32, top: i32, right: i32, bottom: i32) -> ScreenRect {
+    ScreenRect { left, top, right, bottom }
+}
+
+pub fn ScreenRect.width(r: ScreenRect) -> i32 {
+    let w = r.right - r.left
+    if w > 0 { w } else { 0 }
+}
+
+pub fn ScreenRect.height(r: ScreenRect) -> i32 {
+    let h = r.bottom - r.top
+    if h > 0 { h } else { 0 }
+}
+
+pub fn ScreenRect.is_empty(r: ScreenRect) -> bool {
+    r.width() == 0 || r.height() == 0
+}
+
+pub fn ScreenRect.contains(r: ScreenRect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn ScreenRect.intersects(a: ScreenRect, b: ScreenRect) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+pub fn ScreenRect.clamp_to(r: ScreenRect, bounds: ScreenRect) -> ScreenRect {
+    let left = std.num.max(r.left, bounds.left)
+    let top = std.num.max(r.top, bounds.top)
+    let right = std.num.min(r.right, bounds.right)
+    let bottom = std.num.min(r.bottom, bounds.bottom)
+    if right <= left || bottom <= top {
+        ScreenRect.new(0, 0, 0, 0)
+    } else {
+        ScreenRect.new(left, top, right, bottom)
+    }
+}
+
+@derive(Eq, Show)
+pub struct MonitorInfo {
+    pub name: str,
+    pub bounds: ScreenRect,
+    pub work_area: ScreenRect,
+    pub dpi: u32,
+    pub is_primary: bool,
+}
+
+pub fn MonitorInfo.dpi_scale(m: MonitorInfo) -> f64 {
+    let eff = if m.dpi < 96u32 { 96u32 } else { m.dpi }
+    eff.to_f64() / 96.0
+}
+
+pub fn MonitorInfo.fallback_primary() -> MonitorInfo {
+    MonitorInfo {
+        name: r#"\\.\DISPLAY1"#,
+        bounds: ScreenRect.new(0, 0, 1920, 1080),
+        work_area: ScreenRect.new(0, 0, 1920, 1032),
+        dpi: 96u32,
+        is_primary: true,
+    }
+}
+
+pub fn MonitorInfo.short_name(m: MonitorInfo) -> str {
+    strip_device_prefix(m.name)
+}
+
+pub fn strip_device_prefix(name: str) -> str {
+    let prefix = r#"\\.\"#
+    if name.starts_with(prefix) {
+        name[prefix.len()..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub fn RgbaImage.empty(width: u32, height: u32) -> RgbaImage {
+    let byte_len = width.to_u64() * height.to_u64() * 4u64
+    RgbaImage {
+        width,
+        height,
+        pixels: Vec.filled<u8>(byte_len, 0u8),
+    }
+}
+
+@derive(Eq, Show)
+pub struct BgraSurface {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub fn BgraSurface.empty(width: u32, height: u32) -> BgraSurface {
+    let byte_len = width.to_u64() * height.to_u64() * 4u64
+    BgraSurface {
+        width,
+        height,
+        pixels: Vec.filled<u8>(byte_len, 0u8),
+    }
+}
+
+pub fn BgraSurface.expected_bytes(s: BgraSurface) -> Option<u64> {
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    if w > 32768u64 || h > 32768u64 {
+        return .None
+    }
+    .Some(w * h * 4u64)
+}
+
+pub fn BgraSurface.to_straight_rgba(s: BgraSurface) -> Vec<u8> {
+    let len = s.pixels.len()
+    let out = Vec.filled<u8>(len, 0u8)
+    let i: u64 = 0u64
+    while i + 4u64 <= len {
+        let b = s.pixels[i]
+        let g = s.pixels[i + 1u64]
+        let r = s.pixels[i + 2u64]
+        let a = s.pixels[i + 3u64]
+        if a == 0u8 {
+            out[i] = 0u8
+            out[i + 1u64] = 0u8
+            out[i + 2u64] = 0u8
+            out[i + 3u64] = 0u8
+        } else if a == 255u8 {
+            out[i] = r
+            out[i + 1u64] = g
+            out[i + 2u64] = b
+            out[i + 3u64] = 255u8
+        } else {
+            let af = a.to_f64() / 255.0
+            out[i] = clamp_u8_rounded(r.to_f64() / af)
+            out[i + 1u64] = clamp_u8_rounded(g.to_f64() / af)
+            out[i + 2u64] = clamp_u8_rounded(b.to_f64() / af)
+            out[i + 3u64] = a
+        }
+        i = i + 4u64
+    }
+    out
+}
+
+pub fn clamp_u8_rounded(v: f64) -> u8 {
+    let clamped = std.num.clamp(v, 0.0, 255.0)
+    (clamped + 0.5).to_u8()
+}
+
+@derive(Eq, Show)
+pub struct TileItem {
+    pub id: str,
+    pub label: str,
+    pub path: str,
+    pub kind: ItemKind,
+}
+
+@derive(Eq, Show)
+pub enum MenuEntry {
+    Action {
+        id: u32,
+        label: str,
+        checked: bool,
+        enabled: bool,
+        danger: bool,
+        shortcut: Option<str>,
+    },
+    Submenu {
+        label: str,
+        enabled: bool,
+        items: Vec<MenuEntry>,
+    },
+    Separator,
+}
+
+pub fn MenuEntry.action(id: u32, label: str) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked: false,
+        enabled: true,
+        danger: false,
+        shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.checked(id: u32, label: str, checked: bool) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked,
+        enabled: true,
+        danger: false,
+        shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.danger(id: u32, label: str, enabled: bool) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked: false,
+        enabled,
+        danger: true,
+        shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.submenu(label: str, move items: Vec<MenuEntry>, enabled: bool) -> MenuEntry {
+    MenuEntry.Submenu {
+        label: label.clone(),
+        enabled,
+        items,
+    }
+}
+
+pub fn MenuEntry.separator() -> MenuEntry {
+    MenuEntry.Separator
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DesktopIconPos {
+    pub name: str,
+    pub lv_x: i32,
+    pub lv_y: i32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DesktopIconBackup {
+    pub virtual_origin_x: i32,
+    pub virtual_origin_y: i32,
+    pub main_monitor: ScreenRect,
+    pub stashed: bool,
+    pub had_snap_to_grid: bool = false,
+    pub icons: Vec<DesktopIconPos>,
+}
+
+@derive(Eq, Show)
+pub struct MediaFrame {
+    pub image: RgbaImage,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub is_video: bool,
+    pub is_animated: bool,
+    pub muted: bool,
+    pub paused: bool,
+    pub ffmpeg_available: bool,
+}
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Run,
+    RunWorker,
+    RunDirect,
+    Snapshot { out_dir: str },
+    SnapshotDemo { out_dir: str },
+    RestoreIcons,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavAction {
+    Back,
+    Forward,
+    Left,
+    Right,
+    Up,
+    Down,
+    Tab,
+    ShiftTab,
+    Enter,
+    Space,
+    Backspace,
+    Escape,
+    ToggleMute,
+}
+
+pub fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? s.clone()
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn path_extension_lower(path: str) -> Option<str> {
+    let len = path.len()
+    if len == 0u64 {
+        return .None
+    }
+    let i = len
+    while i > 0u64 {
+        i = i - 1u64
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            return .None
+        }
+        if b == 46u8 {
+            if i + 1u64 >= len {
+                return .None
+            }
+            let ext = path[(i + 1u64)..len].clone()
+            return .Some(ascii_to_lower(ext))
+        }
+    }
+    .None
+}
+
+pub fn is_gif_path(path: str) -> bool {
+    match path_extension_lower(path) {
+        .Some(ext) => ext == "gif",
+        .None => false,
+    }
+}
+
+pub fn contains_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn utf8_to_utf16_nul(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1u64)
+    for cp in s.chars() {
+        if cp == 0u32 {
+            continue
+        }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn utf8_to_utf16_nul_checked(s: str, field: str) -> Vec<u16> fails { PlatformError } {
+    if contains_nul(s) {
+        fail PlatformError.launch("Invalid NUL byte in ${field}")
+    }
+    utf8_to_utf16_nul(s)
+}
+
+pub fn utf16_to_utf8(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u == 0u16 {
+            break
+        }
+        let cp: u32 = if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len() {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                i = i + 1u64
+                0x10000u32 + (((u.to_u32() - 0xD800u32) << 10u32) | (lo.to_u32() - 0xDC00u32))
+            } else {
+                0xFFFDu32
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            0xFFFDu32
+        } else {
+            u.to_u32()
+        }
+        push_utf8_codepoint(mut out, cp)
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}

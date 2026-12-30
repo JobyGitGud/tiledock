@@ -1,0 +1,60 @@
+namespace tiledock.platform
+
+pub fn version() -> str {
+    "0.3.0"
+}
+
+pub fn parse_cli_args(args: [str]) -> CliCommand {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--worker" {
+            return .RunWorker
+        } else if arg == "--no-watchdog" {
+            return .RunDirect
+        } else if arg == "--restore-icons" {
+            return .RestoreIcons
+        } else if arg == "--snapshot" {
+            let dir = if i + 1u64 < args.len() {
+                args[i + 1u64].clone()
+            } else {
+                "snapshots"
+            }
+            return .Snapshot { out_dir: dir }
+        } else if arg == "--snapshot-demo" {
+            let dir = if i + 1u64 < args.len() {
+                args[i + 1u64].clone()
+            } else {
+                "snapshots-demo"
+            }
+            return .SnapshotDemo { out_dir: dir }
+        }
+        i = i + 1u64
+    }
+    .Run
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        tiledock.platform.win32.Dwmapi,
+        tiledock.platform.win32.Shcore,
+        tiledock.platform.win32.Shell32,
+        tiledock.platform.win32.Ole32,
+        tiledock.platform.win32.Kernel32,
+        tiledock.platform.win32.Wtsapi32,
+        tiledock.platform.win32.Winmm,
+    } {
+        let args = std.os.args()
+        match parse_cli_args(args) {
+            .RestoreIcons => {
+                let _ = tiledock.platform.desktop_icons.set_per_monitor_dpi_awareness()
+                tiledock.platform.desktop_icons.emergency_restore_listview_rgn()
+                0u8
+            }
+            _ => 0u8,
+        }
+    }
+}

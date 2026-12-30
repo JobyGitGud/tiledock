@@ -1,0 +1,166 @@
+namespace tiledock.platform.media
+
+priv fn synthetic_png(payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x89u8)
+    out.push_byte(0x50u8)
+    out.push_byte(0x4Eu8)
+    out.push_byte(0x47u8)
+    out.push_byte(0x0Du8)
+    out.push_byte(0x0Au8)
+    out.push_byte(0x1Au8)
+    out.push_byte(0x0Au8)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_str("IDAT")
+    out.push_bytes(payload)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    out.push_str("IEND")
+    out.push_u32_be(0xAE426082u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "png stream splitter extracts concatenated chunked frames and ignores inner iend" {
+    let f1 = synthetic_png([1u8, 2u8, 3u8, 4u8])
+    let f2 = synthetic_png([0x49u8, 0x45u8, 0x4Eu8, 0x44u8, 0xAEu8, 0x42u8, 0x60u8, 0x82u8])
+    let f3 = synthetic_png([9u8, 8u8])
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_str("junk")
+    stream.push_bytes(f1)
+    stream.push_bytes(f2)
+    stream.push_bytes(f3)
+    let raw = std.bytes.Bytes.into_vec(move stream)
+
+    let splitter = PngStreamSplitter.new()
+    let extracted = Vec.new<Vec<u8>>()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let end = std.num.min(pos + 7u64, raw.len())
+        splitter.push(raw.view_of()[pos..end])
+        while true {
+            match splitter.next_frame() {
+                .Some(frame) => extracted.push(move frame),
+                .None => break,
+            }
+        }
+        pos = end
+    }
+    assert extracted.len() == 3u64
+    assert extracted[0u64] == f1
+    assert extracted[1u64] == f2
+    assert extracted[2u64] == f3
+    assert splitter.buffered_len() == 0u64
+}
+
+test "png stream splitter caps malformed stream and recovers" {
+    let splitter = PngStreamSplitter.with_max_bytes(128u64)
+    let garbage = Vec.filled<u8>(100u64, 0xAAu8)
+    splitter.push(garbage)
+    splitter.push(garbage)
+    assert splitter.buffered_len() <= 128u64
+
+    let valid = synthetic_png([42u8, 43u8])
+    splitter.push(valid)
+    let got = splitter.next_frame()
+    assert got == .Some(valid)
+}
+
+test "aspect fit gif delay clamping and decode safety limits" {
+    assert aspect_fit_dims(1920u32, 1080u32, 640u32, 640u32) == (640u32, 360u32)
+    assert aspect_fit_dims(1080u32, 1920u32, 640u32, 480u32) == (270u32, 480u32)
+    assert aspect_fit_dims(200u32, 100u32, 640u32, 480u32) == (200u32, 100u32)
+    assert aspect_fit_dims(0u32, 100u32, 640u32, 480u32) == (1u32, 1u32)
+
+    assert clamp_gif_delay_ms(10u32, 1u32) == 80u64
+    assert clamp_gif_delay_ms(120u32, 1u32) == 120u64
+    assert clamp_gif_delay_ms(9000u32, 1u32) == 5000u64
+
+    assert validate_static_image_limits(4096u64, 1920u32, 1080u32)
+    assert !validate_static_image_limits(MAX_STATIC_IMAGE_FILE_BYTES + 1u64, 64u32, 64u32)
+    assert !validate_static_image_limits(1024u64, 20000u32, 20000u32)
+    assert validate_gif_limits(1024u64, 320u32, 240u32, 120u64, 1000000u64)
+    assert !validate_gif_limits(1024u64, 320u32, 240u32, 300u64, 1000000u64)
+    assert !validate_gif_limits(1024u64, 320u32, 240u32, 10u64, MAX_GIF_ANIMATION_MEMORY_BYTES + 1u64)
+}
+
+test "media engine dispatch audio gating and wavehdr safety invariants" {
+    let engine = MediaEngine.new(0x1000u64, true)
+    let p_img = engine.start_preview(r#"C:\Pics\photo.png"#, .Image, 420u32, true)
+    assert p_img.slot_id == MEDIA_SLOT_PREVIEW
+    assert p_img.mode == .StaticImage
+    assert !p_img.start_audio
+    assert !engine.preview.audio_active
+
+    let p_gif = engine.start_preview(r#"C:\Pics\wave.GIF"#, .Image, 420u32, false)
+    assert p_gif.mode == .AnimatedGif
+    assert !p_gif.start_audio
+
+    let p_vid_muted = engine.start_preview(r#"C:\Videos\clip.mp4"#, .Video, 420u32, true)
+    assert p_vid_muted.mode == .VideoStream
+    assert !p_vid_muted.start_audio
+    assert !engine.preview.audio_active
+
+    engine.set_preview_muted(false)
+    assert engine.preview.audio_active
+    engine.set_preview_muted(true)
+    assert !engine.preview.audio_active
+
+    let v_vid = engine.start_viewer(r#"C:\Videos\clip.mp4"#, .Video, 960u32, 720u32, false)
+    assert v_vid.slot_id == MEDIA_SLOT_VIEWER
+    assert v_vid.mode == .VideoStream
+    assert v_vid.start_audio
+    assert engine.viewer.audio_active
+
+    let gen = engine.viewer.generation
+    let frame = tiledock.platform.MediaFrame {
+        image: tiledock.platform.RgbaImage.empty(16u32, 16u32),
+        source_width: 640u32,
+        source_height: 360u32,
+        is_video: true,
+        is_animated: true,
+        muted: false,
+        paused: false,
+        ffmpeg_available: true,
+    }
+    assert engine.viewer.publish(gen, move frame)
+    assert engine.viewer.frame.is_some()
+
+    engine.set_viewer_paused(true)
+    assert !engine.viewer.audio_active
+    engine.set_viewer_paused(false)
+    assert engine.viewer.audio_active
+
+    engine.stop_all()
+    assert engine.preview.frame.is_none()
+    assert engine.viewer.frame.is_none()
+    assert !engine.viewer.audio_active
+
+    let no_ffmpeg = MediaEngine.new(0x1000u64, false)
+    let fallback = no_ffmpeg.start_viewer(r#"C:\Videos\clip.mp4"#, .Video, 640u32, 480u32, false)
+    assert fallback.mode == .ShellVideoThumbnailFallback
+    assert !fallback.start_audio
+
+    assert !is_wavehdr_safe_to_free(tiledock.platform.win32.WHDR_INQUEUE, 0u32)
+    assert !is_wavehdr_safe_to_free(tiledock.platform.win32.WHDR_PREPARED, 33u32)
+    assert is_wavehdr_safe_to_free(tiledock.platform.win32.WHDR_PREPARED, 0u32)
+    assert is_wavehdr_safe_to_free(tiledock.platform.win32.WHDR_DONE, 0u32)
+
+    let vargs = ffmpeg_video_args(r#"C:\clip.mp4"#, 640u32, 480u32)
+    assert vargs.len() == 14u64
+    let aargs = ffmpeg_audio_args(r#"C:\clip.mp4"#)
+    assert aargs.len() == 14u64
+    let cands = ffmpeg_candidate_paths(.Some(r#"C:\Users\demo\AppData\Local"#))
+    assert cands.len() == 5u64
+}
+
+test "cli parser handles restore icons guardian worker and snapshot modes" {
+    let empty: Vec<str> = Vec.new<str>()
+    assert tiledock.platform.parse_cli_args(empty) == .Run
+    assert tiledock.platform.parse_cli_args(["--worker"]) == .RunWorker
+    assert tiledock.platform.parse_cli_args(["--no-watchdog"]) == .RunDirect
+    assert tiledock.platform.parse_cli_args(["--restore-icons"]) == .RestoreIcons
+    assert tiledock.platform.parse_cli_args(["--snapshot", "out"]) == .Snapshot { out_dir: "out" }
+    assert tiledock.platform.parse_cli_args(["--snapshot-demo", "demo"])
+        == .SnapshotDemo { out_dir: "demo" }
+}

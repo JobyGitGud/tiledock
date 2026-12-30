@@ -1,0 +1,357 @@
+namespace tiledock.platform.desktop_icons
+
+priv fn three_monitor_setup() -> (tiledock.platform.MonitorInfo, Vec<tiledock.platform.MonitorInfo>) {
+    let far_left = tiledock.platform.MonitorInfo {
+        name: r#"\\.\DISPLAY3"#,
+        bounds: tiledock.platform.ScreenRect.new(-1920, 0, 0, 1080),
+        work_area: tiledock.platform.ScreenRect.new(-1920, 0, -92, 1080),
+        dpi: 96u32,
+        is_primary: false,
+    }
+    let primary = tiledock.platform.MonitorInfo {
+        name: r#"\\.\DISPLAY1"#,
+        bounds: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
+        work_area: tiledock.platform.ScreenRect.new(0, 0, 1920, 1032),
+        dpi: 96u32,
+        is_primary: true,
+    }
+    let right = tiledock.platform.MonitorInfo {
+        name: r#"\\.\DISPLAY2"#,
+        bounds: tiledock.platform.ScreenRect.new(1920, 0, 3840, 1080),
+        work_area: tiledock.platform.ScreenRect.new(1920, 0, 3840, 1080),
+        dpi: 144u32,
+        is_primary: false,
+    }
+    let all = Vec.new<tiledock.platform.MonitorInfo>()
+    all.push(move far_left)
+    all.push(primary.clone())
+    all.push(move right)
+    (primary, all)
+}
+
+priv fn make_icon(
+    index: u64,
+    name: str,
+    lv_x: i32,
+    lv_y: i32,
+    screen_x: i32,
+    screen_y: i32,
+) -> EnumeratedDesktopIcon {
+    EnumeratedDesktopIcon {
+        index,
+        name: name.clone(),
+        lv_x,
+        lv_y,
+        screen_x,
+        screen_y,
+        item_rect: .Some(tiledock.platform.ScreenRect.new(
+            screen_x,
+            screen_y,
+            screen_x + 76,
+            screen_y + 92,
+        )),
+    }
+}
+
+test "stash y is strictly above every connected monitor" {
+    let (_, horiz_mons) = three_monitor_setup()
+    assert compute_stash_y_lv(horiz_mons, -1920, 0) == -2000
+
+    let stacked = [
+        tiledock.platform.MonitorInfo {
+            name: r#"\\.\DISPLAY_TOP"#,
+            bounds: tiledock.platform.ScreenRect.new(0, -1440, 2560, 0),
+            work_area: tiledock.platform.ScreenRect.new(0, -1440, 2560, 0),
+            dpi: 96u32,
+            is_primary: false,
+        },
+        tiledock.platform.MonitorInfo {
+            name: r#"\\.\DISPLAY1"#,
+            bounds: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
+            work_area: tiledock.platform.ScreenRect.new(0, 0, 1920, 1032),
+            dpi: 96u32,
+            is_primary: true,
+        },
+    ]
+    let stash_stacked = compute_stash_y_lv(stacked, 0, -1440)
+    assert stash_stacked == -2000
+    assert stash_stacked + (-1440) == -3440
+    assert compute_stash_y_lv(stacked, 0, 0) == -3440
+    let empty: Vec<tiledock.platform.MonitorInfo> = Vec.new<tiledock.platform.MonitorInfo>()
+    assert compute_stash_y_lv(empty, 0, 0) == -2000
+}
+
+test "backup json roundtrip and legacy had snap to grid default" {
+    let backup = tiledock.platform.DesktopIconBackup {
+        virtual_origin_x: -1920,
+        virtual_origin_y: 0,
+        main_monitor: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
+        stashed: true,
+        had_snap_to_grid: true,
+        icons: [
+            tiledock.platform.DesktopIconPos {
+                name: "Recycle Bin",
+                lv_x: 1920,
+                lv_y: 2,
+            },
+        ],
+    }
+    let encoded = encode_backup_json(backup)
+    let decoded = decode_backup_json(encoded)?
+    assert decoded == backup
+    assert decoded.had_snap_to_grid
+
+    let legacy_json = r#"{"virtual_origin_x":-1920,"virtual_origin_y":0,"main_monitor":{"left":0,"top":0,"right":1920,"bottom":1080},"stashed":true,"icons":[{"name":"Notes","lv_x":2000,"lv_y":100}]}"#
+    let legacy = decode_backup_json(legacy_json)?
+    assert !legacy.had_snap_to_grid
+    assert legacy.icons.len() == 1u64
+}
+
+test "primary monitor lvm getitemrect mask leaves secondary monitors untouched" {
+    let (primary, _) = three_monitor_setup()
+    let icons = [
+        make_icon(0u64, "Code Editor", 520, 120, -1400, 120),
+        make_icon(1u64, "Code Editor", 1960, 40, 40, 40),
+        make_icon(2u64, "Recycle Bin", 1960, 140, 40, 140),
+        make_icon(3u64, "PowerShell", 2160, 40, 240, 40),
+        make_icon(4u64, "Code Editor", 3900, 40, 1980, 40),
+    ]
+    let cats = Set.new<str>()
+    let _ = cats.insert("code editor")
+    let _ = cats.insert("shell:recyclebinfolder")
+    let lv_window = tiledock.platform.ScreenRect.new(-1920, 0, 3840, 1080)
+
+    let plan = plan_icon_mask_rects(icons, [primary], cats, lv_window)
+    assert plan.cutout_rects.len() == 2u64
+    assert plan.masked_names == ["Code Editor", "Recycle Bin"]
+    assert plan.cutout_rects[0u64] == tiledock.platform.ScreenRect.new(40, 40, 116, 132)
+    assert plan.cutout_rects[1u64] == tiledock.platform.ScreenRect.new(40, 140, 116, 232)
+    assert plan.uncategorized_visible_count == 1u64
+    assert plan.non_target_monitor_count == 2u64
+}
+
+test "incremental offscreen park sync preserves originals across add remove and explorer snap" {
+    let (primary, all_mons) = three_monitor_setup()
+    let stash_y = compute_stash_y_lv(all_mons, -1920, 0)
+    assert stash_y == -2000
+
+    let initial = [
+        make_icon(0u64, "Code Editor", 520, 120, -1400, 120),
+        make_icon(1u64, "Code Editor", 1960, 40, 40, 40),
+        make_icon(2u64, "Recycle Bin", 1960, 140, 40, 140),
+        make_icon(3u64, "PowerShell", 2160, 40, 240, 40),
+        make_icon(4u64, "Notes", 2160, 140, 240, 140),
+        make_icon(5u64, "Code Editor", 3900, 40, 1980, 40),
+    ]
+    let cat1 = Set.new<str>()
+    let _ = cat1.insert("code editor")
+    let _ = cat1.insert("recycle bin")
+
+    let plan1 = plan_offscreen_park_sync(initial, .None, [primary.clone()], cat1, -1920, 0, stash_y)
+    assert plan1.to_park.len() == 2u64
+    assert plan1.to_restore.len() == 0u64
+    assert plan1.already_parked_count == 0u64
+    assert plan1.uncategorized_visible_count == 2u64
+    assert plan1.non_target_monitor_count == 2u64
+    assert plan1.to_park[0u64].target_lv_y == -2000
+
+    let backup1 = tiledock.platform.DesktopIconBackup {
+        virtual_origin_x: -1920,
+        virtual_origin_y: 0,
+        main_monitor: primary.bounds,
+        stashed: true,
+        had_snap_to_grid: true,
+        icons: plan1.next_backup_icons.clone(),
+    }
+
+    let after_step1 = [
+        make_icon(0u64, "Code Editor", 520, 120, -1400, 120),
+        make_icon(1u64, "Code Editor", 1960, -2000, 40, -2000),
+        make_icon(2u64, "Recycle Bin", 1960, -2000, 40, -2000),
+        make_icon(3u64, "PowerShell", 2160, 40, 240, 40),
+        make_icon(4u64, "Notes", 2160, 140, 240, 140),
+        make_icon(5u64, "Code Editor", 3900, 40, 1980, 40),
+    ]
+    let cat2 = Set.new<str>()
+    let _ = cat2.insert("code editor")
+    let _ = cat2.insert("recycle bin")
+    let _ = cat2.insert("notes")
+
+    let plan2 = plan_offscreen_park_sync(
+        after_step1,
+        .Some(backup1.clone()),
+        [primary.clone()],
+        cat2,
+        -1920,
+        0,
+        stash_y,
+    )
+    assert plan2.already_parked_count == 2u64
+    assert plan2.to_park.len() == 1u64
+    assert plan2.to_park[0u64].index == 4u64
+    assert plan2.next_backup_icons.len() == 3u64
+    assert plan2.next_backup_icons[0u64].lv_y == 40
+    assert plan2.next_backup_icons[1u64].lv_y == 140
+    assert plan2.next_backup_icons[2u64].lv_y == 140
+
+    let backup2 = tiledock.platform.DesktopIconBackup {
+        icons: plan2.next_backup_icons.clone(),
+        ..backup1.clone()
+    }
+    let after_step2 = [
+        make_icon(0u64, "Code Editor", 520, 120, -1400, 120),
+        make_icon(1u64, "Code Editor", 1960, -2000, 40, -2000),
+        make_icon(2u64, "Recycle Bin", 1960, -2000, 40, -2000),
+        make_icon(3u64, "PowerShell", 2160, 40, 240, 40),
+        make_icon(4u64, "Notes", 2160, -2000, 240, -2000),
+        make_icon(5u64, "Code Editor", 3900, 40, 1980, 40),
+    ]
+    let cat3 = Set.new<str>()
+    let _ = cat3.insert("code editor")
+    let _ = cat3.insert("notes")
+
+    let plan3 = plan_offscreen_park_sync(
+        after_step2,
+        .Some(backup2.clone()),
+        [primary.clone()],
+        cat3,
+        -1920,
+        0,
+        stash_y,
+    )
+    assert plan3.already_parked_count == 2u64
+    assert plan3.to_park.len() == 0u64
+    assert plan3.to_restore == [RestoreMove { index: 2u64, lv_x: 1960, lv_y: 140 }]
+
+    let snapped = [
+        make_icon(0u64, "Code Editor", 520, 120, -1400, 120),
+        make_icon(1u64, "Code Editor", 1960, 2, 40, 2),
+        make_icon(4u64, "Notes", 2160, 98, 240, 98),
+        make_icon(5u64, "Code Editor", 3900, 40, 1980, 40),
+    ]
+    let backup3 = tiledock.platform.DesktopIconBackup {
+        icons: plan3.next_backup_icons.clone(),
+        ..backup2
+    }
+    let plan4 = plan_offscreen_park_sync(
+        snapped,
+        .Some(backup3),
+        [primary],
+        cat3,
+        -1920,
+        0,
+        stash_y,
+    )
+    assert plan4.to_park.len() == 2u64
+    assert plan4.next_backup_icons[0u64].lv_y == 40
+    assert plan4.next_backup_icons[1u64].lv_y == 140
+}
+
+test "duplicate names restore to exact slots and exclude secondary monitors" {
+    let (primary, all_mons) = three_monitor_setup()
+    let stash_y = compute_stash_y_lv(all_mons, -1920, 0)
+
+    let saved = [
+        tiledock.platform.DesktopIconPos { name: "Bambu Studio", lv_x: 2148, lv_y: 296 },
+        tiledock.platform.DesktopIconPos { name: "Bambu Studio", lv_x: 2224, lv_y: 394 },
+        tiledock.platform.DesktopIconPos { name: "SharedName.jpg", lv_x: 2220, lv_y: 196 },
+    ]
+    let current = [
+        make_icon(0u64, "SharedName.jpg", 1125, 980, -795, 980),
+        make_icon(1u64, "Bambu Studio", 4020, 100, 2100, 100),
+        make_icon(2u64, "SharedName.jpg", 2220, 196, 300, 196),
+        make_icon(10u64, "Bambu Studio", 2224, -2000, 304, -2000),
+        make_icon(11u64, "Bambu Studio", 2148, -2000, 228, -2000),
+    ]
+    let matches = match_parked_restore_candidates(saved, current, all_mons, stash_y)
+    assert matches == [
+        RestoreMove { index: 11u64, lv_x: 2148, lv_y: 296 },
+        RestoreMove { index: 10u64, lv_x: 2224, lv_y: 394 },
+    ]
+
+    let legacy_saved = [
+        tiledock.platform.DesktopIconPos { name: "Photo Editor", lv_x: 2520, lv_y: 98 },
+    ]
+    let legacy_current = [
+        make_icon(0u64, "Photo Editor", 1125, 980, -795, 980),
+        make_icon(1u64, "Photo Editor", 4020, 100, 2100, 100),
+        make_icon(2u64, "Photo Editor", 2520, 2280, 600, 2280),
+    ]
+    let legacy_matches = match_restore_candidates(legacy_saved, legacy_current, primary.bounds)
+    assert legacy_matches == [RestoreMove { index: 2u64, lv_x: 2520, lv_y: 98 }]
+}
+
+test "restore sequence moves all icons strictly before snap to grid" {
+    let matches = [
+        RestoreMove { index: 1u64, lv_x: 1960, lv_y: 40 },
+        RestoreMove { index: 2u64, lv_x: 1960, lv_y: 140 },
+    ]
+    let steps_with_snap = plan_restore_sequence(matches, true)
+    assert steps_with_snap.len() == 3u64
+    assert steps_with_snap[0u64] == .MoveIcon { index: 1u64, lv_x: 1960, lv_y: 40 }
+    assert steps_with_snap[1u64] == .MoveIcon { index: 2u64, lv_x: 1960, lv_y: 140 }
+    assert steps_with_snap[2u64] == .RestoreSnapToGrid
+
+    let steps_without_snap = plan_restore_sequence(matches, false)
+    assert steps_without_snap.len() == 2u64
+    assert steps_without_snap[1u64] == .MoveIcon { index: 2u64, lv_x: 1960, lv_y: 140 }
+}
+
+test "monitor resolution dpi scale icon matching and fingerprint" {
+    let (primary, monitors) = three_monitor_setup()
+    assert resolve_monitor(monitors, .Some(r#"\\.\DISPLAY2"#)).name == r#"\\.\DISPLAY2"#
+    assert resolve_monitor(monitors, .Some("DISPLAY3")).name == r#"\\.\DISPLAY3"#
+    assert resolve_monitor(monitors, .Some("DISPLAY99")).is_primary
+    assert resolve_monitor(monitors, .None).is_primary
+    assert monitor_for_point(monitors, -500, 100).name == r#"\\.\DISPLAY3"#
+    assert monitor_for_point(monitors, 2500, 100).dpi_scale() == 1.5
+    assert primary.dpi_scale() == 1.0
+
+    let names = Set.new<str>()
+    let _ = names.insert("terminal")
+    let _ = names.insert("web docs")
+    let _ = names.insert("photo.png")
+    let _ = names.insert("shell:recyclebinfolder")
+    assert icon_matches_categorized_names("Terminal", names)
+    assert icon_matches_categorized_names("Terminal.lnk", names)
+    assert icon_matches_categorized_names("Web Docs.url", names)
+    assert icon_matches_categorized_names("Photo.PNG", names)
+    assert icon_matches_categorized_names("Recycle Bin", names)
+    assert !icon_matches_categorized_names("PowerShell", names)
+    assert !icon_matches_categorized_names("", names)
+
+    let a = Set.new<str>()
+    let _ = a.insert("games")
+    let _ = a.insert("work")
+    let _ = a.insert("notes")
+    let b = Set.new<str>()
+    let _ = b.insert("notes")
+    let _ = b.insert("games")
+    let _ = b.insert("work")
+    let c = Set.new<str>()
+    let _ = c.insert("games")
+    let _ = c.insert("work")
+    let _ = c.insert("media")
+    assert compute_categorized_fingerprint(a) == compute_categorized_fingerprint(b)
+    assert compute_categorized_fingerprint(a) != compute_categorized_fingerprint(c)
+}
+
+test "backup persistence roundtrips via memfs" {
+    provide { std.sys.MemFs } {
+        let backup = tiledock.platform.DesktopIconBackup {
+            virtual_origin_x: 0,
+            virtual_origin_y: 0,
+            main_monitor: tiledock.platform.ScreenRect.new(0, 0, 1920, 1080),
+            stashed: true,
+            had_snap_to_grid: true,
+            icons: [
+                tiledock.platform.DesktopIconPos { name: "Notes", lv_x: 120, lv_y: 80 },
+            ],
+        }
+        save_backup_atomic(backup, "icon_positions_backup.json")?
+        let loaded = load_backup("icon_positions_backup.json")
+        assert loaded == .Some(backup)
+        let mgr = DesktopIconManager.new("icon_positions_backup.json")
+        assert mgr.stashed
+    }
+}

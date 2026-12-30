@@ -1,0 +1,410 @@
+namespace tiledock.platform.tray
+
+pub const TRAY_UID: u32 = 1u32
+
+pub const CMD_NEW_CATEGORY: u32 = 1009u32
+pub const CMD_TOGGLE_HIDE_ICONS: u32 = 1010u32
+pub const CMD_TOGGLE_EDIT_MODE: u32 = 1011u32
+pub const CMD_RELOAD_CONFIG: u32 = 1012u32
+pub const CMD_OPEN_CONFIG: u32 = 1013u32
+pub const CMD_OPEN_CONFIG_FOLDER: u32 = 1014u32
+pub const CMD_TOGGLE_AUTOSTART: u32 = 1015u32
+pub const CMD_EXIT: u32 = 1099u32
+pub const CMD_ADD_BAR_MON_BASE: u32 = 1200u32
+
+@derive(Eq, Show)
+pub enum TrayCommand {
+    AddBarOnMonitor(str),
+    NewCategory,
+    ToggleHideCategorizedIcons,
+    ToggleEditMode,
+    ReloadConfig,
+    OpenConfig,
+    OpenConfigFolder,
+    ToggleAutostart,
+    Exit,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TrayIcon {
+    pub owner_hwnd: u64,
+    pub callback_msg: u32,
+    pub hicon: u64,
+    pub added: bool,
+}
+
+pub fn build_tray_menu_entries(
+    monitors: [tiledock.platform.MonitorInfo],
+    hide_categorized_icons: bool,
+    edit_mode: bool,
+    autostart: bool,
+) -> Vec<tiledock.platform.MenuEntry> {
+    let monitor_items = Vec.with_capacity<tiledock.platform.MenuEntry>(monitors.len())
+    let idx: u64 = 0u64
+    while idx < monitors.len() {
+        let mon = monitors[idx]
+        let role = if mon.is_primary { "Primary · " } else { "" }
+        let short = mon.short_name()
+        let w = mon.bounds.width()
+        let h = mon.bounds.height()
+        let label = "${short} (${role}${w}×${h} @ ${mon.bounds.left},${mon.bounds.top})"
+        monitor_items.push(
+            tiledock.platform.MenuEntry.action(CMD_ADD_BAR_MON_BASE + idx.to_u32(), label),
+        )
+        idx = idx + 1u64
+    }
+    let out = Vec.with_capacity<tiledock.platform.MenuEntry>(12u64)
+    out.push(
+        tiledock.platform.MenuEntry.submenu(
+            "Add Bar on Monitor",
+            move monitor_items,
+            monitors.len() > 0u64,
+        ),
+    )
+    out.push(tiledock.platform.MenuEntry.action(CMD_NEW_CATEGORY, "New Category..."))
+    out.push(tiledock.platform.MenuEntry.separator())
+    out.push(
+        tiledock.platform.MenuEntry.checked(
+            CMD_TOGGLE_HIDE_ICONS,
+            "Hide Categorized Icons",
+            hide_categorized_icons,
+        ),
+    )
+    out.push(
+        tiledock.platform.MenuEntry.checked(
+            CMD_TOGGLE_EDIT_MODE,
+            "Sort / Edit Mode",
+            edit_mode,
+        ),
+    )
+    out.push(tiledock.platform.MenuEntry.separator())
+    out.push(tiledock.platform.MenuEntry.action(CMD_RELOAD_CONFIG, "Reload Config"))
+    out.push(tiledock.platform.MenuEntry.action(CMD_OPEN_CONFIG, "Open Config File"))
+    out.push(tiledock.platform.MenuEntry.action(CMD_OPEN_CONFIG_FOLDER, "Open Config Folder"))
+    out.push(
+        tiledock.platform.MenuEntry.checked(
+            CMD_TOGGLE_AUTOSTART,
+            "Start with Windows",
+            autostart,
+        ),
+    )
+    out.push(tiledock.platform.MenuEntry.separator())
+    out.push(tiledock.platform.MenuEntry.danger(CMD_EXIT, "Exit", true))
+    out
+}
+
+pub fn decode_tray_command(
+    cmd_id: u32,
+    monitors: [tiledock.platform.MonitorInfo],
+) -> Option<TrayCommand> {
+    if cmd_id >= CMD_ADD_BAR_MON_BASE {
+        let idx = (cmd_id - CMD_ADD_BAR_MON_BASE).to_u64()
+        if idx < monitors.len() {
+            return .Some(.AddBarOnMonitor(monitors[idx].name.clone()))
+        }
+        return .None
+    }
+    if cmd_id == CMD_NEW_CATEGORY {
+        .Some(.NewCategory)
+    } else if cmd_id == CMD_TOGGLE_HIDE_ICONS {
+        .Some(.ToggleHideCategorizedIcons)
+    } else if cmd_id == CMD_TOGGLE_EDIT_MODE {
+        .Some(.ToggleEditMode)
+    } else if cmd_id == CMD_RELOAD_CONFIG {
+        .Some(.ReloadConfig)
+    } else if cmd_id == CMD_OPEN_CONFIG {
+        .Some(.OpenConfig)
+    } else if cmd_id == CMD_OPEN_CONFIG_FOLDER {
+        .Some(.OpenConfigFolder)
+    } else if cmd_id == CMD_TOGGLE_AUTOSTART {
+        .Some(.ToggleAutostart)
+    } else if cmd_id == CMD_EXIT {
+        .Some(.Exit)
+    } else {
+        .None
+    }
+}
+
+pub fn build_notify_icon_data(
+    owner_hwnd: u64,
+    callback_msg: u32,
+    hicon: u64,
+    tooltip: str,
+) -> tiledock.platform.win32.NotifyIconDataW {
+    let tip = tiledock.platform.utf8_to_utf16_nul(tooltip)
+    let sz_tip = [0u16; 128]
+    let limit = std.num.min(tip.len(), 128u64)
+    let i: u64 = 0u64
+    while i < limit {
+        sz_tip[i] = tip[i]
+        i = i + 1u64
+    }
+    tiledock.platform.win32.NotifyIconDataW {
+        cb_size: std.mem.size_of<tiledock.platform.win32.NotifyIconDataW>().to_u32(),
+        h_wnd: owner_hwnd,
+        u_id: TRAY_UID,
+        u_flags: tiledock.platform.win32.NIF_MESSAGE
+            | tiledock.platform.win32.NIF_ICON
+            | tiledock.platform.win32.NIF_TIP,
+        u_callback_message: callback_msg,
+        h_icon: hicon,
+        sz_tip,
+        dw_state: 0u32,
+        dw_state_mask: 0u32,
+        sz_info: [0u16; 256],
+        u_timeout_or_version: 0u32,
+        sz_info_title: [0u16; 64],
+        dw_info_flags: 0u32,
+        guid_item: tiledock.platform.win32.zero_guid(),
+        h_balloon_icon: 0u64,
+    }
+}
+
+pub fn TrayIcon.create(owner_hwnd: u64, callback_msg: u32) -> TrayIcon
+    needs {
+        tiledock.platform.win32.User32,
+        tiledock.platform.win32.Gdi32,
+        tiledock.platform.win32.Shell32,
+        std.Unsafe,
+    }
+    fails { tiledock.platform.PlatformError }
+{
+    let hicon = create_folder_grid_hicon()?
+    let tray = TrayIcon {
+        owner_hwnd,
+        callback_msg,
+        hicon,
+        added: false,
+    }
+    let nid = build_notify_icon_data(owner_hwnd, callback_msg, hicon, "TileDock")
+    let ok = tiledock.platform.win32.Shell32.shell_notify_icon_w(
+        tiledock.platform.win32.NIM_ADD,
+        nid,
+    )
+    if ok == 0 {
+        let _ = tiledock.platform.win32.User32.destroy_icon(hicon)
+        fail tiledock.platform.PlatformError.win32("Shell_NotifyIconW(NIM_ADD) failed")
+    }
+    TrayIcon { added: true, ..tray }
+}
+
+pub fn TrayIcon.re_add(mut tray: TrayIcon)
+    needs { tiledock.platform.win32.Shell32 }
+    fails { tiledock.platform.PlatformError }
+{
+    tray.added = false
+    let nid = build_notify_icon_data(tray.owner_hwnd, tray.callback_msg, tray.hicon, "TileDock")
+    let ok = tiledock.platform.win32.Shell32.shell_notify_icon_w(
+        tiledock.platform.win32.NIM_ADD,
+        nid,
+    )
+    if ok == 0 {
+        fail tiledock.platform.PlatformError.win32("Shell_NotifyIconW(NIM_ADD) failed")
+    }
+    tray.added = true
+}
+
+pub fn TrayIcon.destroy(mut tray: TrayIcon)
+    needs { tiledock.platform.win32.User32, tiledock.platform.win32.Shell32 }
+{
+    if tray.added {
+        let nid = build_notify_icon_data(
+            tray.owner_hwnd,
+            tray.callback_msg,
+            tray.hicon,
+            "TileDock",
+        )
+        let _ = tiledock.platform.win32.Shell32.shell_notify_icon_w(
+            tiledock.platform.win32.NIM_DELETE,
+            nid,
+        )
+        tray.added = false
+    }
+    if tray.hicon != 0u64 {
+        let _ = tiledock.platform.win32.User32.destroy_icon(tray.hicon)
+        tray.hicon = 0u64
+    }
+}
+
+pub fn create_folder_grid_hicon() -> u64
+    needs { tiledock.platform.win32.User32, tiledock.platform.win32.Gdi32, std.Unsafe }
+    fails { tiledock.platform.PlatformError }
+{
+    let size: i32 = 32
+    let pixels = render_folder_grid_icon_bgra(32u32)
+    let screen_dc = tiledock.platform.win32.Gdi32.get_dc(0u64)
+    if screen_dc == 0u64 {
+        fail tiledock.platform.PlatformError.win32("GetDC failed for tray icon")
+    }
+    let mem_dc = tiledock.platform.win32.Gdi32.create_compatible_dc(screen_dc)
+    if mem_dc == 0u64 {
+        let _ = tiledock.platform.win32.Gdi32.release_dc(0u64, screen_dc)
+        fail tiledock.platform.PlatformError.win32("CreateCompatibleDC failed for tray icon")
+    }
+    let bmi = tiledock.platform.win32.make_top_down_bmi(size, size)
+    let bits_ptr: u64 = 0u64
+    let hbm_color = tiledock.platform.win32.Gdi32.create_dib_section(
+        mem_dc,
+        bmi,
+        tiledock.platform.win32.DIB_RGB_COLORS,
+        mut bits_ptr,
+        0u64,
+        0u32,
+    )
+    if hbm_color == 0u64 || bits_ptr == 0u64 {
+        if hbm_color != 0u64 {
+            let _ = tiledock.platform.win32.Gdi32.delete_object(hbm_color)
+        }
+        let _ = tiledock.platform.win32.Gdi32.delete_dc(mem_dc)
+        let _ = tiledock.platform.win32.Gdi32.release_dc(0u64, screen_dc)
+        fail tiledock.platform.PlatformError.win32("CreateDIBSection failed for tray icon")
+    }
+    let dst = std.ffi.MutPtr.from_raw<u8>(bits_ptr)
+    let i: u64 = 0u64
+    while i < pixels.len() {
+        dst.write_at(i, pixels[i])
+        i = i + 1u64
+    }
+    let mask_bits = [0u8; 128]
+    let hbm_mask = tiledock.platform.win32.Gdi32.create_bitmap(
+        size,
+        size,
+        1u32,
+        1u32,
+        .Some(mask_bits),
+    )
+    if hbm_mask == 0u64 {
+        let _ = tiledock.platform.win32.Gdi32.delete_object(hbm_color)
+        let _ = tiledock.platform.win32.Gdi32.delete_dc(mem_dc)
+        let _ = tiledock.platform.win32.Gdi32.release_dc(0u64, screen_dc)
+        fail tiledock.platform.PlatformError.win32("CreateBitmap(mask) failed for tray icon")
+    }
+    let icon_info = tiledock.platform.win32.IconInfo {
+        f_icon: 1,
+        x_hotspot: 0u32,
+        y_hotspot: 0u32,
+        hbm_mask,
+        hbm_color,
+    }
+    let hicon = tiledock.platform.win32.User32.create_icon_indirect(icon_info)
+    let _ = tiledock.platform.win32.Gdi32.delete_object(hbm_mask)
+    let _ = tiledock.platform.win32.Gdi32.delete_object(hbm_color)
+    let _ = tiledock.platform.win32.Gdi32.delete_dc(mem_dc)
+    let _ = tiledock.platform.win32.Gdi32.release_dc(0u64, screen_dc)
+    if hicon == 0u64 {
+        fail tiledock.platform.PlatformError.win32("CreateIconIndirect failed")
+    }
+    hicon
+}
+
+priv fn fabs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn sd_rounded_box(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
+    let qx = fabs(px - cx) - (hx - r)
+    let qy = fabs(py - cy) - (hy - r)
+    let ox = std.num.max(qx, 0.0)
+    let oy = std.num.max(qy, 0.0)
+    let outside = std.f64.sqrt(ox * ox + oy * oy) - r
+    let inside = std.num.min(std.num.max(qx, qy), 0.0)
+    outside + inside
+}
+
+priv fn blend_channel(sc: u8, dc: u8, a: f64, da: f64, out_a: f64) -> u8 {
+    let s = sc.to_f64() / 255.0
+    let d = dc.to_f64() / 255.0
+    let v = (s * a + d * da * (1.0 - a)) / out_a
+    tiledock.platform.clamp_u8_rounded(v * 255.0)
+}
+
+priv fn alpha_blend_bgra(
+    mut dst: [u8; 4],
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+    coverage: f64,
+) {
+    let a = std.num.clamp((sa.to_f64() / 255.0) * coverage, 0.0, 1.0)
+    if a <= 0.0 {
+        return
+    }
+    let da = dst[3].to_f64() / 255.0
+    let out_a = a + da * (1.0 - a)
+    if out_a <= 0.0 {
+        dst[0] = 0u8
+        dst[1] = 0u8
+        dst[2] = 0u8
+        dst[3] = 0u8
+        return
+    }
+    dst[0] = blend_channel(sb, dst[0], a, da, out_a)
+    dst[1] = blend_channel(sg, dst[1], a, da, out_a)
+    dst[2] = blend_channel(sr, dst[2], a, da, out_a)
+    dst[3] = tiledock.platform.clamp_u8_rounded(out_a * 255.0)
+}
+
+pub fn render_folder_grid_icon_bgra(size: u32) -> Vec<u8> {
+    let s = size.to_f64()
+    let byte_len = size.to_u64() * size.to_u64() * 4u64
+    let out = Vec.filled<u8>(byte_len, 0u8)
+    let y: u32 = 0u32
+    while y < size {
+        let x: u32 = 0u32
+        while x < size {
+            let px = x.to_f64() + 0.5
+            let py = y.to_f64() + 0.5
+            let pixel = [0u8; 4]
+            let d_outer = sd_rounded_box(px, py, s * 0.5, s * 0.5, s * 0.45, s * 0.45, s * 0.22)
+            let outer_cov = std.num.clamp(0.5 - d_outer, 0.0, 1.0)
+            if outer_cov > 0.0 {
+                alpha_blend_bgra(mut pixel, 28u8, 32u8, 44u8, 248u8, outer_cov)
+                let rim_cov = std.num.clamp(1.1 - fabs(d_outer + 0.7), 0.0, 1.0) * outer_cov
+                if rim_cov > 0.0 {
+                    alpha_blend_bgra(mut pixel, 255u8, 255u8, 255u8, 95u8, rim_cov)
+                }
+            }
+            let c0 = std.num.clamp(
+                0.5 - sd_rounded_box(px, py, s * 0.34, s * 0.34, s * 0.125, s * 0.125, s * 0.05),
+                0.0,
+                1.0,
+            )
+            if c0 > 0.0 {
+                alpha_blend_bgra(mut pixel, 110u8, 178u8, 255u8, 255u8, c0)
+            }
+            let c1 = std.num.clamp(
+                0.5 - sd_rounded_box(px, py, s * 0.66, s * 0.34, s * 0.125, s * 0.125, s * 0.05),
+                0.0,
+                1.0,
+            )
+            if c1 > 0.0 {
+                alpha_blend_bgra(mut pixel, 146u8, 224u8, 178u8, 255u8, c1)
+            }
+            let c2 = std.num.clamp(
+                0.5 - sd_rounded_box(px, py, s * 0.34, s * 0.66, s * 0.125, s * 0.125, s * 0.05),
+                0.0,
+                1.0,
+            )
+            if c2 > 0.0 {
+                alpha_blend_bgra(mut pixel, 255u8, 198u8, 118u8, 255u8, c2)
+            }
+            let c3 = std.num.clamp(
+                0.5 - sd_rounded_box(px, py, s * 0.66, s * 0.66, s * 0.125, s * 0.125, s * 0.05),
+                0.0,
+                1.0,
+            )
+            if c3 > 0.0 {
+                alpha_blend_bgra(mut pixel, 196u8, 152u8, 255u8, 255u8, c3)
+            }
+            let idx = (y.to_u64() * size.to_u64() + x.to_u64()) * 4u64
+            out[idx] = pixel[0]
+            out[idx + 1u64] = pixel[1]
+            out[idx + 2u64] = pixel[2]
+            out[idx + 3u64] = pixel[3]
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    out
+}

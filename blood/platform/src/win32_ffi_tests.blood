@@ -1,0 +1,133 @@
+namespace tiledock.platform.win32
+
+test "win32 x64 abi struct sizes and alignments" {
+    assert std.mem.size_of<Point>() == 8u64
+    assert std.mem.align_of<Point>() == 4u64
+    assert std.mem.size_of<Size>() == 8u64
+    assert std.mem.align_of<Size>() == 4u64
+    assert std.mem.size_of<Rect>() == 16u64
+    assert std.mem.align_of<Rect>() == 4u64
+    assert std.mem.size_of<BlendFunction>() == 4u64
+    assert std.mem.align_of<BlendFunction>() == 1u64
+    assert std.mem.size_of<RgbQuad>() == 4u64
+    assert std.mem.align_of<RgbQuad>() == 1u64
+    assert std.mem.size_of<BitmapInfoHeader>() == 40u64
+    assert std.mem.align_of<BitmapInfoHeader>() == 4u64
+    assert std.mem.size_of<BitmapInfo>() == 44u64
+    assert std.mem.align_of<BitmapInfo>() == 4u64
+    assert std.mem.size_of<Bitmap>() == 32u64
+    assert std.mem.align_of<Bitmap>() == 8u64
+    assert std.mem.size_of<IconInfo>() == 32u64
+    assert std.mem.align_of<IconInfo>() == 8u64
+    assert std.mem.size_of<WindowPos>() == 40u64
+    assert std.mem.align_of<WindowPos>() == 8u64
+    assert std.mem.size_of<WndClassExW>() == 80u64
+    assert std.mem.align_of<WndClassExW>() == 8u64
+    assert std.mem.size_of<Msg>() == 48u64
+    assert std.mem.align_of<Msg>() == 8u64
+    assert std.mem.size_of<TrackMouseEvent>() == 24u64
+    assert std.mem.align_of<TrackMouseEvent>() == 8u64
+    assert std.mem.size_of<MonitorInfo>() == 40u64
+    assert std.mem.align_of<MonitorInfo>() == 4u64
+    assert std.mem.size_of<MonitorInfoExW>() == 104u64
+    assert std.mem.align_of<MonitorInfoExW>() == 4u64
+    assert std.mem.size_of<LvItemW>() == 88u64
+    assert std.mem.align_of<LvItemW>() == 8u64
+    assert std.mem.size_of<Guid>() == 16u64
+    assert std.mem.align_of<Guid>() == 4u64
+    assert std.mem.size_of<NotifyIconDataW>() == 976u64
+    assert std.mem.align_of<NotifyIconDataW>() == 8u64
+    assert std.mem.size_of<ShFileInfoW>() == 696u64
+    assert std.mem.align_of<ShFileInfoW>() == 8u64
+    assert std.mem.size_of<WaveHdr>() == 48u64
+    assert std.mem.align_of<WaveHdr>() == 8u64
+    assert std.mem.size_of<JobObjectBasicLimitInformation>() == 64u64
+    assert std.mem.align_of<JobObjectBasicLimitInformation>() == 8u64
+    assert std.mem.size_of<IoCounters>() == 48u64
+    assert std.mem.align_of<IoCounters>() == 8u64
+    assert std.mem.size_of<JobObjectExtendedLimitInformation>() == 144u64
+    assert std.mem.align_of<JobObjectExtendedLimitInformation>() == 8u64
+}
+
+test "win32 critical flag and message constants" {
+    assert DWMWA_TRANSITIONS_FORCEDISABLED == 3u32
+    assert ULW_ALPHA == 0x00000002u32
+    assert AC_SRC_OVER == 0u8
+    assert AC_SRC_ALPHA == 1u8
+    assert WS_POPUP == 0x80000000u32
+    assert WS_EX_LAYERED == 0x00080000u32
+    assert WS_EX_TOOLWINDOW == 0x00000080u32
+    assert WS_EX_NOACTIVATE == 0x08000000u32
+    assert WS_EX_TOPMOST == 0x00000008u32
+    assert WM_APP_ICON_READY == 0x8001u32
+    assert WM_APP_TRAY_ICON == 0x8002u32
+    assert WM_APP_MEDIA_FRAME == 0x8003u32
+    assert LVM_GETITEMCOUNT == 0x1004u32
+    assert LVM_GETITEMRECT == 0x100Eu32
+    assert LVM_GETITEMPOSITION == 0x1010u32
+    assert LVM_SETITEMPOSITION32 == 0x1031u32
+    assert LVM_SETEXTENDEDLISTVIEWSTYLE == 0x1036u32
+    assert LVM_GETEXTENDEDLISTVIEWSTYLE == 0x1037u32
+    assert LVM_GETITEMTEXTW == 0x1073u32
+    assert LVIR_BOUNDS == 0
+    assert LVS_AUTOARRANGE == 0x0100u32
+    assert LVS_EX_SNAPTOGRID == 0x00080000u64
+    assert DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4
+    assert XBUTTON1_ID == 1u16
+    assert XBUTTON2_ID == 2u16
+    assert VK_LEFT == 0x25u16
+    assert VK_RIGHT == 0x27u16
+    assert VK_MENU == 0x12u16
+    assert JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x2000u32
+    assert CREATE_NO_WINDOW == 0x08000000u32
+}
+
+test "win32 struct builders produce exact headers" {
+    let bmi = make_top_down_bmi(640, 480)
+    assert bmi.bmi_header.bi_size == 40u32
+    assert bmi.bmi_header.bi_width == 640
+    assert bmi.bmi_header.bi_height == -480
+    assert bmi.bmi_header.bi_planes == 1u16
+    assert bmi.bmi_header.bi_bit_count == 32u16
+    assert bmi.bmi_header.bi_compression == BI_RGB
+
+    let blend = make_alpha_blend_function()
+    assert blend.blend_op == AC_SRC_OVER
+    assert blend.source_constant_alpha == 255u8
+    assert blend.alpha_format == AC_SRC_ALPHA
+
+    let wfx = make_pcm_wave_format(44100u32, 2u16, 16u16)
+    assert wfx.w_format_tag == WAVE_FORMAT_PCM
+    assert wfx.n_channels == 2u16
+    assert wfx.n_samples_per_sec == 44100u32
+    assert wfx.n_block_align == 4u16
+    assert wfx.n_avg_bytes_per_sec == 176400u32
+    assert wfx.w_bits_per_sample == 16u16
+    assert wfx.cb_size == 0u16
+}
+
+test "utf16 wide string roundtrip and nul rejection" {
+    let wide = tiledock.platform.utf8_to_utf16_nul("TileDock × 2×2")
+    assert wide[wide.len() - 1u64] == 0u16
+    assert tiledock.platform.utf16_to_utf8(wide) == "TileDock × 2×2"
+
+    let astral = tiledock.platform.utf8_to_utf16_nul("Folder 📁")
+    assert tiledock.platform.utf16_to_utf8(astral) == "Folder 📁"
+
+    let checked_ok = try {
+        let _ = tiledock.platform.utf8_to_utf16_nul_checked("safe.exe", "target")?
+        true
+    } catch {
+        tiledock.platform.PlatformError { .. } => false
+    }
+    assert checked_ok
+
+    let checked_nul = try {
+        let _ = tiledock.platform.utf8_to_utf16_nul_checked("bad\0.exe", "target")?
+        false
+    } catch {
+        tiledock.platform.PlatformError { kind: .Launch, .. } => true,
+        tiledock.platform.PlatformError { .. } => false,
+    }
+    assert checked_nul
+}
