@@ -1,0 +1,241 @@
+namespace tiledock.core
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lowered = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push_byte(lowered)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_path_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+pub fn trim_trailing_seps(path: str) -> str {
+    let end = path.len()
+    loop (e: u64 = end) {
+        if e == 0 {
+            break ""
+        }
+        if e == 1 && is_path_sep(path.byte(0)) {
+            break path[0..1].clone()
+        }
+        if e == 3 && path.byte(1) == 58u8 && is_path_sep(path.byte(2)) {
+            break path[0..3].clone()
+        }
+        if is_path_sep(path.byte(e - 1)) {
+            continue(e - 1)
+        }
+        break path[0..e].clone()
+    }
+}
+
+pub fn path_file_name(path: str) -> Option<str> {
+    let trimmed = trim_trailing_seps(path)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.len() == 1 && is_path_sep(trimmed.byte(0)) {
+        return .None
+    }
+    if trimmed.len() == 3 && trimmed.byte(1) == 58u8 && is_path_sep(trimmed.byte(2)) {
+        return .None
+    }
+    let split = loop (i: u64 = trimmed.len()) {
+        if i == 0 {
+            break 0u64
+        }
+        if is_path_sep(trimmed.byte(i - 1)) {
+            break i
+        }
+        continue(i - 1)
+    }
+    let name = trimmed[split..trimmed.len()].clone()
+    if name.is_empty() || name == "." || name == ".." {
+        .None
+    } else {
+        .Some(name)
+    }
+}
+
+pub fn path_extension(path: str) -> Option<str> {
+    let .Some(name) = path_file_name(path) else {
+        return .None
+    }
+    let dot_idx = loop (i: u64 = name.len()) {
+        if i == 0 {
+            break Option.None<u64>
+        }
+        if name.byte(i - 1) == 46u8 {
+            break Option.Some(i - 1)
+        }
+        continue(i - 1)
+    }
+    let .Some(idx) = dot_idx else {
+        return .None
+    }
+    if idx == 0 {
+        return .None
+    }
+    .Some(name[idx + 1..name.len()].clone())
+}
+
+pub fn path_file_stem(path: str) -> Option<str> {
+    let .Some(name) = path_file_name(path) else {
+        return .None
+    }
+    let dot_idx = loop (i: u64 = name.len()) {
+        if i == 0 {
+            break Option.None<u64>
+        }
+        if name.byte(i - 1) == 46u8 {
+            break Option.Some(i - 1)
+        }
+        continue(i - 1)
+    }
+    let .Some(idx) = dot_idx else {
+        return .Some(name)
+    }
+    if idx == 0 {
+        .Some(name)
+    } else {
+        .Some(name[0..idx].clone())
+    }
+}
+
+pub fn path_parent(path: str) -> Option<str> {
+    let trimmed = trim_trailing_seps(path)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.len() == 1 && is_path_sep(trimmed.byte(0)) {
+        return .None
+    }
+    if trimmed.len() == 3 && trimmed.byte(1) == 58u8 && is_path_sep(trimmed.byte(2)) {
+        return .None
+    }
+    let sep_idx = loop (i: u64 = trimmed.len()) {
+        if i == 0 {
+            break Option.None<u64>
+        }
+        if is_path_sep(trimmed.byte(i - 1)) {
+            break Option.Some(i - 1)
+        }
+        continue(i - 1)
+    }
+    let .Some(idx) = sep_idx else {
+        return .Some("")
+    }
+    if idx == 0 {
+        return .Some(trimmed[0..1].clone())
+    }
+    if idx == 2 && trimmed.byte(1) == 58u8 {
+        return .Some(trimmed[0..3].clone())
+    }
+    .Some(trimmed[0..idx].clone())
+}
+
+pub fn path_join(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    if child.is_empty() {
+        return base.clone()
+    }
+    if is_path_sep(child.byte(0)) || (child.len() >= 2 && child.byte(1) == 58u8) {
+        return child.clone()
+    }
+    let use_backslash = base.contains("\\") && !base.contains("/")
+    let sep = if use_backslash { "\\" } else { "/" }
+    let out = base.clone()
+    if !is_path_sep(out.byte(out.len() - 1)) {
+        out.push(sep)
+    }
+    out.push(child)
+    out
+}
+
+pub fn path_strip_prefix_components(target: str, root: str) -> Option<Vec<str>> {
+    let t_norm = target.replace("\\", "/")
+    let r_norm = trim_trailing_seps(root.replace("\\", "/"))
+    if t_norm == r_norm {
+        return .Some([])
+    }
+    let prefix = if r_norm.ends_with("/") { r_norm.clone() } else { "$r_norm/" }
+    if !t_norm.starts_with(prefix) {
+        return .None
+    }
+    let rest = t_norm[prefix.len()..t_norm.len()].clone()
+    let raw_parts = rest.split("/")
+    let parts: Vec<str> = []
+    for p in raw_parts {
+        if !p.is_empty() && p != "." {
+            parts.push(p.clone())
+        }
+    }
+    .Some(parts)
+}
+
+pub fn is_gif_path(path: str) -> bool {
+    if path_extension(path) is .Some(ext) {
+        eq_ignore_ascii_case(ext, "gif")
+    } else {
+        false
+    }
+}
+
+pub fn path_display_name(path: str) -> str {
+    if path_file_name(path) is .Some(name) {
+        if !name.is_empty() {
+            return name
+        }
+    }
+    let end = loop (e: u64 = path.len()) {
+        if e == 0 {
+            break 0u64
+        }
+        if is_path_sep(path.byte(e - 1)) {
+            continue(e - 1)
+        }
+        break e
+    }
+    if end == 0 {
+        path.clone()
+    } else {
+        path[0..end].clone()
+    }
+}
+
+pub fn path_ends_with_components(path: str, tail: Vec<str>) -> bool {
+    let norm = trim_trailing_seps(path.replace("\\", "/"))
+    let parts = norm.split("/")
+    if parts.len() < tail.len() {
+        return false
+    }
+    let offset = parts.len() - tail.len()
+    for i in 0..tail.len() {
+        if parts[offset + i] != tail[i] {
+            return false
+        }
+    }
+    true
+}

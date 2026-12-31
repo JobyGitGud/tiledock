@@ -1,0 +1,26 @@
+namespace tiledock.platform.tray
+
+test "programmatic tray icon has opaque interior and transparent corners" {
+    let pixels = render_folder_grid_icon_bgra(32u32)
+    assert pixels.len() == 32u64 * 32u64 * 4u64
+    let opaque: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= pixels.len() {
+        if pixels[i + 3u64] > 200u8 {
+            opaque = opaque + 1u64
+        }
+        i = i + 4u64
+    }
+    assert opaque > 400u64
+    assert pixels[3u64] == 0u8
+}
+
+test "notify icon data builder sets cb size flags and utf16 tooltip" {
+    let nid = build_notify_icon_data(0x1234u64, tiledock.platform.win32.WM_APP_TRAY_ICON, 0x5678u64, "TileDock")
+    assert nid.cb_size == 976u32
+    assert nid.h_wnd == 0x1234u64
+    assert nid.u_id == TRAY_UID
+    assert nid.u_callback_message == tiledock.platform.win32.WM_APP_TRAY_ICON
+    assert nid.h_icon == 0x5678u64
+    assert tiledock.platform.utf16_to_utf8(nid.sz_tip) == "TileDock"
+}

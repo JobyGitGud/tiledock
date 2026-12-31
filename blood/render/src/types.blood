@@ -1,0 +1,77 @@
+namespace tiledock.render
+
+pub struct IconEntry {
+    pub path: str,
+    pub kind: tiledock.core.ItemKind,
+    pub image: tiledock.core.RgbaImage,
+}
+
+pub struct IconStore {
+    pub entries: Vec<IconEntry> = [],
+    pub synthetic_fallback: bool = false,
+}
+
+pub fn IconStore.noop() -> IconStore {
+    IconStore { entries: [], synthetic_fallback: false }
+}
+
+pub fn IconStore.synthetic() -> IconStore {
+    IconStore { entries: [], synthetic_fallback: true }
+}
+
+pub fn IconStore.insert(
+    mut store: IconStore,
+    path: str,
+    kind: tiledock.core.ItemKind,
+    move image: tiledock.core.RgbaImage,
+) {
+    store.entries.push(IconEntry { path: path.clone(), kind, image: move image })
+}
+
+pub fn make_synthetic_icon(kind: tiledock.core.ItemKind, size_px: u32) -> tiledock.core.RgbaImage {
+    let sz = tiledock.core.clamp_u32(size_px, 16u32, 96u32)
+    let pixels = Vec.filled<u8>(sz.to_u64() * sz.to_u64() * 4u64, 0u8)
+    for y in 0u32..sz {
+        for x in 0u32..sz {
+            let i = (y.to_u64() * sz.to_u64() + x.to_u64()) * 4u64
+            match kind {
+                .Image | .Video => {
+                    pixels[i] = ((x * 255u32) / sz).to_u8()
+                    pixels[i + 1u64] = ((y * 255u32) / sz).to_u8()
+                    pixels[i + 2u64] = if kind.is_video() { 150u8 } else { 210u8 }
+                    pixels[i + 3u64] = 255u8
+                }
+                _ => {
+                    pixels[i] = 90u8
+                    pixels[i + 1u64] = 170u8
+                    pixels[i + 2u64] = 250u8
+                    pixels[i + 3u64] = 220u8
+                }
+            }
+        }
+    }
+    tiledock.core.RgbaImage { width: sz, height: sz, pixels }
+}
+
+pub fn IconStore.lookup(
+    store: IconStore,
+    path: str,
+    kind: tiledock.core.ItemKind,
+    size_px: u32,
+) -> Option<tiledock.core.RgbaImage> {
+    for i in 0u64..store.entries.len() {
+        let entry_path = store.entries[i].path.clone()
+        if entry_path == path && store.entries[i].kind == kind {
+            let img = tiledock.core.RgbaImage {
+                width: store.entries[i].image.width,
+                height: store.entries[i].image.height,
+                pixels: store.entries[i].image.pixels.clone(),
+            }
+            return .Some(img)
+        }
+    }
+    if store.synthetic_fallback {
+        return .Some(make_synthetic_icon(kind, size_px))
+    }
+    .None
+}

@@ -1,0 +1,784 @@
+namespace tiledock.platform.win32
+
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_ACTIVATE: u32 = 0x0006u32
+pub const WM_SETFOCUS: u32 = 0x0007u32
+pub const WM_KILLFOCUS: u32 = 0x0008u32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_QUERYENDSESSION: u32 = 0x0011u32
+pub const WM_ENDSESSION: u32 = 0x0016u32
+pub const WM_SETTINGCHANGE: u32 = 0x001Au32
+pub const WM_MOUSEACTIVATE: u32 = 0x0021u32
+pub const WM_WINDOWPOSCHANGING: u32 = 0x0046u32
+pub const WM_CONTEXTMENU: u32 = 0x007Bu32
+pub const WM_DISPLAYCHANGE: u32 = 0x007Eu32
+pub const WM_KEYDOWN: u32 = 0x0100u32
+pub const WM_SYSKEYDOWN: u32 = 0x0104u32
+pub const WM_TIMER: u32 = 0x0113u32
+pub const WM_MOUSEMOVE: u32 = 0x0200u32
+pub const WM_LBUTTONDOWN: u32 = 0x0201u32
+pub const WM_LBUTTONUP: u32 = 0x0202u32
+pub const WM_RBUTTONUP: u32 = 0x0205u32
+pub const WM_MOUSEWHEEL: u32 = 0x020Au32
+pub const WM_XBUTTONDOWN: u32 = 0x020Bu32
+pub const WM_CAPTURECHANGED: u32 = 0x0215u32
+pub const WM_POWERBROADCAST: u32 = 0x0218u32
+pub const WM_DROPFILES: u32 = 0x0233u32
+pub const WM_MOUSELEAVE: u32 = 0x02A3u32
+pub const WM_WTSSESSION_CHANGE: u32 = 0x02B1u32
+pub const WM_DPICHANGED: u32 = 0x02E0u32
+
+pub const WM_APP_ICON_READY: u32 = 0x8001u32
+pub const WM_APP_TRAY_ICON: u32 = 0x8002u32
+pub const WM_APP_MEDIA_FRAME: u32 = 0x8003u32
+
+pub const WS_POPUP: u32 = 0x80000000u32
+pub const WS_EX_TOPMOST: u32 = 0x00000008u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x00000080u32
+pub const WS_EX_LAYERED: u32 = 0x00080000u32
+pub const WS_EX_NOACTIVATE: u32 = 0x08000000u32
+
+pub const CS_VREDRAW: u32 = 0x0001u32
+pub const CS_HREDRAW: u32 = 0x0002u32
+
+pub const GWL_STYLE: i32 = -16
+pub const GWL_EXSTYLE: i32 = -20
+pub const GWLP_HWNDPARENT: i32 = -8
+pub const GWLP_USERDATA: i32 = -21
+
+pub const HWND_TOPMOST: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const HWND_BOTTOM: u64 = 1u64
+
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_FRAMECHANGED: u32 = 0x0020u32
+pub const SWP_SHOWWINDOW: u32 = 0x0040u32
+
+pub const SW_HIDE: i32 = 0
+pub const SW_SHOWNORMAL: i32 = 1
+pub const SW_SHOWNOACTIVATE: i32 = 4
+pub const SW_SHOW: i32 = 5
+
+pub const ULW_ALPHA: u32 = 0x00000002u32
+pub const AC_SRC_OVER: u8 = 0x00u8
+pub const AC_SRC_ALPHA: u8 = 0x01u8
+pub const MA_NOACTIVATE: i64 = 3
+pub const WA_INACTIVE: u32 = 0u32
+pub const IDC_ARROW: u64 = 32512u64
+pub const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410u32
+
+pub const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3u32
+
+pub const BI_RGB: u32 = 0u32
+pub const DIB_RGB_COLORS: u32 = 0u32
+pub const RGN_ERROR: i32 = 0
+pub const RGN_OR: i32 = 2
+pub const RGN_DIFF: i32 = 4
+pub const RDW_INVALIDATE: u32 = 0x0001u32
+pub const RDW_ERASE: u32 = 0x0004u32
+pub const RDW_ALLCHILDREN: u32 = 0x0080u32
+pub const RDW_UPDATENOW: u32 = 0x0100u32
+pub const DI_NORMAL: u32 = 0x0003u32
+
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: i64 = -4
+pub const MDT_EFFECTIVE_DPI: u32 = 0u32
+pub const MONITORINFOF_PRIMARY: u32 = 0x00000001u32
+
+pub const LVM_FIRST: u32 = 0x1000u32
+pub const LVM_GETITEMCOUNT: u32 = 0x1004u32
+pub const LVM_GETITEMRECT: u32 = 0x100Eu32
+pub const LVM_GETITEMPOSITION: u32 = 0x1010u32
+pub const LVM_SETITEMPOSITION32: u32 = 0x1031u32
+pub const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1036u32
+pub const LVM_GETEXTENDEDLISTVIEWSTYLE: u32 = 0x1037u32
+pub const LVM_GETITEMTEXTW: u32 = 0x1073u32
+
+pub const LVIR_BOUNDS: i32 = 0
+pub const LVIR_ICON: i32 = 1
+pub const LVIR_LABEL: i32 = 2
+pub const LVIR_SELECTBOUNDS: i32 = 3
+
+pub const LVS_AUTOARRANGE: u32 = 0x0100u32
+pub const LVS_EX_SNAPTOGRID: u64 = 0x00080000u64
+
+pub const SMTO_NORMAL: u32 = 0x0000u32
+pub const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+pub const LISTVIEW_MSG_TIMEOUT_MS: u32 = 150u32
+
+pub const PROCESS_VM_OPERATION: u32 = 0x0008u32
+pub const PROCESS_VM_READ: u32 = 0x0010u32
+pub const PROCESS_VM_WRITE: u32 = 0x0020u32
+pub const MEM_COMMIT: u32 = 0x1000u32
+pub const MEM_RESERVE: u32 = 0x2000u32
+pub const MEM_RELEASE: u32 = 0x8000u32
+pub const PAGE_READWRITE: u32 = 0x04u32
+
+pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9u32
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x00002000u32
+pub const CREATE_NO_WINDOW: u32 = 0x08000000u32
+
+pub const NIF_MESSAGE: u32 = 0x00000001u32
+pub const NIF_ICON: u32 = 0x00000002u32
+pub const NIF_TIP: u32 = 0x00000004u32
+pub const NIM_ADD: u32 = 0x00000000u32
+pub const NIM_MODIFY: u32 = 0x00000001u32
+pub const NIM_DELETE: u32 = 0x00000002u32
+
+pub const SHGFI_ICON: u32 = 0x00000100u32
+pub const SHGFI_LARGEICON: u32 = 0x00000000u32
+pub const SHGFI_USEFILEATTRIBUTES: u32 = 0x00000010u32
+
+pub const SIIGBF_BIGGERSIZEOK: i32 = 0x00000001
+pub const SIIGBF_ICONONLY: i32 = 0x00000004
+pub const SIIGBF_THUMBNAILONLY: i32 = 0x00000008
+
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2u32
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4u32
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1u32
+pub const S_OK: i32 = 0
+pub const S_FALSE: i32 = 1
+pub const RPC_E_CHANGED_MODE: i32 = -2147417850
+
+pub const FOS_PICKFOLDERS: u32 = 0x00000020u32
+pub const FOS_ALLOWMULTISELECT: u32 = 0x00000200u32
+pub const FOS_PATHMUSTEXIST: u32 = 0x00000800u32
+pub const FOS_FILEMUSTEXIST: u32 = 0x00001000u32
+pub const FOS_NODEREFERENCELINKS: u32 = 0x00100000u32
+pub const SIGDN_FILESYSPATH: u32 = 0x80058000u32
+
+pub const NOTIFY_FOR_THIS_SESSION: u32 = 0u32
+
+pub const XBUTTON1_ID: u16 = 1u16
+pub const XBUTTON2_ID: u16 = 2u16
+pub const TME_LEAVE: u32 = 0x00000002u32
+
+pub const VK_BACK: u16 = 0x08u16
+pub const VK_TAB: u16 = 0x09u16
+pub const VK_RETURN: u16 = 0x0Du16
+pub const VK_SHIFT: u16 = 0x10u16
+pub const VK_MENU: u16 = 0x12u16
+pub const VK_ESCAPE: u16 = 0x1Bu16
+pub const VK_SPACE: u16 = 0x20u16
+pub const VK_LEFT: u16 = 0x25u16
+pub const VK_UP: u16 = 0x26u16
+pub const VK_RIGHT: u16 = 0x27u16
+pub const VK_DOWN: u16 = 0x28u16
+pub const VK_M: u16 = 0x4Du16
+
+pub const WAVE_MAPPER: u32 = 0xFFFFFFFFu32
+pub const WAVE_FORMAT_PCM: u16 = 1u16
+pub const CALLBACK_EVENT: u32 = 0x00050000u32
+pub const WHDR_DONE: u32 = 0x00000001u32
+pub const WHDR_PREPARED: u32 = 0x00000002u32
+pub const WHDR_INQUEUE: u32 = 0x00000010u32
+pub const MMSYSERR_NOERROR: u32 = 0u32
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub cx: i32,
+    pub cy: i32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BlendFunction {
+    pub blend_op: u8,
+    pub blend_flags: u8,
+    pub source_constant_alpha: u8,
+    pub alpha_format: u8,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct RgbQuad {
+    pub rgb_blue: u8,
+    pub rgb_green: u8,
+    pub rgb_red: u8,
+    pub rgb_reserved: u8,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BitmapInfoHeader {
+    pub bi_size: u32,
+    pub bi_width: i32,
+    pub bi_height: i32,
+    pub bi_planes: u16,
+    pub bi_bit_count: u16,
+    pub bi_compression: u32,
+    pub bi_size_image: u32,
+    pub bi_x_pels_per_meter: i32,
+    pub bi_y_pels_per_meter: i32,
+    pub bi_clr_used: u32,
+    pub bi_clr_important: u32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BitmapInfo {
+    pub bmi_header: BitmapInfoHeader,
+    pub bmi_colors: [RgbQuad; 1],
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Bitmap {
+    pub bm_type: i32,
+    pub bm_width: i32,
+    pub bm_height: i32,
+    pub bm_width_bytes: i32,
+    pub bm_planes: u16,
+    pub bm_bits_pixel: u16,
+    pub bm_bits: u64,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct IconInfo {
+    pub f_icon: i32,
+    pub x_hotspot: u32,
+    pub y_hotspot: u32,
+    pub hbm_mask: u64,
+    pub hbm_color: u64,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WindowPos {
+    pub hwnd: u64,
+    pub hwnd_insert_after: u64,
+    pub x: i32,
+    pub y: i32,
+    pub cx: i32,
+    pub cy: i32,
+    pub flags: u32,
+}
+
+@repr(C)
+@derive(Eq, Show)
+pub struct WndClassExW {
+    pub cb_size: u32,
+    pub style: u32,
+    pub lpfn_wnd_proc: u64,
+    pub cb_cls_extra: i32,
+    pub cb_wnd_extra: i32,
+    pub h_instance: u64,
+    pub h_icon: u64,
+    pub h_cursor: u64,
+    pub hbr_background: u64,
+    pub lpsz_menu_name: u64,
+    pub lpsz_class_name: u64,
+    pub h_icon_sm: u64,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Msg {
+    pub hwnd: u64,
+    pub message: u32,
+    pub w_param: u64,
+    pub l_param: i64,
+    pub time: u32,
+    pub pt: Point,
+    pub l_private: u32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct TrackMouseEvent {
+    pub cb_size: u32,
+    pub dw_flags: u32,
+    pub hwnd_track: u64,
+    pub dw_hover_time: u32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct MonitorInfo {
+    pub cb_size: u32,
+    pub rc_monitor: Rect,
+    pub rc_work: Rect,
+    pub dw_flags: u32,
+}
+
+@repr(C)
+@derive(Eq, Show)
+pub struct MonitorInfoExW {
+    pub monitor_info: MonitorInfo,
+    pub sz_device: [u16; 32],
+}
+
+@repr(C)
+@derive(Eq, Show)
+pub struct LvItemW {
+    pub mask: u32,
+    pub i_item: i32,
+    pub i_sub_item: i32,
+    pub state: u32,
+    pub state_mask: u32,
+    pub psz_text: u64,
+    pub cch_text_max: i32,
+    pub i_image: i32,
+    pub l_param: i64,
+    pub i_indent: i32,
+    pub i_group_id: i32,
+    pub c_columns: u32,
+    pub pu_columns: u64,
+    pub pi_col_fmt: u64,
+    pub i_group: i32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Guid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+@repr(C)
+@derive(Eq, Show)
+pub struct NotifyIconDataW {
+    pub cb_size: u32,
+    pub h_wnd: u64,
+    pub u_id: u32,
+    pub u_flags: u32,
+    pub u_callback_message: u32,
+    pub h_icon: u64,
+    pub sz_tip: [u16; 128],
+    pub dw_state: u32,
+    pub dw_state_mask: u32,
+    pub sz_info: [u16; 256],
+    pub u_timeout_or_version: u32,
+    pub sz_info_title: [u16; 64],
+    pub dw_info_flags: u32,
+    pub guid_item: Guid,
+    pub h_balloon_icon: u64,
+}
+
+@repr(C)
+@derive(Eq, Show)
+pub struct ShFileInfoW {
+    pub h_icon: u64,
+    pub i_icon: i32,
+    pub dw_attributes: u32,
+    pub sz_display_name: [u16; 260],
+    pub sz_type_name: [u16; 80],
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WaveFormatEx {
+    pub w_format_tag: u16,
+    pub n_channels: u16,
+    pub n_samples_per_sec: u32,
+    pub n_avg_bytes_per_sec: u32,
+    pub n_block_align: u16,
+    pub w_bits_per_sample: u16,
+    pub cb_size: u16,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WaveHdr {
+    pub lp_data: u64,
+    pub dw_buffer_length: u32,
+    pub dw_bytes_recorded: u32,
+    pub dw_user: u64,
+    pub dw_flags: u32,
+    pub dw_loops: u32,
+    pub lp_next: u64,
+    pub reserved: u64,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct JobObjectBasicLimitInformation {
+    pub per_process_user_time_limit: i64,
+    pub per_job_user_time_limit: i64,
+    pub limit_flags: u32,
+    pub minimum_working_set_size: u64,
+    pub maximum_working_set_size: u64,
+    pub active_process_limit: u32,
+    pub affinity: u64,
+    pub priority_class: u32,
+    pub scheduling_class: u32,
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct IoCounters {
+    pub read_operation_count: u64,
+    pub write_operation_count: u64,
+    pub other_operation_count: u64,
+    pub read_transfer_count: u64,
+    pub write_transfer_count: u64,
+    pub other_transfer_count: u64,
+}
+
+@repr(C)
+@derive(Eq, Show)
+pub struct JobObjectExtendedLimitInformation {
+    pub basic_limit_information: JobObjectBasicLimitInformation,
+    pub io_info: IoCounters,
+    pub process_memory_limit: u64,
+    pub job_memory_limit: u64,
+    pub peak_process_memory_used: u64,
+    pub peak_job_memory_used: u64,
+}
+
+pub fn zero_guid() -> Guid {
+    Guid {
+        data1: 0u32,
+        data2: 0u16,
+        data3: 0u16,
+        data4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+}
+
+pub fn make_top_down_bmi(width: i32, height: i32) -> BitmapInfo {
+    BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: std.mem.size_of<BitmapInfoHeader>().to_u32(),
+            bi_width: width,
+            bi_height: -height,
+            bi_planes: 1u16,
+            bi_bit_count: 32u16,
+            bi_compression: BI_RGB,
+            bi_size_image: 0u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0u32,
+            bi_clr_important: 0u32,
+        },
+        bmi_colors: [RgbQuad {
+            rgb_blue: 0u8,
+            rgb_green: 0u8,
+            rgb_red: 0u8,
+            rgb_reserved: 0u8,
+        }],
+    }
+}
+
+pub fn make_alpha_blend_function() -> BlendFunction {
+    BlendFunction {
+        blend_op: AC_SRC_OVER,
+        blend_flags: 0u8,
+        source_constant_alpha: 255u8,
+        alpha_format: AC_SRC_ALPHA,
+    }
+}
+
+pub fn make_pcm_wave_format(sample_rate: u32, channels: u16, bits_per_sample: u16) -> WaveFormatEx {
+    let block_align = channels * (bits_per_sample / 8u16)
+    WaveFormatEx {
+        w_format_tag: WAVE_FORMAT_PCM,
+        n_channels: channels,
+        n_samples_per_sec: sample_rate,
+        n_avg_bytes_per_sec: sample_rate * block_align.to_u32(),
+        n_block_align: block_align,
+        w_bits_per_sample: bits_per_sample,
+        cb_size: 0u16,
+    }
+}
+
+pub extern service User32 {
+    fn register_class_ex_w(wc: WndClassExW) -> u16 = "RegisterClassExW"
+    fn create_window_ex_w(
+        dw_ex_style: u32,
+        @ptr lp_class_name: [u16],
+        @ptr lp_window_name: [u16],
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: u64,
+        h_menu: u64,
+        h_instance: u64,
+        lp_param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn destroy_window(h_wnd: u64) -> i32 = "DestroyWindow"
+    fn def_window_proc_w(h_wnd: u64, msg: u32, w_param: u64, l_param: i64) -> i64 = "DefWindowProcW"
+    fn get_message_w(mut lp_msg: Msg, h_wnd: u64, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32 = "GetMessageW"
+    fn translate_message(lp_msg: Msg) -> i32 = "TranslateMessage"
+    fn dispatch_message_w(lp_msg: Msg) -> i64 = "DispatchMessageW"
+    fn post_message_w(h_wnd: u64, msg: u32, w_param: u64, l_param: i64) -> i32 = "PostMessageW"
+    fn post_quit_message(n_exit_code: i32) = "PostQuitMessage"
+    fn send_message_timeout_w(
+        h_wnd: u64,
+        msg: u32,
+        w_param: u64,
+        l_param: i64,
+        fu_flags: u32,
+        u_timeout: u32,
+        mut lpdw_result: u64,
+    ) -> i64 = "SendMessageTimeoutW"
+    fn set_window_long_ptr_w(h_wnd: u64, n_index: i32, dw_new_long: i64) -> i64 = "SetWindowLongPtrW"
+    fn get_window_long_ptr_w(h_wnd: u64, n_index: i32) -> i64 = "GetWindowLongPtrW"
+    fn get_window_long_w(h_wnd: u64, n_index: i32) -> i32 = "GetWindowLongW"
+    fn set_window_pos(
+        h_wnd: u64,
+        h_wnd_insert_after: u64,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32 = "SetWindowPos"
+    fn show_window(h_wnd: u64, n_cmd_show: i32) -> i32 = "ShowWindow"
+    fn is_window(h_wnd: u64) -> i32 = "IsWindow"
+    fn is_window_visible(h_wnd: u64) -> i32 = "IsWindowVisible"
+    fn set_foreground_window(h_wnd: u64) -> i32 = "SetForegroundWindow"
+    fn set_focus(h_wnd: u64) -> u64 = "SetFocus"
+    fn update_layered_window(
+        h_wnd: u64,
+        hdc_dst: u64,
+        ppt_dst: Point,
+        psize: Size,
+        hdc_src: u64,
+        ppt_src: Point,
+        cr_key: u32,
+        pblend: BlendFunction,
+        dw_flags: u32,
+    ) -> i32 = "UpdateLayeredWindow"
+    fn window_from_point(move pt: Point) -> u64 = "WindowFromPoint"
+    fn get_cursor_pos(mut lp_point: Point) -> i32 = "GetCursorPos"
+    fn client_to_screen(h_wnd: u64, mut lp_point: Point) -> i32 = "ClientToScreen"
+    fn get_window_rect(h_wnd: u64, mut lp_rect: Rect) -> i32 = "GetWindowRect"
+    fn get_window_thread_process_id(h_wnd: u64, mut lpdw_process_id: u32) -> u32 = "GetWindowThreadProcessId"
+    fn find_window_w(@ptr lp_class_name: Option<[u16]>, @ptr lp_window_name: Option<[u16]>) -> u64 = "FindWindowW"
+    fn find_window_ex_w(
+        h_wnd_parent: u64,
+        h_wnd_child_after: u64,
+        @ptr lpsz_class: Option<[u16]>,
+        @ptr lpsz_window: Option<[u16]>,
+    ) -> u64 = "FindWindowExW"
+    fn enum_windows(lp_enum_func: u64, l_param: i64) -> i32 = "EnumWindows"
+    fn enum_display_monitors(hdc: u64, lprc_clip: u64, lpfn_enum: u64, dw_data: i64) -> i32 = "EnumDisplayMonitors"
+    fn get_monitor_info_w(h_monitor: u64, mut lpmi: MonitorInfoExW) -> i32 = "GetMonitorInfoW"
+    fn load_cursor_w(h_instance: u64, lp_cursor_name: u64) -> u64 = "LoadCursorW"
+    fn register_window_message_w(@ptr lp_string: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn set_timer(h_wnd: u64, n_id_event: u64, u_elapse: u32, lp_timer_func: u64) -> u64 = "SetTimer"
+    fn kill_timer(h_wnd: u64, u_id_event: u64) -> i32 = "KillTimer"
+    fn track_mouse_event(mut lp_event_track: TrackMouseEvent) -> i32 = "TrackMouseEvent"
+    fn set_capture(h_wnd: u64) -> u64 = "SetCapture"
+    fn release_capture() -> i32 = "ReleaseCapture"
+    fn get_key_state(n_virt_key: i32) -> i16 = "GetKeyState"
+    fn create_icon_indirect(piconinfo: IconInfo) -> u64 = "CreateIconIndirect"
+    fn destroy_icon(h_icon: u64) -> i32 = "DestroyIcon"
+    fn draw_icon_ex(
+        hdc: u64,
+        x_left: i32,
+        y_top: i32,
+        h_icon: u64,
+        cx_width: i32,
+        cy_width: i32,
+        istep_if_ani_cur: u32,
+        hbr_flicker_free_draw: u64,
+        di_flags: u32,
+    ) -> i32 = "DrawIconEx"
+    fn get_icon_info(h_icon: u64, mut piconinfo: IconInfo) -> i32 = "GetIconInfo"
+    fn set_process_dpi_awareness_context(value: i64) -> i32 = "SetProcessDpiAwarenessContext"
+}
+
+pub extern service Gdi32 {
+    fn get_dc(h_wnd: u64) -> u64 = "GetDC"
+    fn release_dc(h_wnd: u64, h_dc: u64) -> i32 = "ReleaseDC"
+    fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(hdc: u64) -> i32 = "DeleteDC"
+    fn create_dib_section(
+        hdc: u64,
+        pbmi: BitmapInfo,
+        usage: u32,
+        mut ppv_bits: u64,
+        h_section: u64,
+        offset: u32,
+    ) -> u64 = "CreateDIBSection"
+    fn create_bitmap(
+        n_width: i32,
+        n_height: i32,
+        n_planes: u32,
+        n_bit_count: u32,
+        @ptr lp_bits: Option<[u8]>,
+    ) -> u64 = "CreateBitmap"
+    fn select_object(hdc: u64, h: u64) -> u64 = "SelectObject"
+    fn delete_object(ho: u64) -> i32 = "DeleteObject"
+    fn get_di_bits(
+        hdc: u64,
+        hbm: u64,
+        start: u32,
+        c_lines: u32,
+        @ptr mut lpv_bits: [u8],
+        mut lpbmi: BitmapInfo,
+        usage: u32,
+    ) -> i32 = "GetDIBits"
+    fn get_object_w(h: u64, c: i32, mut pv: Bitmap) -> i32 = "GetObjectW"
+    fn create_rect_rgn(x1: i32, y1: i32, x2: i32, y2: i32) -> u64 = "CreateRectRgn"
+    fn combine_rgn(hrgn_dst: u64, hrgn_src1: u64, hrgn_src2: u64, i_mode: i32) -> i32 = "CombineRgn"
+    fn get_window_rgn(h_wnd: u64, h_rgn: u64) -> i32 = "GetWindowRgn"
+    fn set_window_rgn(h_wnd: u64, h_rgn: u64, b_redraw: i32) -> i32 = "SetWindowRgn"
+    fn invalidate_rect(h_wnd: u64, lp_rect: u64, b_erase: i32) -> i32 = "InvalidateRect"
+    fn redraw_window(h_wnd: u64, lprc_update: u64, hrgn_update: u64, flags: u32) -> i32 = "RedrawWindow"
+}
+
+pub extern service Dwmapi {
+    fn dwm_set_window_attribute(
+        h_wnd: u64,
+        dw_attribute: u32,
+        @ptr pv_attribute: [u32],
+        cb_attribute: u32,
+    ) -> i32 = "DwmSetWindowAttribute"
+}
+
+pub extern service Shcore {
+    fn get_dpi_for_monitor(
+        h_monitor: u64,
+        dpi_type: u32,
+        mut dpi_x: u32,
+        mut dpi_y: u32,
+    ) -> i32 = "GetDpiForMonitor"
+}
+
+pub extern service Shell32 {
+    fn shell_notify_icon_w(dw_message: u32, lp_data: NotifyIconDataW) -> i32 = "Shell_NotifyIconW"
+    fn shell_execute_w(
+        h_wnd: u64,
+        @ptr lp_operation: Option<[u16]>,
+        @ptr lp_file: [u16],
+        @ptr lp_parameters: Option<[u16]>,
+        @ptr lp_directory: Option<[u16]>,
+        n_show_cmd: i32,
+    ) -> u64 = "ShellExecuteW"
+    fn sh_get_file_info_w(
+        @ptr psz_path: [u16],
+        dw_file_attributes: u32,
+        mut psfi: ShFileInfoW,
+        cb_file_info: u32,
+        u_flags: u32,
+    ) -> u64 = "SHGetFileInfoW"
+    fn sh_create_item_from_parsing_name(
+        @ptr psz_path: [u16],
+        pbc: u64,
+        riid: Guid,
+        mut ppv: u64,
+    ) -> i32 = "SHCreateItemFromParsingName"
+    fn drag_accept_files(h_wnd: u64, f_accept: i32) = "DragAcceptFiles"
+    fn drag_query_file_count(
+        h_drop: u64,
+        i_file: u32,
+        lpsz_file: u64,
+        cch: u32,
+    ) -> u32 = "DragQueryFileW"
+    fn drag_query_file_w(
+        h_drop: u64,
+        i_file: u32,
+        @ptr mut lpsz_file: [u16],
+        cch: u32,
+    ) -> u32 = "DragQueryFileW"
+    fn drag_query_point(h_drop: u64, mut ppt: Point) -> i32 = "DragQueryPoint"
+    fn drag_finish(h_drop: u64) = "DragFinish"
+}
+
+pub extern service Ole32 {
+    fn co_initialize_ex(pv_reserved: u64, dw_co_init: u32) -> i32 = "CoInitializeEx"
+    fn co_uninitialize() = "CoUninitialize"
+    fn co_create_instance(
+        rclsid: Guid,
+        p_unk_outer: u64,
+        dw_cls_context: u32,
+        riid: Guid,
+        mut ppv: u64,
+    ) -> i32 = "CoCreateInstance"
+    fn co_task_mem_free(pv: u64) = "CoTaskMemFree"
+}
+
+pub extern service Kernel32 {
+    fn get_module_handle_w(@ptr lp_module_name: Option<[u16]>) -> u64 = "GetModuleHandleW"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn open_process(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> u64 = "OpenProcess"
+    fn close_handle(h_object: u64) -> i32 = "CloseHandle"
+    fn virtual_alloc_ex(
+        h_process: u64,
+        lp_address: u64,
+        dw_size: u64,
+        fl_allocation_type: u32,
+        fl_protect: u32,
+    ) -> u64 = "VirtualAllocEx"
+    fn virtual_free_ex(
+        h_process: u64,
+        lp_address: u64,
+        dw_size: u64,
+        dw_free_type: u32,
+    ) -> i32 = "VirtualFreeEx"
+    fn read_process_memory(
+        h_process: u64,
+        lp_base_address: u64,
+        @ptr mut lp_buffer: [u8],
+        n_size: u64,
+        mut lp_number_of_bytes_read: u64,
+    ) -> i32 = "ReadProcessMemory"
+    fn write_process_memory(
+        h_process: u64,
+        lp_base_address: u64,
+        @ptr lp_buffer: [u8],
+        n_size: u64,
+        mut lp_number_of_bytes_written: u64,
+    ) -> i32 = "WriteProcessMemory"
+    fn create_job_object_w(lp_job_attributes: u64, @ptr lp_name: Option<[u16]>) -> u64 = "CreateJobObjectW"
+    fn set_information_job_object(
+        h_job: u64,
+        job_object_information_class: u32,
+        lp_job_object_information: JobObjectExtendedLimitInformation,
+        cb_job_object_information_length: u32,
+    ) -> i32 = "SetInformationJobObject"
+    fn assign_process_to_job_object(h_job: u64, h_process: u64) -> i32 = "AssignProcessToJobObject"
+    fn terminate_job_object(h_job: u64, u_exit_code: u32) -> i32 = "TerminateJobObject"
+    fn create_event_w(
+        lp_event_attributes: u64,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        @ptr lp_name: Option<[u16]>,
+    ) -> u64 = "CreateEventW"
+    fn wait_for_single_object(h_handle: u64, dw_milliseconds: u32) -> u32 = "WaitForSingleObject"
+}
+
+pub extern service Wtsapi32 {
+    fn wts_register_session_notification(h_wnd: u64, dw_flags: u32) -> i32 = "WTSRegisterSessionNotification"
+    fn wts_unregister_session_notification(h_wnd: u64) -> i32 = "WTSUnRegisterSessionNotification"
+}
+
+pub extern service Winmm {
+    fn wave_out_open(
+        mut phwo: u64,
+        u_device_id: u32,
+        pwfx: WaveFormatEx,
+        dw_callback: u64,
+        dw_instance: u64,
+        fdw_open: u32,
+    ) -> u32 = "waveOutOpen"
+    fn wave_out_prepare_header(hwo: u64, mut pwh: WaveHdr, cbwh: u32) -> u32 = "waveOutPrepareHeader"
+    fn wave_out_write(hwo: u64, mut pwh: WaveHdr, cbwh: u32) -> u32 = "waveOutWrite"
+    fn wave_out_unprepare_header(hwo: u64, mut pwh: WaveHdr, cbwh: u32) -> u32 = "waveOutUnprepareHeader"
+    fn wave_out_reset(hwo: u64) -> u32 = "waveOutReset"
+    fn wave_out_close(hwo: u64) -> u32 = "waveOutClose"
+}

@@ -1,0 +1,67 @@
+namespace tiledock.core
+
+test "default dark loads expected palette and tokens" {
+    let theme = Theme.default_dark()
+    assert theme.dock_bg.to_array() == [20u8, 22u8, 29u8, 204u8]
+    assert theme.panel_bg.to_array() == [22u8, 25u8, 34u8, 237u8]
+    assert theme.accent.to_array() == [99u8, 179u8, 255u8, 255u8]
+    assert theme.dock_border.to_array() == [255u8, 255u8, 255u8, 36u8]
+    assert DOCK_RADIUS == 24.0f32
+    assert TILE_RADIUS == 20.0f32
+    assert PANEL_RADIUS == 20.0f32
+    assert UNLOCKED_BORDER.to_array() == [245u8, 176u8, 65u8, 228u8]
+}
+
+test "text measurement and truncation fit budget" {
+    let theme = Theme.default_dark()
+    let w_short = theme.measure_text("Games", 13.0f32, true)
+    let w_long = theme.measure_text("Very Long Application Name Studio Suite", 13.0f32, true)
+    assert w_short > 0.0f32
+    assert w_long > w_short
+
+    let budget = 80.0f32
+    let truncated = theme.truncate_single_line(
+        "Very Long Application Name Studio Suite",
+        budget,
+        13.0f32,
+        false,
+    )
+    assert truncated.ends_with("\u{2026}")
+    assert theme.measure_text(truncated, 13.0f32, false) <= budget + 0.5f32
+}
+
+test "wrap two lines wraps words and long tokens cleanly" {
+    let theme = Theme.default_dark()
+    let lines = theme.wrap_two_lines("Photo Viewer Studio Pro Edition Extra", 84.0f32, 12.0f32, false)
+    assert lines.len() == 2u64
+    for line in lines {
+        assert theme.measure_text(line, 12.0f32, false) <= 85.0f32
+    }
+
+    let long_token = theme.wrap_two_lines("Screenshot_2026_SuperLongFilename.jpg", 82.0f32, 11.5f32, false)
+    assert long_token.len() == 2u64
+    assert long_token[1].ends_with("\u{2026}")
+}
+
+test "without fonts degrades gracefully" {
+    let theme = Theme.without_fonts()
+    assert theme.measure_text("Work", 12.0f32, false) > 0.0f32
+    let lines = theme.wrap_two_lines("Desktop Archive Organized Folder", 70.0f32, 12.0f32, false)
+    assert !lines.is_empty() && lines.len() <= 2u64
+    let r = theme.rasterize_line("Work", 12.0f32, false)
+    assert r.width > 0.0f32 && r.height > 0.0f32 && r.glyphs.is_empty()
+}
+
+test "theme text helpers handle nan and infinite inputs safely" {
+    let theme = Theme.default_dark()
+    let bad_vals = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -50.0f32, 0.0f32]
+    for bad in bad_vals {
+        assert std.f32.is_finite(theme.line_height(bad, false))
+        assert std.f32.is_finite(theme.ascent(bad, true))
+        assert std.f32.is_finite(theme.measure_text("Hello", bad, false))
+        let _ = theme.truncate_single_line("Hello World", bad, bad, false)
+        let _ = theme.wrap_two_lines("Hello World Example", bad, bad, true)
+        let r = theme.rasterize_line("Hi", bad, false)
+        assert std.f32.is_finite(r.width) && std.f32.is_finite(r.height)
+    }
+}

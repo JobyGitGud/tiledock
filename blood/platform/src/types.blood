@@ -1,0 +1,131 @@
+namespace tiledock.platform
+
+@derive(Copy, Eq, Show)
+pub enum PlatformErrorKind {
+    Win32,
+    Launch,
+    Media,
+    Io,
+    Malformed,
+}
+
+@derive(Eq, Show)
+pub struct PlatformError {
+    pub kind: PlatformErrorKind,
+    pub message: str,
+}
+
+pub fn PlatformError.win32(message: str) -> PlatformError {
+    PlatformError { kind: .Win32, message: message.clone() }
+}
+
+pub fn PlatformError.launch(message: str) -> PlatformError {
+    PlatformError { kind: .Launch, message: message.clone() }
+}
+
+pub fn PlatformError.media(message: str) -> PlatformError {
+    PlatformError { kind: .Media, message: message.clone() }
+}
+
+pub fn PlatformError.io(message: str) -> PlatformError {
+    PlatformError { kind: .Io, message: message.clone() }
+}
+
+pub fn PlatformError.malformed(message: str) -> PlatformError {
+    PlatformError { kind: .Malformed, message: message.clone() }
+}
+
+pub fn clamp_u8_rounded(v: f64) -> u8 {
+    let clamped = std.num.clamp(v, 0.0, 255.0)
+    (clamped + 0.5).to_u8()
+}
+
+pub fn path_extension_lower(path: str) -> Option<str> {
+    match tiledock.core.path_extension(path) {
+        .Some(ext) => .Some(tiledock.core.to_ascii_lower(ext)),
+        .None => .None,
+    }
+}
+
+pub fn contains_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn utf8_to_utf16_nul(s: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(s.len() + 1u64)
+    for cp in s.chars() {
+        if cp == 0u32 {
+            continue
+        }
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            out.push(hi)
+            out.push(lo)
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+pub fn utf8_to_utf16_nul_checked(s: str, field: str) -> Vec<u16> fails { PlatformError } {
+    if contains_nul(s) {
+        fail PlatformError.launch("Invalid NUL byte in ${field}")
+    }
+    utf8_to_utf16_nul(s)
+}
+
+pub fn utf16_to_utf8(units: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u == 0u16 {
+            break
+        }
+        let cp: u32 = if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len() {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                i = i + 1u64
+                0x10000u32 + (((u.to_u32() - 0xD800u32) << 10u32) | (lo.to_u32() - 0xDC00u32))
+            } else {
+                0xFFFDu32
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            0xFFFDu32
+        } else {
+            u.to_u32()
+        }
+        push_utf8_codepoint(mut out, cp)
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "tiledock.render"
+    version: "0.3.0"
+    deps: [
+        Dep { name: "tiledock.core", source: .Path { path: "../core" } }
+    ]
+}

@@ -1,0 +1,139 @@
+namespace tiledock
+
+pub const APP_VERSION: str = "0.3.0"
+
+pub fn parse_cli_args(args: [str]) -> tiledock.core.CliCommand {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--worker" {
+            return .RunWorker
+        } else if arg == "--no-watchdog" {
+            return .RunDirect
+        } else if arg == "--restore-icons" {
+            return .RestoreIcons
+        } else if arg == "--version" || arg == "-V" {
+            return .Version
+        } else if arg == "--help" || arg == "-h" {
+            return .Help
+        } else if arg == "--snapshot" {
+            let dir = if i + 1u64 < args.len() {
+                args[i + 1u64].clone()
+            } else {
+                "snapshots"
+            }
+            return .Snapshot { out_dir: dir }
+        } else if arg == "--snapshot-demo" {
+            let dir = if i + 1u64 < args.len() {
+                args[i + 1u64].clone()
+            } else {
+                "snapshots-demo"
+            }
+            return .SnapshotDemo { out_dir: dir }
+        }
+        i = i + 1u64
+    }
+    .Run
+}
+
+pub fn format_version_text() -> str {
+    let core_v = APP_VERSION
+    let render_v = tiledock.render.package_version()
+    let plat_v = tiledock.platform.version()
+    "TileDock Pure Blood ${core_v} (render ${render_v}, platform ${plat_v})"
+}
+
+pub fn format_help_text() -> str {
+    "TileDock ${APP_VERSION} (Pure Blood)\nUsage:\n  tiledock [--worker | --no-watchdog]\n  tiledock --restore-icons\n  tiledock --snapshot [OUT_DIR]\n  tiledock --snapshot-demo [OUT_DIR]\n  tiledock --version | --help"
+}
+
+pub fn run_snapshot_demo_to(
+    out_dir: str,
+    monitor: tiledock.core.MonitorInfo,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { tiledock.core.AppError }
+{
+    try {
+        tiledock.render.run_snapshot_demo(monitor, out_dir)?
+    } catch {
+        _ => fail tiledock.core.AppError.Io { message: "Failed to write snapshot demo PNGs to ${out_dir}" },
+    }
+}
+
+pub fn run_snapshot_for_config(
+    cfg: tiledock.core.AppConfig,
+    monitor: tiledock.core.MonitorInfo,
+    icons: tiledock.render.IconStore,
+    out_dir: str,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { tiledock.core.AppError }
+{
+    try {
+        tiledock.render.run_snapshot(cfg, monitor, icons, out_dir)?
+    } catch {
+        _ => fail tiledock.core.AppError.Io { message: "Failed to write snapshot PNGs to ${out_dir}" },
+    }
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out("${text}\n")?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 0u8,
+    }
+}
+
+pub fn run_portable_command(
+    cmd: tiledock.core.CliCommand,
+) -> Option<u8>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    match cmd {
+        .Version => {
+            print_line(format_version_text())
+            .Some(0u8)
+        }
+        .Help => {
+            print_line(format_help_text())
+            .Some(0u8)
+        }
+        .SnapshotDemo { out_dir } => {
+            let mon = tiledock.core.MonitorInfo.fallback_primary()
+            let res = try {
+                let written = run_snapshot_demo_to(out_dir, mon)?
+                for i in 0u64..written.len() {
+                    print_line("wrote ${written[i]}")
+                }
+                0u8
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("tiledock error: ${e.display()}")
+                    1u8
+                }
+            }
+            .Some(res)
+        }
+        .Snapshot { out_dir } => {
+            let mon = tiledock.core.MonitorInfo.fallback_primary()
+            let (cfg, _warn) = tiledock.core.load_or_create_config_safe()
+            let icons = tiledock.render.IconStore.synthetic()
+            let res = try {
+                let written = run_snapshot_for_config(cfg, mon, icons, out_dir)?
+                for i in 0u64..written.len() {
+                    print_line("wrote ${written[i]}")
+                }
+                0u8
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("tiledock error: ${e.display()}")
+                    1u8
+                }
+            }
+            .Some(res)
+        }
+        _ => .None,
+    }
+}

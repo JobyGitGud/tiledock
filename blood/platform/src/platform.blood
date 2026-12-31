@@ -1,0 +1,5 @@
+namespace tiledock.platform
+
+pub fn version() -> str {
+    "0.3.0"
+}

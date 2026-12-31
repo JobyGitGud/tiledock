@@ -1,0 +1,597 @@
+namespace tiledock.platform.media
+
+pub const MEDIA_SLOT_PREVIEW: u64 = 0u64
+pub const MEDIA_SLOT_VIEWER: u64 = 1u64
+
+pub const MAX_GIF_FRAMES: u64 = 240u64
+pub const MAX_STATIC_IMAGE_FILE_BYTES: u64 = 33554432u64
+pub const MAX_GIF_FILE_BYTES: u64 = 26214400u64
+pub const MAX_DECODE_DIMENSION: u32 = 16384u32
+pub const MAX_DECODE_ALLOC_BYTES: u64 = 67108864u64
+pub const MAX_GIF_ANIMATION_MEMORY_BYTES: u64 = 50331648u64
+
+pub const VIDEO_TARGET_FPS: u32 = 24u32
+pub const MAX_PNG_CHUNK_LEN: u64 = 67108864u64
+pub const MAX_SPLITTER_BUF_BYTES: u64 = 33554432u64
+
+pub const AUDIO_NUM_BUFFERS: u64 = 4u64
+pub const AUDIO_BUF_BYTES: u64 = 8192u64
+pub const AUDIO_SAMPLE_RATE: u32 = 44100u32
+pub const AUDIO_CHANNELS: u16 = 2u16
+pub const AUDIO_BITS_PER_SAMPLE: u16 = 16u16
+
+@derive(Copy, Eq, Show)
+pub enum MediaPlaybackMode {
+    StaticImage,
+    AnimatedGif,
+    VideoStream,
+    ShellVideoThumbnailFallback,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaDispatchPlan {
+    pub slot_id: u64,
+    pub mode: MediaPlaybackMode,
+    pub max_w: u32,
+    pub max_h: u32,
+    pub start_audio: bool,
+}
+
+@derive(Eq, Show)
+pub struct PngStreamSplitter {
+    pub buf: Vec<u8>,
+    pub max_buf_bytes: u64,
+}
+
+pub fn PngStreamSplitter.new() -> PngStreamSplitter {
+    PngStreamSplitter.with_max_bytes(MAX_SPLITTER_BUF_BYTES)
+}
+
+pub fn PngStreamSplitter.with_max_bytes(max_buf_bytes: u64) -> PngStreamSplitter {
+    PngStreamSplitter {
+        buf: Vec.new<u8>(),
+        max_buf_bytes: if max_buf_bytes < 64u64 { 64u64 } else { max_buf_bytes },
+    }
+}
+
+pub fn PngStreamSplitter.buffered_len(s: PngStreamSplitter) -> u64 {
+    s.buf.len()
+}
+
+pub fn PngStreamSplitter.push(mut s: PngStreamSplitter, bytes: [u8]) {
+    if s.buf.len() + bytes.len() > s.max_buf_bytes {
+        s.buf.clear()
+        if bytes.len() > s.max_buf_bytes {
+            return
+        }
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        s.buf.push(bytes[i])
+        i = i + 1u64
+    }
+}
+
+priv fn find_png_signature(buf: [u8]) -> Option<u64> {
+    if buf.len() < 8u64 {
+        return .None
+    }
+    let limit = buf.len() - 8u64
+    let i: u64 = 0u64
+    while i <= limit {
+        if buf[i] == 0x89u8
+            && buf[i + 1u64] == 0x50u8
+            && buf[i + 2u64] == 0x4Eu8
+            && buf[i + 3u64] == 0x47u8
+            && buf[i + 4u64] == 0x0Du8
+            && buf[i + 5u64] == 0x0Au8
+            && buf[i + 6u64] == 0x1Au8
+            && buf[i + 7u64] == 0x0Au8
+        {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn drain_prefix(mut buf: Vec<u8>, count: u64) -> Vec<u8> {
+    let take_n = std.num.min(count, buf.len())
+    let head = Vec.with_capacity<u8>(take_n)
+    let tail = Vec.with_capacity<u8>(buf.len() - take_n)
+    let i: u64 = 0u64
+    while i < take_n {
+        head.push(buf[i])
+        i = i + 1u64
+    }
+    while i < buf.len() {
+        tail.push(buf[i])
+        i = i + 1u64
+    }
+    buf = tail
+    head
+}
+
+priv fn drop_prefix(mut buf: Vec<u8>, count: u64) {
+    let skip = std.num.min(count, buf.len())
+    let tail = Vec.with_capacity<u8>(buf.len() - skip)
+    let i = skip
+    while i < buf.len() {
+        tail.push(buf[i])
+        i = i + 1u64
+    }
+    buf = tail
+}
+
+pub fn PngStreamSplitter.next_frame(mut s: PngStreamSplitter) -> Option<Vec<u8>> {
+    while true {
+        let .Some(sig_pos) = find_png_signature(s.buf) else {
+            return .None
+        }
+        if sig_pos > 0u64 {
+            drop_prefix(mut s.buf, sig_pos)
+        }
+        if s.buf.len() < 8u64 {
+            return .None
+        }
+        let offset: u64 = 8u64
+        let resync = false
+        while true {
+            if s.buf.len() < offset + 8u64 {
+                return .None
+            }
+            let chunk_len = (s.buf[offset].to_u64() << 24u64)
+                | (s.buf[offset + 1u64].to_u64() << 16u64)
+                | (s.buf[offset + 2u64].to_u64() << 8u64)
+                | s.buf[offset + 3u64].to_u64()
+            if chunk_len > MAX_PNG_CHUNK_LEN {
+                drop_prefix(mut s.buf, 1u64)
+                resync = true
+                break
+            }
+            let is_iend = s.buf[offset + 4u64] == 0x49u8
+                && s.buf[offset + 5u64] == 0x45u8
+                && s.buf[offset + 6u64] == 0x4Eu8
+                && s.buf[offset + 7u64] == 0x44u8
+            let next_offset = offset + 12u64 + chunk_len
+            if s.buf.len() < next_offset {
+                return .None
+            }
+            offset = next_offset
+            if is_iend {
+                let frame = drain_prefix(mut s.buf, offset)
+                return .Some(move frame)
+            }
+        }
+        if !resync {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn aspect_fit_dims(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if orig_w == 0u32 || orig_h == 0u32 {
+        return (1u32, 1u32)
+    }
+    let mw = if max_w == 0u32 { 1u32 } else { max_w }
+    let mh = if max_h == 0u32 { 1u32 } else { max_h }
+    if orig_w <= mw && orig_h <= mh {
+        return (orig_w, orig_h)
+    }
+    let sx = mw.to_f64() / orig_w.to_f64()
+    let sy = mh.to_f64() / orig_h.to_f64()
+    let scale = std.num.min(sx, sy)
+    let raw_w = (orig_w.to_f64() * scale + 0.5).to_u32()
+    let raw_h = (orig_h.to_f64() * scale + 0.5).to_u32()
+    let tw = std.num.clamp(raw_w, 1u32, mw)
+    let th = std.num.clamp(raw_h, 1u32, mh)
+    (tw, th)
+}
+
+pub fn clamp_gif_delay_ms(numer_ms: u32, denom: u32) -> u64 {
+    let raw_ms = if denom == 0u32 {
+        numer_ms.to_u64()
+    } else {
+        numer_ms.to_u64() / denom.to_u64()
+    }
+    if raw_ms < 20u64 {
+        80u64
+    } else if raw_ms > 5000u64 {
+        5000u64
+    } else {
+        raw_ms
+    }
+}
+
+pub fn validate_static_image_limits(file_bytes: u64, width: u32, height: u32) -> bool {
+    if file_bytes == 0u64 || file_bytes > MAX_STATIC_IMAGE_FILE_BYTES {
+        return false
+    }
+    if width == 0u32 || height == 0u32 || width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
+        return false
+    }
+    width.to_u64() * height.to_u64() * 4u64 <= MAX_DECODE_ALLOC_BYTES
+}
+
+pub fn validate_gif_limits(
+    file_bytes: u64,
+    width: u32,
+    height: u32,
+    frame_count: u64,
+    total_rgba_bytes: u64,
+) -> bool {
+    if file_bytes == 0u64 || file_bytes > MAX_GIF_FILE_BYTES {
+        return false
+    }
+    if width == 0u32 || height == 0u32 || width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
+        return false
+    }
+    if width.to_u64() * height.to_u64() * 4u64 > MAX_DECODE_ALLOC_BYTES {
+        return false
+    }
+    frame_count <= MAX_GIF_FRAMES && total_rgba_bytes <= MAX_GIF_ANIMATION_MEMORY_BYTES
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaStartOptions {
+    pub max_w: u32,
+    pub max_h: u32,
+    pub muted: bool = true,
+    pub ffmpeg_available: bool = false,
+}
+
+pub fn select_media_dispatch(
+    slot_id: u64,
+    path: str,
+    kind: tiledock.core.ItemKind,
+    opts: MediaStartOptions,
+) -> MediaDispatchPlan {
+    let clamped_w = if opts.max_w < 32u32 { 32u32 } else { opts.max_w }
+    let clamped_h = if opts.max_h < 32u32 { 32u32 } else { opts.max_h }
+    let mode = if kind is .Video {
+        if opts.ffmpeg_available {
+            MediaPlaybackMode.VideoStream
+        } else {
+            MediaPlaybackMode.ShellVideoThumbnailFallback
+        }
+    } else if tiledock.core.is_gif_path(path) {
+        MediaPlaybackMode.AnimatedGif
+    } else {
+        MediaPlaybackMode.StaticImage
+    }
+    let start_audio = (mode is .VideoStream) && !opts.muted
+    MediaDispatchPlan {
+        slot_id,
+        mode,
+        max_w: clamped_w,
+        max_h: clamped_h,
+        start_audio,
+    }
+}
+
+pub fn ffmpeg_video_args(path: str, max_w: u32, max_h: u32) -> Vec<str> {
+    let vf = "fps=${VIDEO_TARGET_FPS},scale=w=${max_w}:h=${max_h}:force_original_aspect_ratio=decrease"
+    let args = Vec.with_capacity<str>(13u64)
+    args.push("-v")
+    args.push("error")
+    args.push("-stream_loop")
+    args.push("-1")
+    args.push("-i")
+    args.push(path.clone())
+    args.push("-an")
+    args.push("-vf")
+    args.push(move vf)
+    args.push("-f")
+    args.push("image2pipe")
+    args.push("-vcodec")
+    args.push("png")
+    args.push("-")
+    args
+}
+
+pub fn ffmpeg_audio_args(path: str) -> Vec<str> {
+    let args = Vec.with_capacity<str>(13u64)
+    args.push("-v")
+    args.push("error")
+    args.push("-stream_loop")
+    args.push("-1")
+    args.push("-i")
+    args.push(path.clone())
+    args.push("-vn")
+    args.push("-f")
+    args.push("s16le")
+    args.push("-ac")
+    args.push("2")
+    args.push("-ar")
+    args.push("44100")
+    args.push("pipe:1")
+    args
+}
+
+pub fn ffmpeg_candidate_paths(local_app_data: Option<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("ffmpeg")
+    if local_app_data is .Some(lad) {
+        if !lad.is_empty() {
+            out.push("${lad}\\Microsoft\\WinGet\\Links\\ffmpeg.exe")
+        }
+    }
+    out.push(r#"C:\ffmpeg\bin\ffmpeg.exe"#)
+    out.push(r#"C:\Program Files\ffmpeg\bin\ffmpeg.exe"#)
+    out.push(r#"C:\ProgramData\chocolatey\bin\ffmpeg.exe"#)
+    out
+}
+
+@derive(Eq, Show)
+pub struct PlaybackSlotState {
+    pub slot_id: u64,
+    pub generation: u64,
+    pub current_path: Option<str>,
+    pub current_kind: Option<tiledock.core.ItemKind>,
+    pub active_mode: Option<MediaPlaybackMode>,
+    pub cancelled: bool,
+    pub paused: bool,
+    pub muted: bool,
+    pub audio_active: bool,
+    pub frame: Option<tiledock.core.MediaFrame>,
+}
+
+pub fn PlaybackSlotState.new(slot_id: u64) -> PlaybackSlotState {
+    PlaybackSlotState {
+        slot_id,
+        generation: 0u64,
+        current_path: .None,
+        current_kind: .None,
+        active_mode: .None,
+        cancelled: false,
+        paused: false,
+        muted: true,
+        audio_active: false,
+        frame: .None,
+    }
+}
+
+@overflow(wrap)
+pub fn PlaybackSlotState.stop(mut s: PlaybackSlotState) {
+    s.generation = s.generation + 1u64
+    s.cancelled = true
+    s.audio_active = false
+    s.current_path = .None
+    s.current_kind = .None
+    s.active_mode = .None
+    s.frame = .None
+    s.paused = false
+    s.muted = true
+}
+
+pub fn PlaybackSlotState.start(
+    mut s: PlaybackSlotState,
+    path: str,
+    kind: tiledock.core.ItemKind,
+    opts: MediaStartOptions,
+) -> MediaDispatchPlan {
+    s.stop()
+    let plan = select_media_dispatch(s.slot_id, path, kind, opts)
+    s.cancelled = false
+    s.current_path = .Some(path.clone())
+    s.current_kind = .Some(kind)
+    s.active_mode = .Some(plan.mode)
+    s.muted = opts.muted
+    s.paused = false
+    s.audio_active = plan.start_audio
+    plan
+}
+
+pub fn PlaybackSlotState.set_muted(mut s: PlaybackSlotState, muted: bool) {
+    s.muted = muted
+    if s.frame is .Some(f) {
+        let updated = tiledock.core.MediaFrame { muted, ..f.clone() }
+        s.frame = .Some(move updated)
+    }
+    if muted {
+        s.audio_active = false
+    } else if s.active_mode is .Some(.VideoStream) && !s.paused && !s.cancelled {
+        s.audio_active = true
+    }
+}
+
+pub fn PlaybackSlotState.set_paused(mut s: PlaybackSlotState, paused: bool) {
+    s.paused = paused
+    if s.frame is .Some(f) {
+        let updated = tiledock.core.MediaFrame { paused, ..f.clone() }
+        s.frame = .Some(move updated)
+    }
+    if paused {
+        s.audio_active = false
+    } else if s.active_mode is .Some(.VideoStream) && !s.muted && !s.cancelled {
+        s.audio_active = true
+    }
+}
+
+pub fn PlaybackSlotState.publish(
+    mut s: PlaybackSlotState,
+    generation: u64,
+    move frame: tiledock.core.MediaFrame,
+) -> bool {
+    if s.cancelled || s.generation != generation {
+        return false
+    }
+    s.frame = .Some(move frame)
+    true
+}
+
+@derive(Eq, Show)
+pub struct MediaEngine {
+    pub notify_hwnd: u64,
+    pub ffmpeg_available: bool,
+    pub preview: PlaybackSlotState,
+    pub viewer: PlaybackSlotState,
+}
+
+pub fn MediaEngine.new(notify_hwnd: u64, ffmpeg_available: bool) -> MediaEngine {
+    MediaEngine {
+        notify_hwnd,
+        ffmpeg_available,
+        preview: PlaybackSlotState.new(MEDIA_SLOT_PREVIEW),
+        viewer: PlaybackSlotState.new(MEDIA_SLOT_VIEWER),
+    }
+}
+
+pub fn MediaEngine.start_preview(
+    mut e: MediaEngine,
+    path: str,
+    kind: tiledock.core.ItemKind,
+    max_px: u32,
+    muted: bool,
+) -> MediaDispatchPlan {
+    e.preview.start(path, kind, MediaStartOptions {
+        max_w: max_px,
+        max_h: max_px,
+        muted,
+        ffmpeg_available: e.ffmpeg_available,
+    })
+}
+
+pub fn MediaEngine.start_viewer(
+    mut e: MediaEngine,
+    path: str,
+    kind: tiledock.core.ItemKind,
+    max_w: u32,
+    max_h: u32,
+    muted: bool,
+) -> MediaDispatchPlan {
+    e.viewer.start(path, kind, MediaStartOptions {
+        max_w,
+        max_h,
+        muted,
+        ffmpeg_available: e.ffmpeg_available,
+    })
+}
+
+pub fn MediaEngine.set_preview_muted(mut e: MediaEngine, muted: bool) {
+    e.preview.set_muted(muted)
+}
+
+pub fn MediaEngine.set_viewer_muted(mut e: MediaEngine, muted: bool) {
+    e.viewer.set_muted(muted)
+}
+
+pub fn MediaEngine.set_viewer_paused(mut e: MediaEngine, paused: bool) {
+    e.viewer.set_paused(paused)
+}
+
+pub fn MediaEngine.stop_preview(mut e: MediaEngine) {
+    e.preview.stop()
+}
+
+pub fn MediaEngine.stop_viewer(mut e: MediaEngine) {
+    e.viewer.stop()
+}
+
+pub fn MediaEngine.stop_all(mut e: MediaEngine) {
+    e.preview.stop()
+    e.viewer.stop()
+}
+
+pub fn is_wavehdr_safe_to_free(dw_flags: u32, unprepare_rc: u32) -> bool {
+    if (dw_flags & tiledock.platform.win32.WHDR_INQUEUE) != 0u32 {
+        return false
+    }
+    if (dw_flags & tiledock.platform.win32.WHDR_PREPARED) != 0u32 {
+        return unprepare_rc == tiledock.platform.win32.MMSYSERR_NOERROR
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct JobObject {
+    pub handle: u64,
+}
+
+pub fn JobObject.create_kill_on_close() -> Option<JobObject>
+    needs { tiledock.platform.win32.Kernel32 }
+{
+    let job = tiledock.platform.win32.Kernel32.create_job_object_w(0u64, .None)
+    if job == 0u64 {
+        return .None
+    }
+    let info = tiledock.platform.win32.JobObjectExtendedLimitInformation {
+        basic_limit_information: tiledock.platform.win32.JobObjectBasicLimitInformation {
+            per_process_user_time_limit: 0,
+            per_job_user_time_limit: 0,
+            limit_flags: tiledock.platform.win32.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            minimum_working_set_size: 0u64,
+            maximum_working_set_size: 0u64,
+            active_process_limit: 0u32,
+            affinity: 0u64,
+            priority_class: 0u32,
+            scheduling_class: 0u32,
+        },
+        io_info: tiledock.platform.win32.IoCounters {
+            read_operation_count: 0u64,
+            write_operation_count: 0u64,
+            other_operation_count: 0u64,
+            read_transfer_count: 0u64,
+            write_transfer_count: 0u64,
+            other_transfer_count: 0u64,
+        },
+        process_memory_limit: 0u64,
+        job_memory_limit: 0u64,
+        peak_process_memory_used: 0u64,
+        peak_job_memory_used: 0u64,
+    }
+    let ok = tiledock.platform.win32.Kernel32.set_information_job_object(
+        job,
+        tiledock.platform.win32.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+        info,
+        std.mem.size_of<tiledock.platform.win32.JobObjectExtendedLimitInformation>().to_u32(),
+    )
+    if ok == 0 {
+        let _ = tiledock.platform.win32.Kernel32.close_handle(job)
+        return .None
+    }
+    .Some(JobObject { handle: job })
+}
+
+pub fn JobObject.assign_process(j: JobObject, proc_handle: u64)
+    needs { tiledock.platform.win32.Kernel32 }
+{
+    if j.handle != 0u64 && proc_handle != 0u64 {
+        let _ = tiledock.platform.win32.Kernel32.assign_process_to_job_object(j.handle, proc_handle)
+    }
+}
+
+pub fn JobObject.terminate_and_close(mut j: JobObject)
+    needs { tiledock.platform.win32.Kernel32 }
+{
+    if j.handle != 0u64 {
+        let _ = tiledock.platform.win32.Kernel32.terminate_job_object(j.handle, 1u32)
+        let _ = tiledock.platform.win32.Kernel32.close_handle(j.handle)
+        j.handle = 0u64
+    }
+}
+
+pub fn open_pcm_wave_out(event_handle: u64) -> Option<u64>
+    needs { tiledock.platform.win32.Winmm }
+{
+    let wfx = tiledock.platform.win32.make_pcm_wave_format(
+        AUDIO_SAMPLE_RATE,
+        AUDIO_CHANNELS,
+        AUDIO_BITS_PER_SAMPLE,
+    )
+    let hwo: u64 = 0u64
+    let rc = tiledock.platform.win32.Winmm.wave_out_open(
+        mut hwo,
+        tiledock.platform.win32.WAVE_MAPPER,
+        wfx,
+        event_handle,
+        0u64,
+        tiledock.platform.win32.CALLBACK_EVENT,
+    )
+    if rc == tiledock.platform.win32.MMSYSERR_NOERROR {
+        .Some(hwo)
+    } else {
+        .None
+    }
+}

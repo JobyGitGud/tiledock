@@ -1,0 +1,103 @@
+namespace tiledock.platform.launcher
+
+test "explorer select arg handles files folders trailing slash roots and invalid input" {
+    assert format_explorer_select_arg(r#"C:\Projects\README.md"#)
+        == .Some(r#"/select,"C:\Projects\README.md""#)
+    assert format_explorer_select_arg(r#"C:\Videos\Highlight.mp4"#)
+        == .Some(r#"/select,"C:\Videos\Highlight.mp4""#)
+    assert format_explorer_select_arg(r#"C:\Projects\Assets\"#)
+        == .Some(r#"/select,"C:\Projects\Assets""#)
+    assert format_explorer_select_arg(r#"C:\"#) == .None
+    assert format_explorer_select_arg("") == .None
+    assert format_explorer_select_arg("C:\\Bad\0Path\\file.txt") == .None
+    assert format_explorer_select_arg(r#"C:\Bad"Quote\file.txt"#) == .None
+}
+
+test "shell special detection script working dir and error descriptions" {
+    assert is_shell_special_path("shell:RecycleBinFolder")
+    assert is_shell_special_path("SHELL:Desktop")
+    assert is_shell_special_path("::{645FF040-5081-101B-9F08-00AA002F954E}")
+    assert !is_shell_special_path(r#"C:\Windows\notepad.exe"#)
+
+    let script = tiledock.core.TileItem {
+        id: "s1",
+        label: "Build",
+        path: r#"C:\Tools\build.ps1"#,
+        kind: .App,
+    }
+    assert resolve_launch_working_dir(script) == .Some(r#"C:\Tools"#)
+
+    let lnk = tiledock.core.TileItem {
+        id: "l1",
+        label: "App",
+        path: r#"C:\Desktop\App.lnk"#,
+        kind: .App,
+    }
+    assert resolve_launch_working_dir(lnk) == .None
+
+    assert describe_shell_execute_error(2u64) == "file not found"
+    assert describe_shell_execute_error(5u64) == "access denied"
+    assert describe_shell_execute_error(31u64) == "no application associated with file extension"
+}
+
+test "launch target validation and item exists with memfs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("sample.txt", std.bytes.of_str("demo"))?
+        let special = tiledock.core.TileItem {
+            id: "recycle",
+            label: "Recycle Bin",
+            path: "shell:RecycleBinFolder",
+            kind: .ShellSpecial,
+        }
+        let existing = tiledock.core.TileItem {
+            id: "f1",
+            label: "Sample",
+            path: "sample.txt",
+            kind: .File,
+        }
+        let missing = tiledock.core.TileItem {
+            id: "m1",
+            label: "Missing",
+            path: "missing.exe",
+            kind: .App,
+        }
+        assert item_exists(special)
+        assert item_exists(existing)
+        assert !item_exists(missing)
+    }
+
+    let ok_special = try {
+        validate_launch_target("shell:RecycleBinFolder", LaunchTargetCheck { is_special: true, exists_on_disk: false })?
+        true
+    } catch {
+        tiledock.platform.PlatformError { .. } => false
+    }
+    assert ok_special
+
+    let err_empty = try {
+        validate_launch_target("", LaunchTargetCheck { is_special: false, exists_on_disk: true })?
+        false
+    } catch {
+        tiledock.platform.PlatformError { kind: .Launch, .. } => true,
+        tiledock.platform.PlatformError { .. } => false,
+    }
+    assert err_empty
+
+    let err_nul = try {
+        validate_launch_target("shell:RecycleBinFolder\0extra", LaunchTargetCheck { is_special: true, exists_on_disk: true })?
+        false
+    } catch {
+        tiledock.platform.PlatformError { kind: .Launch, .. } => true,
+        tiledock.platform.PlatformError { .. } => false,
+    }
+    assert err_nul
+
+    let err_missing = try {
+        validate_launch_target(r#"C:\Missing\clip.mp4"#, LaunchTargetCheck { is_special: false, exists_on_disk: false })?
+        false
+    } catch {
+        tiledock.platform.PlatformError { kind: .Launch, .. } => true,
+        tiledock.platform.PlatformError { .. } => false,
+    }
+    assert err_missing
+}

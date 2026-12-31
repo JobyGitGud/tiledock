@@ -1,0 +1,333 @@
+namespace tiledock.core
+
+priv fn sample_catalog_config(root: str) -> AppConfig {
+    let games = Category {
+        id: "games",
+        name: "Games",
+        items: [
+            TileItem {
+                id: "games-alpha",
+                label: "Alpha Quest",
+                path: path_join(root, "Alpha Quest.lnk"),
+                kind: ItemKind.App,
+            },
+            TileItem {
+                id: "games-beta",
+                label: "Beta Racer",
+                path: path_join(root, "Beta Racer.url"),
+                kind: ItemKind.Url,
+            },
+            TileItem {
+                id: "games-gamma",
+                label: "Gamma Arena",
+                path: path_join(root, "Gamma Arena.lnk"),
+                kind: ItemKind.App,
+            },
+        ],
+    }
+    let work = Category {
+        id: "work",
+        name: "Work",
+        items: [
+            TileItem {
+                id: "work-editor",
+                label: "Code Editor",
+                path: path_join(root, "Code Editor.lnk"),
+                kind: ItemKind.App,
+            },
+            TileItem {
+                id: "work-vault",
+                label: "Password Vault",
+                path: path_join(root, "Password Vault.lnk"),
+                kind: ItemKind.App,
+            },
+        ],
+    }
+    let files = Category {
+        id: "files",
+        name: "Files",
+        items: [
+            TileItem {
+                id: "files-recycle-bin",
+                label: "Recycle Bin",
+                path: "shell:RecycleBinFolder",
+                kind: ItemKind.ShellSpecial,
+            },
+        ],
+    }
+    let cfg = AppConfig.default()
+    cfg.bars[0].categories = [games, work, files]
+    cfg
+}
+
+test "infer kind and label handles shortcuts scripts images videos and shell" {
+    provide { std.sys.MemFs } {
+        let tmp = "/tmp/catalog-infer"
+        let folder = path_join(tmp, "Project.Workspace")
+        std.sys.Fs.make_dir_all(folder)?
+
+        assert infer_item_kind(path_join(tmp, "Screen Recorder.lnk")) == ItemKind.App
+        assert infer_label(path_join(tmp, "Screen Recorder.lnk")) == "Screen Recorder"
+
+        assert infer_item_kind(path_join(tmp, "Space Sim.url")) == ItemKind.Url
+        assert infer_label(path_join(tmp, "Space Sim.url")) == "Space Sim"
+
+        assert infer_label(path_join(tmp, "Deploy.bat.lnk")) == "Deploy"
+        assert infer_label(path_join(tmp, "Refresh Build Cache.cmd")) == "Refresh Build Cache"
+
+        assert infer_item_kind(path_join(tmp, "Aurora.webp")) == ItemKind.Image
+        assert infer_item_kind(path_join(tmp, "Pulse.GIF")) == ItemKind.Image
+        assert infer_label(path_join(tmp, "Aurora.webp")) == "Aurora"
+
+        let video_exts = ["mp4", "WEBM", "mkv", "mov", "avi", "m4v", "wmv", "flv", "ogv"]
+        for ext in video_exts {
+            let p = path_join(tmp, "Highlight.$ext")
+            assert infer_item_kind(p) == ItemKind.Video
+            assert infer_label(p) == "Highlight"
+        }
+
+        assert infer_item_kind("shell:RecycleBinFolder") == ItemKind.ShellSpecial
+        assert infer_label("shell:RecycleBinFolder") == "Recycle Bin"
+
+        assert infer_item_kind(folder) == ItemKind.Folder
+        assert infer_label(folder) == "Project.Workspace"
+    }
+}
+
+test "multi bar add delete and guard" {
+    let cfg = sample_catalog_config("/tmp/bars")
+    assert cfg.bars.len() == 1u64
+
+    assert delete_bar(mut cfg, 0u64).is_none()
+    assert cfg.bars.len() == 1u64
+
+    let b2 = add_bar(mut cfg, "Side Bar", .Some("\\\\.\\DISPLAY2"), DockEdge.Right)
+    assert b2 == 1u64
+    assert cfg.bars[b2].id == "side-bar"
+    assert cfg.bars[b2].name == "Side Bar"
+    assert cfg.bars[b2].orientation == BarOrientation.Vertical
+    assert cfg.bars[b2].locked
+    assert !cfg.bars[b2].hide_monitor_icons
+
+    let b3 = add_bar(mut cfg, "Side Bar", .None, DockEdge.Bottom)
+    assert b3 == 2u64
+    assert cfg.bars[b3].id == "side-bar-2"
+    assert cfg.bars[b3].orientation == BarOrientation.Horizontal
+
+    assert delete_bar(mut cfg, 99u64).is_none()
+
+    let .Some(removed) = delete_bar(mut cfg, 1u64) else {
+        assert false
+        return
+    }
+    assert removed.id == "side-bar"
+    assert cfg.bars.len() == 2u64
+}
+
+test "add path in bar deduplicates case insensitively" {
+    provide { std.sys.MemFs } {
+        let tmp = "/tmp/dedup"
+        let cfg = sample_catalog_config(tmp)
+        let initial_len = cfg.bars[0].categories[0].items.len()
+
+        let dup_path = "\\TMP\\DEDUP\\ALPHA QUEST.LNK"
+        let dup_idx = add_path_in_bar(mut cfg, 0u64, 0u64, dup_path)
+        assert dup_idx == .Some(0u64)
+        assert cfg.bars[0].categories[0].items.len() == initial_len
+
+        let new_idx = add_path_in_bar(mut cfg, 0u64, 0u64, path_join(tmp, "Gameplay.mp4"))
+        assert new_idx == .Some(initial_len)
+        assert cfg.bars[0].categories[0].items[initial_len].label == "Gameplay"
+        assert cfg.bars[0].categories[0].items[initial_len].kind == ItemKind.Video
+
+        assert add_path_in_bar(mut cfg, 99u64, 0u64, path_join(tmp, "Extra.exe")) == .None
+        assert add_path_in_bar(mut cfg, 0u64, 99u64, path_join(tmp, "Extra.exe")) == .None
+    }
+}
+
+test "reorder and step items and categories in bar" {
+    let cfg = sample_catalog_config("/tmp/reorder")
+
+    assert reorder_item_in_bar(mut cfg, 0u64, 0u64, 2u64, 0u64)
+    assert cfg.bars[0].categories[0].items[0].label == "Gamma Arena"
+    assert cfg.bars[0].categories[0].items[1].label == "Alpha Quest"
+
+    assert move_item_step_in_bar(mut cfg, 0u64, 0u64, 0u64, -1i64) == .None
+    assert move_item_step_in_bar(mut cfg, 0u64, 0u64, 0u64, 1i64) == .Some(1u64)
+    assert cfg.bars[0].categories[0].items[1].label == "Gamma Arena"
+    assert cfg.bars[0].categories[0].items[0].label == "Alpha Quest"
+
+    assert reorder_category_in_bar(mut cfg, 0u64, 2u64, 0u64)
+    assert cfg.bars[0].categories[0].name == "Files"
+    assert move_category_step_in_bar(mut cfg, 0u64, 0u64, 1i64) == .Some(1u64)
+    assert cfg.bars[0].categories[1].name == "Files"
+    assert move_category_step_in_bar(mut cfg, 0u64, 0u64, -1i64) == .None
+}
+
+test "move across bars remove rename add and delete category" {
+    provide { std.sys.MemFs } {
+        let tmp = "/tmp/crud"
+        std.sys.Fs.make_dir_all(tmp)?
+        let real_file = path_join(tmp, "Password Vault.lnk")
+        std.sys.write_text(real_file, "shortcut placeholder")?
+
+        let cfg = sample_catalog_config(tmp)
+        let b2 = add_bar(mut cfg, "Monitor 2", .Some("\\\\.\\DISPLAY2"), DockEdge.Left)
+        let .Some(b2_cat) = add_category_in_bar(mut cfg, b2, "Quick Tools") else {
+            assert false
+            return
+        }
+        let vault_path = cfg.bars[0].categories[1].items[1].path.clone()
+
+        assert move_item_across_bars(mut cfg, 0u64, 1u64, 1u64, 0u64, 1u64) == .None
+
+        let moved_idx = move_item_across_bars(mut cfg, 0u64, 1u64, 1u64, b2, b2_cat)
+        assert moved_idx == .Some(0u64)
+        assert cfg.bars[0].categories[1].items.len() == 1u64
+        assert cfg.bars[b2].categories[b2_cat].items[0].path == vault_path
+
+        let .Some(removed) = remove_item_in_bar(mut cfg, b2, b2_cat, 0u64) else {
+            assert false
+            return
+        }
+        assert removed.path == vault_path
+        assert std.sys.Fs.exists(real_file)?
+
+        assert !rename_category_in_bar(mut cfg, 0u64, 0u64, "   ")
+        assert rename_category_in_bar(mut cfg, 0u64, 0u64, "  Favorites  ")
+        assert cfg.bars[0].categories[0].name == "Favorites"
+
+        let .Some(idx) = add_category_in_bar(mut cfg, 0u64, "Utilities") else {
+            assert false
+            return
+        }
+        assert idx == 3u64
+        assert cfg.bars[0].categories[idx].id == "utilities"
+        assert cfg.bars[0].categories[idx].name == "Utilities"
+
+        assert delete_category_in_bar(mut cfg, 0u64, 99u64).is_none()
+        let .Some(deleted) = delete_category_in_bar(mut cfg, 0u64, 1u64) else {
+            assert false
+            return
+        }
+        assert deleted.name == "Work"
+        assert cfg.bars[0].categories.len() == 3u64
+        assert std.sys.Fs.exists(real_file)?
+    }
+}
+
+test "categorized desktop names collects across all bars" {
+    provide { std.sys.MemFs } {
+        let tmp = "/tmp/catnames"
+        let project_dir = path_join(tmp, "Project.Workspace")
+        std.sys.Fs.make_dir_all(project_dir)?
+
+        let cfg = sample_catalog_config(tmp)
+        let b2 = add_bar(mut cfg, "Second", .None, DockEdge.Bottom)
+        let .Some(c2) = add_category_in_bar(mut cfg, b2, "Media") else {
+            assert false
+            return
+        }
+        let _ = add_path_in_bar(mut cfg, b2, c2, path_join(tmp, "DemoClip.mp4"))
+        let _ = add_path_in_bar(mut cfg, b2, c2, project_dir)
+
+        let names = categorized_desktop_names(cfg)
+        assert names.contains("alpha quest.lnk")
+        assert names.contains("alpha quest")
+        assert names.contains("beta racer.url")
+        assert names.contains("beta racer")
+        assert names.contains("recycle bin")
+        assert names.contains("democlip.mp4")
+        assert names.contains("democlip")
+        assert names.contains("project.workspace")
+        assert !names.contains("project")
+        assert !names.contains("powershell")
+    }
+}
+
+test "list directory entries sorts dirs first and classifies videos" {
+    provide { std.sys.MemFs } {
+        let tmp = "/tmp/listdir"
+        std.sys.Fs.make_dir_all(path_join(tmp, "zeta_folder"))?
+        std.sys.Fs.make_dir_all(path_join(tmp, "Alpha Folder"))?
+        std.sys.write_text(path_join(tmp, "desktop.ini"), "[.ShellClassInfo]")?
+        std.sys.write_text(path_join(tmp, "Thumbs.db"), "cache")?
+        std.sys.write_text(path_join(tmp, "notes.txt"), "hello world")?
+        std.sys.write_text(path_join(tmp, "Banner.png"), "pngbytes")?
+        std.sys.write_text(path_join(tmp, "Clip.webm"), "webmbytes")?
+        std.sys.write_text(path_join(tmp, "app.lnk"), "lnk")?
+
+        let entries = list_directory_entries(tmp)?
+        let names: Vec<str> = []
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        assert names == ["Alpha Folder", "zeta_folder", "app.lnk", "Banner.png", "Clip.webm", "notes.txt"]
+
+        assert entries[0].is_dir
+        assert entries[0].kind == ItemKind.Folder
+        assert entries[0].size_bytes == .None
+
+        assert entries[2].kind == ItemKind.App
+        assert entries[3].kind == ItemKind.Image
+        assert entries[4].kind == ItemKind.Video
+        assert entries[4].size_bytes == .Some(9u64)
+        assert entries[5].kind == ItemKind.File
+    }
+}
+
+test "find uncategorized deduplicates and excludes existing items across bars" {
+    provide { std.sys.MemFs } {
+        let tmp = "/tmp/uncat"
+        let user_desktop = path_join(tmp, "UserDesktop")
+        let pub_desktop = path_join(tmp, "PublicDesktop")
+        std.sys.Fs.make_dir_all(user_desktop)?
+        std.sys.Fs.make_dir_all(pub_desktop)?
+
+        std.sys.write_text(path_join(user_desktop, "desktop.ini"), "ignored")?
+        std.sys.write_text(path_join(user_desktop, "THUMBS.DB"), "ignored")?
+        std.sys.write_text(path_join(user_desktop, "Code Editor.lnk"), "user")?
+        std.sys.write_text(path_join(user_desktop, "Shared Tool.lnk"), "user")?
+        std.sys.Fs.make_dir_all(path_join(user_desktop, "Projects"))?
+
+        std.sys.write_text(path_join(pub_desktop, "shared tool.lnk"), "public")?
+        std.sys.write_text(path_join(pub_desktop, "Audio Studio.lnk"), "public")?
+
+        let cfg = AppConfig.default()
+        let .Some(cat0) = add_category_in_bar(mut cfg, 0u64, "Work") else {
+            assert false
+            return
+        }
+        let existing_variant = "\\TMP\\UNCAT\\USERDESKTOP\\CODE EDITOR.LNK"
+        let _ = add_path_in_bar(mut cfg, 0u64, cat0, existing_variant)
+
+        let b2 = add_bar(mut cfg, "Side", .None, DockEdge.Right)
+        let .Some(cat1) = add_category_in_bar(mut cfg, b2, "Folders") else {
+            assert false
+            return
+        }
+        let _ = add_path_in_bar(mut cfg, b2, cat1, path_join(user_desktop, "Projects"))
+
+        let found = find_uncategorized_in_dirs(cfg, [user_desktop.clone(), pub_desktop.clone()])
+        assert found == [
+            path_join(pub_desktop, "Audio Studio.lnk"),
+            path_join(user_desktop, "Shared Tool.lnk"),
+        ]
+    }
+}
+
+test "step moves and label inference handle extreme deltas and unicode safely" {
+    provide { std.sys.MemFs } {
+        let cfg = sample_catalog_config("/tmp/edge")
+
+        assert move_category_step_in_bar(mut cfg, 0u64, 1u64, std.i64.MAX) == .None
+        assert move_category_step_in_bar(mut cfg, 0u64, 1u64, std.i64.MIN) == .None
+        assert move_item_step_in_bar(mut cfg, 0u64, 0u64, 1u64, std.i64.MAX) == .None
+        assert move_item_step_in_bar(mut cfg, 0u64, 0u64, 1u64, std.i64.MIN) == .None
+
+        assert infer_label("Shell:AppsFolder") == "AppsFolder"
+        assert infer_label("\u{65e5}\u{672c}\u{8a9e}_\u{30c6}\u{30b9}\u{30c8}.lnk") == "\u{65e5}\u{672c}\u{8a9e}_\u{30c6}\u{30b9}\u{30c8}"
+        assert infer_label("Caf\u{00e9} \u{1f680}.bat.lnk") == "Caf\u{00e9} \u{1f680}"
+        assert infer_label(".lnk") == ".lnk"
+    }
+}

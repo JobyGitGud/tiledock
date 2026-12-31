@@ -1,0 +1,123 @@
+namespace tiledock.core
+
+test "legacy v1 config migrates into v3 bars" {
+    let json = r#"{
+        "version": 1,
+        "dock_edge": "left",
+        "hide_main_icons": false,
+        "categories": [
+            { "id": "games", "name": "Games", "items": [] }
+        ]
+    }"#
+    let cfg = decode_config_json_raw(json)?
+    cfg.normalize_bars()
+    assert cfg.version == 3u32
+    assert cfg.bars.len() == 1u64
+    assert cfg.bars[0].dock_edge == DockEdge.Left
+    assert cfg.bars[0].orientation == BarOrientation.Vertical
+    assert !cfg.bars[0].hide_monitor_icons
+    assert cfg.bars[0].locked
+    assert cfg.bars[0].categories.len() == 1u64
+    assert cfg.bars[0].categories[0].name == "Games"
+
+    let out = encode_config_json(cfg)
+    assert out.contains("\"bars\"")
+    assert !out.contains("\"hide_main_icons\"")
+}
+
+test "explorer browser back forward history and breadcrumbs work" {
+    let root = "C:\\Demo"
+    let sub_a = path_join(root, "SubA")
+    let sub_b = path_join(sub_a, "SubB")
+    let sub_c = path_join(root, "SubC")
+
+    let exp = ExplorerState.new(0u64, 1u64, root, [])
+    assert !exp.can_go_forward()
+    assert !exp.can_go_back_in_history()
+    assert exp.can_go_back()
+    assert exp.current_dir() == .Some(root.clone())
+    assert exp.title() == "Demo"
+    assert exp.depth() == 1u64
+
+    exp.navigate_to(sub_a)
+    exp.navigate_to(sub_b)
+    assert exp.stack == [root.clone(), sub_a.clone(), sub_b.clone()]
+    assert exp.breadcrumbs() == ["Demo", "SubA", "SubB"]
+    assert exp.depth() == 3u64
+    assert exp.can_go_back_in_history()
+    assert exp.go_back() == .Some(sub_a.clone())
+    assert exp.can_go_forward()
+    assert exp.stack == [root.clone(), sub_a.clone()]
+    assert exp.go_forward() == .Some(sub_b.clone())
+    assert !exp.can_go_forward()
+
+    assert exp.go_breadcrumb(1u64) == .Some(root.clone())
+    assert exp.current_dir() == .Some(root.clone())
+    assert exp.go_breadcrumb(0u64) == .None
+    assert exp.go_back() == .Some(sub_b.clone())
+
+    assert exp.go_back() == .Some(sub_a.clone())
+    exp.navigate_to(sub_c)
+    assert !exp.can_go_forward()
+    assert exp.stack == [root.clone(), sub_c.clone()]
+    assert exp.go_back() == .Some(sub_a.clone())
+    assert exp.go_back() == .Some(root.clone())
+    assert exp.go_back() == .None
+}
+
+test "media viewer playlist cycles cleanly" {
+    let mv = MediaViewerState {
+        origin: MediaViewerOrigin.Category { bar_idx: 0u64, category_idx: 2u64 },
+        playlist: [
+            MediaItemRef { label: "A", path: "a.png", kind: ItemKind.Image },
+            MediaItemRef { label: "B", path: "b.webm", kind: ItemKind.Video },
+        ],
+        current_idx: 0u64,
+        muted: false,
+        paused: false,
+    }
+    assert mv.can_prev()
+    assert mv.can_next()
+    assert mv.step_prev()
+    assert mv.current_idx == 1u64
+    assert mv.step_next()
+    assert mv.current_idx == 0u64
+}
+
+test "geometry helpers gif detection and bgra conversion" {
+    assert is_gif_path("C:\\Media\\Pulse.gif")
+    assert is_gif_path("C:\\Media\\Pulse.GIF")
+    assert !is_gif_path("C:\\Media\\Aurora.png")
+
+    let r1 = Rect.new(10.0f32, 20.0f32, 40.0f32, 60.0f32)
+    assert r1.right() == 50.0f32
+    assert r1.bottom() == 80.0f32
+    assert r1.center() == Point.new(30.0f32, 50.0f32)
+    assert r1.contains(Point.new(30.0f32, 50.0f32))
+    assert !r1.contains(Point.new(5.0f32, 50.0f32))
+
+    let sr = ScreenRect.new(10i32, 20i32, 110i32, 220i32)
+    assert sr.width() == 100i32
+    assert sr.height() == 200i32
+    assert sr.contains(10i32, 20i32)
+    assert !sr.contains(110i32, 220i32)
+
+    let mon = MonitorInfo.fallback_primary()
+    assert mon.short_name() == "DISPLAY1"
+    assert mon.dpi_scale() == 1.0f32
+
+    let surf = BgraSurface {
+        width: 2u32,
+        height: 1u32,
+        pixels: [10u8, 20u8, 30u8, 255u8, 0u8, 0u8, 0u8, 0u8],
+    }
+    let rgba = surf.to_straight_rgba()
+    assert rgba == [30u8, 20u8, 10u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+
+    let ui = UiState.default()
+    ui.set_bar_scroll_offset(2u64, 48.0f32)
+    assert ui.bar_scroll_offset(0u64) == 0.0f32
+    assert ui.bar_scroll_offset(2u64) == 48.0f32
+    ui.set_bar_scroll_offset(2u64, -10.0f32)
+    assert ui.bar_scroll_offset(2u64) == 0.0f32
+}

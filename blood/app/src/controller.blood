@@ -1,0 +1,932 @@
+namespace tiledock
+
+pub const HOVER_PREVIEW_MAX_PX: u32 = 380u32
+
+@derive(Eq, Show)
+pub enum HostCommand {
+    RepaintDock(u64),
+    RepaintAllDocks,
+    RepaintPanel,
+    ShowPanel,
+    HidePanel,
+    SyncHoverPreview,
+    StopHoverPreview,
+    LaunchItem(tiledock.core.TileItem),
+    RevealPath(str),
+    OpenPathExternal(str),
+    SyncDesktopIconMask,
+    RestoreDesktopIcons,
+    OpenConfigFile,
+    OpenConfigFolder,
+    ReloadConfig,
+    SaveConfig,
+    ToggleAutostart,
+    OpenPopupMenu(Vec<tiledock.core.MenuEntry>),
+    OpenInputDialog(str),
+    Quit,
+}
+
+pub struct TileDockApp {
+    pub config: tiledock.core.AppConfig,
+    pub monitors: Vec<tiledock.core.MonitorInfo>,
+    pub ui: tiledock.core.UiState,
+    pub theme: tiledock.core.Theme,
+    pub renderer: tiledock.render.Renderer,
+    pub icon_cache: tiledock.platform.icons.IconCache,
+    pub media: tiledock.platform.media.MediaEngine,
+    pub modal_guard: tiledock.render.ModalGuardState,
+    pub active_menu: Option<tiledock.render.PopupMenuSession>,
+    pub active_dialog: Option<tiledock.render.InputDialogSession>,
+    pub autostart: bool,
+    pub hide_categorized_icons: bool,
+}
+
+pub fn TileDockApp.new(
+    move config: tiledock.core.AppConfig,
+    move monitors: Vec<tiledock.core.MonitorInfo>,
+    notify_hwnd: u64,
+    ffmpeg_available: bool,
+) -> TileDockApp {
+    let normalized = move config
+    normalized.normalize_bars()
+    let mons: Vec<tiledock.core.MonitorInfo> = if monitors.is_empty() {
+        let fallback: Vec<tiledock.core.MonitorInfo> = []
+        fallback.push(tiledock.core.MonitorInfo.fallback_primary())
+        move fallback
+    } else {
+        move monitors
+    }
+    let hide_icons = if !normalized.bars.is_empty() {
+        normalized.bars[0u64].hide_monitor_icons
+    } else {
+        normalized.hide_main_icons
+    }
+    let theme = tiledock.core.Theme.default_dark()
+    TileDockApp {
+        config: move normalized,
+        monitors: move mons,
+        ui: tiledock.core.UiState.default(),
+        theme,
+        renderer: tiledock.render.Renderer.new(theme),
+        icon_cache: tiledock.platform.icons.IconCache.new(),
+        media: tiledock.platform.media.MediaEngine.new(notify_hwnd, ffmpeg_available),
+        modal_guard: tiledock.render.ModalGuardState.new(),
+        active_menu: .None,
+        active_dialog: .None,
+        autostart: false,
+        hide_categorized_icons: hide_icons,
+    }
+}
+
+pub fn TileDockApp.primary_monitor(app: TileDockApp) -> tiledock.core.MonitorInfo {
+    for i in 0u64..app.monitors.len() {
+        if app.monitors[i].is_primary {
+            return app.monitors[i].clone()
+        }
+    }
+    if !app.monitors.is_empty() {
+        app.monitors[0u64].clone()
+    } else {
+        tiledock.core.MonitorInfo.fallback_primary()
+    }
+}
+
+pub fn TileDockApp.monitor_for_bar(app: TileDockApp, bar_idx: u64) -> tiledock.core.MonitorInfo {
+    if bar_idx >= app.config.bars.len() {
+        return app.primary_monitor()
+    }
+    tiledock.platform.desktop_icons.resolve_monitor(
+        app.monitors.view_of(),
+        app.config.bars[bar_idx].monitor_name.clone(),
+    )
+}
+
+pub fn TileDockApp.dock_layout(app: TileDockApp, bar_idx: u64) -> Option<tiledock.core.DockLayout> {
+    if bar_idx >= app.config.bars.len() {
+        return .None
+    }
+    let mon = app.monitor_for_bar(bar_idx)
+    let scroll = app.ui.bar_scroll_offset(bar_idx)
+    let layout = match app.ui.dragging_bar {
+        .Some(drag) if drag.bar_idx == bar_idx => tiledock.core.compute_dock_layout(
+            app.config.bars[bar_idx],
+            mon,
+            scroll,
+            .Some(drag),
+        ),
+        _ => tiledock.core.compute_dock_layout(
+            app.config.bars[bar_idx],
+            mon,
+            scroll,
+            .None,
+        ),
+    }
+    .Some(layout)
+}
+
+pub fn TileDockApp.active_panel_layout(app: TileDockApp) -> Option<tiledock.core.PanelLayout> {
+    let .Some((bar_idx, cat_idx)) = app.ui.mode.active_target() else {
+        return .None
+    }
+    if bar_idx >= app.config.bars.len() || cat_idx >= app.config.bars[bar_idx].categories.len() {
+        return .None
+    }
+    let .Some(dock) = app.dock_layout(bar_idx) else {
+        return .None
+    }
+    let mon = app.monitor_for_bar(bar_idx)
+    let bar = app.config.bars[bar_idx]
+    let cat = bar.categories[cat_idx]
+    .Some(tiledock.core.compute_panel_layout_for_state(
+        cat,
+        dock,
+        cat_idx,
+        bar.dock_edge,
+        mon,
+        app.ui,
+    ))
+}
+
+pub fn TileDockApp.build_icon_store_for_bar(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    synthetic_fallback: bool,
+) -> tiledock.render.IconStore {
+    let store = if synthetic_fallback {
+        tiledock.render.IconStore.synthetic()
+    } else {
+        tiledock.render.IconStore.noop()
+    }
+    if bar_idx >= app.config.bars.len() {
+        return store
+    }
+    let scale = app.monitor_for_bar(bar_idx).dpi_scale()
+    let prev_px = tiledock.core.preview_icon_px(scale)
+    let item_px = tiledock.core.item_icon_px(scale)
+    let bar = app.config.bars[bar_idx].clone()
+    for ci in 0u64..bar.categories.len() {
+        let cat = bar.categories[ci]
+        for ii in 0u64..cat.items.len() {
+            let item = cat.items[ii]
+            if app.icon_cache.get(item.path, item.kind, item_px) is .Some(img) {
+                store.insert(item.path, item.kind, move img)
+            } else if app.icon_cache.get(item.path, item.kind, prev_px) is .Some(img) {
+                store.insert(item.path, item.kind, move img)
+            }
+        }
+    }
+    store
+}
+
+pub fn TileDockApp.render_dock_surface(
+    mut app: TileDockApp,
+    bar_idx: u64,
+) -> Option<tiledock.core.BgraSurface> {
+    let .Some(layout) = app.dock_layout(bar_idx) else {
+        return .None
+    }
+    let mon = app.monitor_for_bar(bar_idx)
+    let icons = app.build_icon_store_for_bar(bar_idx, true)
+    .Some(app.renderer.render_dock(
+        app.config.bars[bar_idx],
+        layout,
+        app.ui,
+        bar_idx,
+        icons,
+        mon.dpi_scale(),
+    ))
+}
+
+pub fn TileDockApp.render_panel_surface(mut app: TileDockApp) -> Option<tiledock.core.BgraSurface> {
+    let .Some((bar_idx, cat_idx)) = app.ui.mode.active_target() else {
+        return .None
+    }
+    let .Some(layout) = app.active_panel_layout() else {
+        return .None
+    }
+    let mon = app.monitor_for_bar(bar_idx)
+    let icons = app.build_icon_store_for_bar(bar_idx, true)
+    let frame = app.media.viewer.frame.clone()
+    .Some(app.renderer.render_panel(
+        app.config.bars[bar_idx].categories[cat_idx],
+        layout,
+        app.ui,
+        icons,
+        frame,
+        mon.dpi_scale(),
+    ))
+}
+
+pub fn TileDockApp.render_preview_surface(
+    app: TileDockApp,
+) -> Option<(tiledock.core.BgraSurface, tiledock.core.PreviewLayout)> {
+    let .Some(hp) = app.ui.hover_preview else {
+        return .None
+    }
+    let .Some(panel_layout) = app.active_panel_layout() else {
+        return .None
+    }
+    let bar_idx = app.ui.mode.active_bar() ?? 0u64
+    let mon = app.monitor_for_bar(bar_idx)
+    let frame = app.media.preview.frame.clone()
+    let dims = match frame {
+        .Some(f) if f.source_dims.0 > 0u32 && f.source_dims.1 > 0u32 => f.source_dims,
+        _ => (360u32, 240u32),
+    }
+    let layout = tiledock.core.compute_preview_layout(
+        hp.item_screen_rect,
+        panel_layout.screen_rect,
+        dims,
+        mon,
+    )
+    let surf = app.renderer.render_hover_preview(hp, frame, layout)
+    .Some((move surf, layout))
+}
+
+pub fn TileDockApp.categorized_desktop_names(app: TileDockApp) -> Set<str> {
+    tiledock.core.categorized_desktop_names(app.config)
+}
+
+pub fn TileDockApp.plan_primary_icon_mask(
+    app: TileDockApp,
+    icons: [tiledock.platform.desktop_icons.EnumeratedDesktopIcon],
+    lv_window_rect: tiledock.core.ScreenRect,
+) -> tiledock.platform.desktop_icons.IconMaskPlan {
+    let primary_only = [app.primary_monitor()]
+    let names = if app.hide_categorized_icons {
+        app.categorized_desktop_names()
+    } else {
+        Set.new<str>()
+    }
+    tiledock.platform.desktop_icons.plan_icon_mask_rects(
+        icons,
+        primary_only,
+        names,
+        lv_window_rect,
+    )
+}
+
+pub fn TileDockApp.on_dock_hover(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    logical_pt: tiledock.core.Point,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    let .Some(layout) = app.dock_layout(bar_idx) else {
+        return cmds
+    }
+    let hit = tiledock.core.hit_test_dock(layout, logical_pt)
+    app.ui.hovered_bar_idx = .Some(bar_idx)
+    app.ui.hovered_dock_hit = .Some(hit)
+    app.ui.hovered_add_category = hit is .AddCategory
+    match hit {
+        .Tile(cat_idx) => {
+            app.ui.hovered_tile = .Some(cat_idx)
+            if !app.ui.mode.is_locked() {
+                let changed = app.ui.mode != tiledock.core.PanelMode.HoverPeek {
+                    bar_idx,
+                    category_idx: cat_idx,
+                }
+                if changed {
+                    app.ui.mode = tiledock.core.PanelMode.HoverPeek {
+                        bar_idx,
+                        category_idx: cat_idx,
+                    }
+                    app.ui.scroll_offset = 0.0f32
+                    app.ui.explorer = .None
+                    app.ui.media_viewer = .None
+                    app.ui.hover_preview = .None
+                    app.media.stop_preview()
+                    cmds.push(HostCommand.ShowPanel)
+                }
+            }
+            cmds.push(HostCommand.RepaintDock(bar_idx))
+        }
+        _ => {
+            app.ui.hovered_tile = .None
+            cmds.push(HostCommand.RepaintDock(bar_idx))
+        }
+    }
+    cmds
+}
+
+pub fn TileDockApp.on_dock_click(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    logical_pt: tiledock.core.Point,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    let .Some(layout) = app.dock_layout(bar_idx) else {
+        return cmds
+    }
+    let hit = tiledock.core.hit_test_dock(layout, logical_pt)
+    match hit {
+        .Tile(cat_idx) => {
+            let already_locked_same = match app.ui.mode {
+                .Locked { bar_idx: b, category_idx: c, .. } => b == bar_idx && c == cat_idx,
+                _ => false,
+            }
+            if already_locked_same {
+                app.ui.mode = tiledock.core.PanelMode.Closed
+                app.ui.explorer = .None
+                app.ui.media_viewer = .None
+                app.ui.hover_preview = .None
+                app.media.stop_all()
+                cmds.push(HostCommand.StopHoverPreview)
+                cmds.push(HostCommand.HidePanel)
+            } else {
+                app.ui.mode = tiledock.core.PanelMode.Locked {
+                    bar_idx,
+                    category_idx: cat_idx,
+                    focus_idx: .Some(0u64),
+                }
+                app.ui.scroll_offset = 0.0f32
+                app.ui.explorer = .None
+                app.ui.media_viewer = .None
+                app.ui.hover_preview = .None
+                app.media.stop_all()
+                cmds.push(HostCommand.ShowPanel)
+            }
+            cmds.push(HostCommand.RepaintDock(bar_idx))
+        }
+        .LockToggle => {
+            if bar_idx < app.config.bars.len() {
+                app.config.bars[bar_idx].locked = true
+                app.ui.dragging_bar = .None
+                cmds.push(HostCommand.SaveConfig)
+                cmds.push(HostCommand.RepaintDock(bar_idx))
+            }
+        }
+        .DragHandle => {
+            if bar_idx < app.config.bars.len() && app.config.bars[bar_idx].locked {
+                let entries = tiledock.render.build_bar_context_menu(
+                    app.monitors.view_of(),
+                    tiledock.render.BarContextMenuOptions {
+                        locked: app.config.bars[bar_idx].locked,
+                        orientation: app.config.bars[bar_idx].orientation,
+                        hide_icons: app.hide_categorized_icons,
+                        edit_mode: app.ui.edit_mode,
+                        can_delete: app.config.bars.len() > 1u64,
+                    },
+                )
+                cmds.push(HostCommand.OpenPopupMenu(move entries))
+            }
+        }
+        .AddCategory => {
+            cmds.push(HostCommand.OpenInputDialog("New Category"))
+        }
+        .ScrollPrev => {
+            let cur = app.ui.bar_scroll_offset(bar_idx)
+            app.ui.set_bar_scroll_offset(bar_idx, std.f32.max(cur - 102.0f32, 0.0f32))
+            cmds.push(HostCommand.RepaintDock(bar_idx))
+        }
+        .ScrollNext => {
+            let cur = app.ui.bar_scroll_offset(bar_idx)
+            app.ui.set_bar_scroll_offset(bar_idx, std.f32.min(cur + 102.0f32, layout.max_tile_scroll))
+            cmds.push(HostCommand.RepaintDock(bar_idx))
+        }
+        _ => {}
+    }
+    cmds
+}
+
+pub fn TileDockApp.on_dock_right_click(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    logical_pt: tiledock.core.Point,
+    screen_pt: tiledock.core.Point,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    let .Some(layout) = app.dock_layout(bar_idx) else {
+        return cmds
+    }
+    let mon = app.monitor_for_bar(bar_idx)
+    let hit = tiledock.core.hit_test_dock(layout, logical_pt)
+    let entries = match hit {
+        .Tile(cat_idx) => tiledock.render.build_tile_context_menu(
+            cat_idx,
+            app.config.bars[bar_idx].categories.len(),
+            app.ui.edit_mode,
+        ),
+        _ => tiledock.render.build_bar_context_menu(
+            app.monitors.view_of(),
+            tiledock.render.BarContextMenuOptions {
+                locked: app.config.bars[bar_idx].locked,
+                orientation: app.config.bars[bar_idx].orientation,
+                hide_icons: app.hide_categorized_icons,
+                edit_mode: app.ui.edit_mode,
+                can_delete: app.config.bars.len() > 1u64,
+            },
+        ),
+    }
+    let sess = tiledock.render.PopupMenuSession.open_root(
+        app.theme,
+        mon,
+        tiledock.core.round_i32(screen_pt.x),
+        tiledock.core.round_i32(screen_pt.y),
+        entries.clone(),
+    )
+    app.active_menu = .Some(move sess)
+    cmds.push(HostCommand.OpenPopupMenu(move entries))
+    cmds
+}
+
+pub fn TileDockApp.on_bar_drag_move(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    desired_screen_xy: (i32, i32),
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    if bar_idx >= app.config.bars.len() || app.config.bars[bar_idx].locked {
+        return cmds
+    }
+    let .Some(layout) = app.dock_layout(bar_idx) else {
+        return cmds
+    }
+    let snapped = tiledock.core.snap_bar_position(
+        desired_screen_xy,
+        (layout.width, layout.height),
+        app.monitors.view_of(),
+    )
+    app.ui.dragging_bar = .Some(tiledock.core.BarDragState {
+        bar_idx,
+        grab_offset_px: tiledock.core.Point.new(12.0f32, 12.0f32),
+        target_monitor_name: snapped.monitor_name,
+        snapped_rel_pos: snapped.rel_pos,
+        inferred_edge: snapped.inferred_edge,
+        snapped_x: snapped.snapped_x,
+        snapped_y: snapped.snapped_y,
+        hint_label: snapped.hint_label,
+    })
+    cmds.push(HostCommand.RepaintDock(bar_idx))
+    cmds
+}
+
+pub fn TileDockApp.on_bar_drag_commit(mut app: TileDockApp, bar_idx: u64) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    let .Some(drag) = app.ui.dragging_bar else {
+        return cmds
+    }
+    if drag.bar_idx != bar_idx || bar_idx >= app.config.bars.len() {
+        return cmds
+    }
+    app.config.bars[bar_idx].monitor_name = .Some(drag.target_monitor_name.clone())
+    app.config.bars[bar_idx].position = .Some(drag.snapped_rel_pos)
+    app.config.bars[bar_idx].dock_edge = drag.inferred_edge
+    app.ui.dragging_bar = .None
+    cmds.push(HostCommand.SaveConfig)
+    cmds.push(HostCommand.RepaintDock(bar_idx))
+    cmds
+}
+
+pub fn TileDockApp.open_explorer_with_entries(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    cat_idx: u64,
+    root_dir: str,
+    move entries: Vec<tiledock.core.ExplorerEntry>,
+) -> Vec<HostCommand> {
+    let exp = tiledock.core.ExplorerState.new(bar_idx, cat_idx, root_dir, move entries)
+    app.ui.explorer = .Some(move exp)
+    app.ui.media_viewer = .None
+    app.ui.hover_preview = .None
+    app.ui.mode = tiledock.core.PanelMode.Locked {
+        bar_idx,
+        category_idx: cat_idx,
+        focus_idx: .Some(0u64),
+    }
+    app.media.stop_preview()
+    [HostCommand.StopHoverPreview, HostCommand.RepaintPanel]
+}
+
+pub fn TileDockApp.open_media_viewer_for_category(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    cat_idx: u64,
+    selected_path: str,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    if bar_idx >= app.config.bars.len() || cat_idx >= app.config.bars[bar_idx].categories.len() {
+        return cmds
+    }
+    let cat = app.config.bars[bar_idx].categories[cat_idx]
+    let playlist: Vec<tiledock.core.MediaItemRef> = []
+    let start_idx: u64 = 0u64
+    for i in 0u64..cat.items.len() {
+        let it = cat.items[i]
+        if it.kind.is_media() {
+            if it.path == selected_path {
+                start_idx = playlist.len()
+            }
+            playlist.push(tiledock.core.MediaItemRef {
+                label: it.label.clone(),
+                path: it.path.clone(),
+                kind: it.kind,
+            })
+        }
+    }
+    if playlist.is_empty() {
+        return cmds
+    }
+    let cur = playlist[start_idx].clone()
+    let _ = app.media.start_viewer(cur.path, cur.kind, 720u32, 540u32, false)
+    app.ui.media_viewer = .Some(tiledock.core.MediaViewerState {
+        origin: tiledock.core.MediaViewerOrigin.Category { bar_idx, category_idx: cat_idx },
+        playlist: move playlist,
+        current_idx: start_idx,
+        muted: false,
+        paused: false,
+    })
+    app.ui.hover_preview = .None
+    app.media.stop_preview()
+    cmds.push(HostCommand.StopHoverPreview)
+    cmds.push(HostCommand.RepaintPanel)
+    cmds
+}
+
+pub fn TileDockApp.on_panel_hover(
+    mut app: TileDockApp,
+    logical_pt: tiledock.core.Point,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    let .Some((bar_idx, cat_idx)) = app.ui.mode.active_target() else {
+        return cmds
+    }
+    let .Some(layout) = app.active_panel_layout() else {
+        return cmds
+    }
+    let hit = tiledock.core.hit_test_panel(layout, logical_pt)
+    app.ui.hovered_panel_hit = .Some(hit)
+    match hit {
+        .Item(idx) => {
+            app.ui.hovered_item = .Some(idx)
+            if idx < app.config.bars[bar_idx].categories[cat_idx].items.len() {
+                let item = app.config.bars[bar_idx].categories[cat_idx].items[idx].clone()
+                if item.kind.is_media() {
+                    let scale = app.monitor_for_bar(bar_idx).dpi_scale()
+                    let item_rect = layout.item_screen_rect(idx, scale)
+                        ?? layout.container_screen_rect(scale)
+                    app.ui.hover_preview = .Some(tiledock.core.HoverPreviewState {
+                        path: item.path.clone(),
+                        label: item.label.clone(),
+                        kind: item.kind,
+                        item_screen_rect: item_rect,
+                        muted: true,
+                    })
+                    let _ = app.media.start_preview(item.path, item.kind, HOVER_PREVIEW_MAX_PX, true)
+                    cmds.push(HostCommand.SyncHoverPreview)
+                } else if app.ui.hover_preview.is_some() {
+                    app.ui.hover_preview = .None
+                    app.media.stop_preview()
+                    cmds.push(HostCommand.StopHoverPreview)
+                }
+            }
+            cmds.push(HostCommand.RepaintPanel)
+        }
+        _ => {
+            app.ui.hovered_item = .None
+            if app.ui.hover_preview.is_some() {
+                app.ui.hover_preview = .None
+                app.media.stop_preview()
+                cmds.push(HostCommand.StopHoverPreview)
+            }
+            cmds.push(HostCommand.RepaintPanel)
+        }
+    }
+    cmds
+}
+
+pub fn TileDockApp.on_panel_click(
+    mut app: TileDockApp,
+    logical_pt: tiledock.core.Point,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    let .Some((bar_idx, cat_idx)) = app.ui.mode.active_target() else {
+        return cmds
+    }
+    let .Some(layout) = app.active_panel_layout() else {
+        return cmds
+    }
+    let hit = tiledock.core.hit_test_panel(layout, logical_pt)
+    match hit {
+        .EditToggle => {
+            app.ui.edit_mode = !app.ui.edit_mode
+            cmds.push(HostCommand.RepaintPanel)
+        }
+        .Item(idx) => {
+            if idx < app.config.bars[bar_idx].categories[cat_idx].items.len() {
+                let item = app.config.bars[bar_idx].categories[cat_idx].items[idx].clone()
+                if item.kind.is_media() {
+                    return app.open_media_viewer_for_category(bar_idx, cat_idx, item.path)
+                }
+                cmds.push(HostCommand.LaunchItem(move item))
+            }
+        }
+        .BackButton => {
+            return app.on_nav_action(tiledock.core.NavAction.Back)
+        }
+        .ForwardButton => {
+            return app.on_nav_action(tiledock.core.NavAction.Forward)
+        }
+        .Breadcrumb(seg_idx) => {
+            if seg_idx == 0u64 {
+                app.ui.explorer = .None
+                cmds.push(HostCommand.RepaintPanel)
+            } else if app.ui.explorer is .Some(existing) {
+                let exp = existing.clone()
+                if exp.go_breadcrumb(seg_idx).is_some() {
+                    app.ui.explorer = .Some(move exp)
+                    cmds.push(HostCommand.RepaintPanel)
+                }
+            }
+        }
+        .OpenInExplorerButton => {
+            if app.ui.explorer is .Some(exp) {
+                if exp.current_dir() is .Some(dir) {
+                    cmds.push(HostCommand.OpenPathExternal(dir))
+                }
+            }
+        }
+        .MediaBack => {
+            app.ui.media_viewer = .None
+            app.media.stop_viewer()
+            cmds.push(HostCommand.RepaintPanel)
+        }
+        .MediaPrev => {
+            return app.on_nav_action(tiledock.core.NavAction.Left)
+        }
+        .MediaNext => {
+            return app.on_nav_action(tiledock.core.NavAction.Right)
+        }
+        .MediaPlayPause => {
+            return app.on_nav_action(tiledock.core.NavAction.Space)
+        }
+        .MediaToggleMute => {
+            return app.on_nav_action(tiledock.core.NavAction.ToggleMute)
+        }
+        .MediaOpenExternal => {
+            if app.ui.media_viewer is .Some(mv) {
+                if mv.current() is .Some(cur) {
+                    cmds.push(HostCommand.OpenPathExternal(cur.path.clone()))
+                }
+            }
+        }
+        _ => {}
+    }
+    cmds
+}
+
+pub fn TileDockApp.on_nav_action(
+    mut app: TileDockApp,
+    action: tiledock.core.NavAction,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    if app.ui.media_viewer is .Some(existing_mv) {
+        let mv = existing_mv.clone()
+        match action {
+            .Escape | .Backspace | .Back => {
+                app.ui.media_viewer = .None
+                app.media.stop_viewer()
+                cmds.push(HostCommand.RepaintPanel)
+                return cmds
+            }
+            .Left => {
+                if mv.step_prev() {
+                    if mv.current() is .Some(cur) {
+                        let _ = app.media.start_viewer(cur.path.clone(), cur.kind, 720u32, 540u32, mv.muted)
+                    }
+                    cmds.push(HostCommand.RepaintPanel)
+                }
+                app.ui.media_viewer = .Some(move mv)
+                return cmds
+            }
+            .Right => {
+                if mv.step_next() {
+                    if mv.current() is .Some(cur) {
+                        let _ = app.media.start_viewer(cur.path.clone(), cur.kind, 720u32, 540u32, mv.muted)
+                    }
+                    cmds.push(HostCommand.RepaintPanel)
+                }
+                app.ui.media_viewer = .Some(move mv)
+                return cmds
+            }
+            .Space => {
+                mv.paused = !mv.paused
+                app.media.set_viewer_paused(mv.paused)
+                app.ui.media_viewer = .Some(move mv)
+                cmds.push(HostCommand.RepaintPanel)
+                return cmds
+            }
+            .ToggleMute => {
+                mv.muted = !mv.muted
+                app.media.set_viewer_muted(mv.muted)
+                app.ui.media_viewer = .Some(move mv)
+                cmds.push(HostCommand.RepaintPanel)
+                return cmds
+            }
+            _ => {
+                app.ui.media_viewer = .Some(move mv)
+                return cmds
+            }
+        }
+    }
+
+    if app.ui.explorer is .Some(existing_exp) {
+        let exp = existing_exp.clone()
+        match action {
+            .Back | .Backspace => {
+                if exp.go_back().is_some() {
+                    app.ui.explorer = .Some(move exp)
+                } else {
+                    app.ui.explorer = .None
+                }
+                cmds.push(HostCommand.RepaintPanel)
+                return cmds
+            }
+            .Forward => {
+                if exp.go_forward().is_some() {
+                    app.ui.explorer = .Some(move exp)
+                    cmds.push(HostCommand.RepaintPanel)
+                } else {
+                    app.ui.explorer = .Some(move exp)
+                }
+                return cmds
+            }
+            .Escape => {
+                app.ui.explorer = .None
+                app.ui.mode = tiledock.core.PanelMode.Closed
+                cmds.push(HostCommand.HidePanel)
+                return cmds
+            }
+            _ => {
+                app.ui.explorer = .Some(move exp)
+                return cmds
+            }
+        }
+    }
+
+    match action {
+        .Escape => {
+            if app.ui.mode.is_open() {
+                app.ui.mode = tiledock.core.PanelMode.Closed
+                app.ui.hover_preview = .None
+                app.media.stop_all()
+                cmds.push(HostCommand.StopHoverPreview)
+                cmds.push(HostCommand.HidePanel)
+            }
+        }
+        .Left | .Right | .Up | .Down | .Tab | .ShiftTab => {
+            if app.ui.mode is .Locked { bar_idx, category_idx, focus_idx } {
+                if bar_idx < app.config.bars.len() && category_idx < app.config.bars[bar_idx].categories.len() {
+                    let count = app.config.bars[bar_idx].categories[category_idx].items.len()
+                    let next_focus = match action {
+                        .Left => tiledock.core.navigate_grid(focus_idx, count, tiledock.core.PANEL_COLS, -1, 0),
+                        .Right => tiledock.core.navigate_grid(focus_idx, count, tiledock.core.PANEL_COLS, 1, 0),
+                        .Up => tiledock.core.navigate_grid(focus_idx, count, tiledock.core.PANEL_COLS, 0, -1),
+                        .Down => tiledock.core.navigate_grid(focus_idx, count, tiledock.core.PANEL_COLS, 0, 1),
+                        .Tab => tiledock.core.cycle_focus(focus_idx, count, true),
+                        .ShiftTab => tiledock.core.cycle_focus(focus_idx, count, false),
+                        _ => focus_idx,
+                    }
+                    app.ui.mode = tiledock.core.PanelMode.Locked {
+                        bar_idx,
+                        category_idx,
+                        focus_idx: next_focus,
+                    }
+                    if next_focus is .Some(fi) {
+                        if app.active_panel_layout() is .Some(pl) {
+                            app.ui.scroll_offset = tiledock.core.scroll_to_item(pl, fi, app.ui.scroll_offset)
+                        }
+                    }
+                    cmds.push(HostCommand.RepaintPanel)
+                }
+            }
+        }
+        .Enter => {
+            if app.ui.mode is .Locked { bar_idx, category_idx, focus_idx } {
+                if focus_idx is .Some(idx) {
+                    if bar_idx < app.config.bars.len()
+                        && category_idx < app.config.bars[bar_idx].categories.len()
+                        && idx < app.config.bars[bar_idx].categories[category_idx].items.len()
+                    {
+                        let item = app.config.bars[bar_idx].categories[category_idx].items[idx].clone()
+                        if item.kind.is_media() {
+                            return app.open_media_viewer_for_category(bar_idx, category_idx, item.path)
+                        }
+                        cmds.push(HostCommand.LaunchItem(move item))
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    cmds
+}
+
+pub fn TileDockApp.open_tray_menu(
+    mut app: TileDockApp,
+    anchor_px: tiledock.core.Point,
+) -> Vec<HostCommand> {
+    let entries = tiledock.render.build_tray_menu_entries(
+        app.monitors.view_of(),
+        tiledock.render.TrayMenuOptions {
+            hide_categorized_icons: app.hide_categorized_icons,
+            edit_mode: app.ui.edit_mode,
+            autostart: app.autostart,
+        },
+    )
+    let mon = app.primary_monitor()
+    let sess = tiledock.render.PopupMenuSession.open_root(
+        app.theme,
+        mon,
+        tiledock.core.round_i32(anchor_px.x),
+        tiledock.core.round_i32(anchor_px.y),
+        entries.clone(),
+    )
+    app.active_menu = .Some(move sess)
+    [HostCommand.OpenPopupMenu(move entries)]
+}
+
+pub fn TileDockApp.on_tray_command(
+    mut app: TileDockApp,
+    cmd: tiledock.core.TrayCommand,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    match cmd {
+        .AddBarOnMonitor(mon_name) => {
+            let new_idx = tiledock.core.add_bar(mut app.config, "", .Some(mon_name.clone()), tiledock.core.DockEdge.Top)
+            let _ = new_idx
+            cmds.push(HostCommand.SaveConfig)
+            cmds.push(HostCommand.RepaintAllDocks)
+        }
+        .NewCategory => {
+            cmds.push(HostCommand.OpenInputDialog("New Category"))
+        }
+        .ToggleHideCategorizedIcons => {
+            app.hide_categorized_icons = !app.hide_categorized_icons
+            if !app.config.bars.is_empty() {
+                app.config.bars[0u64].hide_monitor_icons = app.hide_categorized_icons
+            }
+            cmds.push(HostCommand.SaveConfig)
+            if app.hide_categorized_icons {
+                cmds.push(HostCommand.SyncDesktopIconMask)
+            } else {
+                cmds.push(HostCommand.RestoreDesktopIcons)
+            }
+        }
+        .ToggleEditMode => {
+            app.ui.edit_mode = !app.ui.edit_mode
+            cmds.push(HostCommand.RepaintAllDocks)
+            if app.ui.mode.is_open() {
+                cmds.push(HostCommand.RepaintPanel)
+            }
+        }
+        .ReloadConfig => {
+            cmds.push(HostCommand.ReloadConfig)
+        }
+        .OpenConfig => {
+            cmds.push(HostCommand.OpenConfigFile)
+        }
+        .OpenConfigFolder => {
+            cmds.push(HostCommand.OpenConfigFolder)
+        }
+        .ToggleAutostart => {
+            app.autostart = !app.autostart
+            cmds.push(HostCommand.ToggleAutostart)
+        }
+        .Exit => {
+            cmds.push(HostCommand.RestoreDesktopIcons)
+            cmds.push(HostCommand.Quit)
+        }
+    }
+    cmds
+}
+
+pub fn TileDockApp.on_external_drop(
+    mut app: TileDockApp,
+    bar_idx: u64,
+    payload: tiledock.platform.window.DropPayload,
+) -> Vec<HostCommand> {
+    let cmds: Vec<HostCommand> = []
+    let .Some(layout) = app.dock_layout(bar_idx) else {
+        return cmds
+    }
+    let pt = tiledock.core.Point.new(payload.drop_x.to_f32(), payload.drop_y.to_f32())
+    let target_cat = tiledock.core.dock_drop_tile_at_screen(layout, pt) ?? 0u64
+    let added = false
+    for i in 0u64..payload.paths.len() {
+        let p = payload.paths[i]
+        if tiledock.core.add_path_in_bar_with_meta(mut app.config, bar_idx, target_cat, p, false).is_some() {
+            added = true
+        }
+    }
+    if added {
+        cmds.push(HostCommand.SaveConfig)
+        cmds.push(HostCommand.SyncDesktopIconMask)
+        cmds.push(HostCommand.RepaintDock(bar_idx))
+        if app.ui.mode.is_open() {
+            cmds.push(HostCommand.RepaintPanel)
+        }
+    }
+    cmds
+}

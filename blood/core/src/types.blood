@@ -1,0 +1,1040 @@
+namespace tiledock.core
+
+@derive(Eq, Show)
+pub enum AppError {
+    Io { message: str },
+    Json { message: str },
+    Win32 { message: str },
+    Launch { message: str },
+    Config { message: str },
+    Media { message: str },
+}
+
+pub fn AppError.display(err: AppError) -> str {
+    match err {
+        .Io { message } => "I/O error: $message",
+        .Json { message } => "JSON serialization error: $message",
+        .Win32 { message } => "Win32 API error: $message",
+        .Launch { message } => "Launch error: $message",
+        .Config { message } => "Configuration error: $message",
+        .Media { message } => "Media error: $message",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum DockEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+pub fn DockEdge.default() -> DockEdge {
+    DockEdge.Top
+}
+
+pub fn DockEdge.is_horizontal(edge: DockEdge) -> bool {
+    edge is .Top | .Bottom
+}
+
+pub fn DockEdge.as_wire_str(edge: DockEdge) -> str {
+    match edge {
+        .Top => "top",
+        .Bottom => "bottom",
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum BarOrientation {
+    Horizontal,
+    Vertical,
+}
+
+pub fn BarOrientation.default() -> BarOrientation {
+    BarOrientation.Horizontal
+}
+
+pub fn BarOrientation.from_edge(edge: DockEdge) -> BarOrientation {
+    if edge.is_horizontal() {
+        BarOrientation.Horizontal
+    } else {
+        BarOrientation.Vertical
+    }
+}
+
+pub fn BarOrientation.is_horizontal(ori: BarOrientation) -> bool {
+    ori is .Horizontal
+}
+
+pub fn BarOrientation.as_wire_str(ori: BarOrientation) -> str {
+    match ori {
+        .Horizontal => "horizontal",
+        .Vertical => "vertical",
+    }
+}
+
+@derive(Copy, Eq, std.Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ItemKind {
+    App,
+    Folder,
+    Image,
+    Video,
+    Url,
+    File,
+    ShellSpecial,
+}
+
+pub fn ItemKind.default() -> ItemKind {
+    ItemKind.File
+}
+
+pub fn ItemKind.is_image(kind: ItemKind) -> bool {
+    kind is .Image
+}
+
+pub fn ItemKind.is_video(kind: ItemKind) -> bool {
+    kind is .Video
+}
+
+pub fn ItemKind.is_media(kind: ItemKind) -> bool {
+    kind is .Image | .Video
+}
+
+pub fn ItemKind.as_wire_str(kind: ItemKind) -> str {
+    match kind {
+        .App => "app",
+        .Folder => "folder",
+        .Image => "image",
+        .Video => "video",
+        .Url => "url",
+        .File => "file",
+        .ShellSpecial => "shell_special",
+    }
+}
+
+@derive(Eq, Show)
+pub struct TileItem {
+    pub id: str,
+    pub label: str,
+    pub path: str,
+    pub kind: ItemKind = ItemKind.File,
+    pub missing: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct Category {
+    pub id: str,
+    pub name: str,
+    pub items: Vec<TileItem> = [],
+}
+
+@derive(Eq, Show)
+pub struct DockBarConfig {
+    pub id: str,
+    pub name: str,
+    pub monitor_name: Option<str> = .None,
+    pub dock_edge: DockEdge = DockEdge.Top,
+    pub orientation: BarOrientation = BarOrientation.Horizontal,
+    pub position: Option<(i32, i32)> = .None,
+    pub locked: bool = true,
+    pub hide_monitor_icons: bool = false,
+    pub categories: Vec<Category> = [],
+}
+
+pub fn DockBarConfig.default() -> DockBarConfig {
+    DockBarConfig {
+        id: "main",
+        name: "Main Bar",
+        monitor_name: .None,
+        dock_edge: DockEdge.Top,
+        orientation: BarOrientation.Horizontal,
+        position: .None,
+        locked: true,
+        hide_monitor_icons: true,
+        categories: [],
+    }
+}
+
+@derive(Eq, Show)
+pub struct AppConfig {
+    pub version: u32 = 3u32,
+    pub bars: Vec<DockBarConfig> = [],
+    pub dock_edge: DockEdge = DockEdge.Top,
+    pub hide_main_icons: bool = true,
+    pub categories: Vec<Category> = [],
+}
+
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {
+        version: 3u32,
+        bars: [DockBarConfig.default()],
+        dock_edge: DockEdge.Top,
+        hide_main_icons: true,
+        categories: [],
+    }
+}
+
+pub fn AppConfig.normalize_bars(mut cfg: AppConfig) {
+    if cfg.bars.is_empty() {
+        let edge = cfg.dock_edge
+        let moved_cats = std.mem.take(mut cfg.categories)
+        let bar = DockBarConfig {
+            id: "main",
+            name: "Main Bar",
+            monitor_name: .None,
+            dock_edge: edge,
+            orientation: BarOrientation.from_edge(edge),
+            position: .None,
+            locked: true,
+            hide_monitor_icons: cfg.hide_main_icons,
+            categories: moved_cats,
+        }
+        cfg.bars.push(move bar)
+    } else if !cfg.categories.is_empty() {
+        if cfg.bars[0].categories.is_empty() {
+            let moved_cats = std.mem.take(mut cfg.categories)
+            cfg.bars[0].categories = moved_cats
+        } else {
+            cfg.categories.clear()
+        }
+    }
+    cfg.version = 3u32
+}
+
+pub fn AppConfig.bar_view(cfg: AppConfig, bar_idx: u64) -> Option<view DockBarConfig> {
+    cfg.bars.get_view(bar_idx)
+}
+
+pub fn AppConfig.primary_bar_view(cfg: AppConfig) -> Option<view DockBarConfig> {
+    cfg.bars.get_view(0)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+}
+
+pub fn Point.new(x: f32, y: f32) -> Point {
+    Point { x, y }
+}
+
+pub fn Point.default() -> Point {
+    Point { x: 0.0f32, y: 0.0f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0f32,
+    pub y: f32 = 0.0f32,
+    pub w: f32 = 0.0f32,
+    pub h: f32 = 0.0f32,
+}
+
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn Rect.default() -> Rect {
+    Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+}
+
+pub fn Rect.right(r: Rect) -> f32 {
+    r.x + r.w
+}
+
+pub fn Rect.bottom(r: Rect) -> f32 {
+    r.y + r.h
+}
+
+pub fn Rect.center(r: Rect) -> Point {
+    Point.new(r.x + r.w * 0.5f32, r.y + r.h * 0.5f32)
+}
+
+pub fn Rect.contains(r: Rect, pt: Point) -> bool {
+    pt.x >= r.x && pt.x <= r.right() && pt.y >= r.y && pt.y <= r.bottom()
+}
+
+pub fn Rect.inflate(r: Rect, pad: f32) -> Rect {
+    Rect.new(
+        r.x - pad,
+        r.y - pad,
+        std.f32.max(r.w + pad * 2.0f32, 0.0f32),
+        std.f32.max(r.h + pad * 2.0f32, 0.0f32),
+    )
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let left = std.f32.min(a.x, b.x)
+    let top = std.f32.min(a.y, b.y)
+    let right = std.f32.max(a.right(), b.right())
+    let bottom = std.f32.max(a.bottom(), b.bottom())
+    Rect.new(
+        left,
+        top,
+        std.f32.max(right - left, 0.0f32),
+        std.f32.max(bottom - top, 0.0f32),
+    )
+}
+
+pub fn Rect.is_finite(r: Rect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+}
+
+pub fn Rect.is_drawable(r: Rect) -> bool {
+    r.is_finite() && r.w > 0.0f32 && r.h > 0.0f32
+}
+
+pub fn scale_rect(r: Rect, scale: f32) -> Rect {
+    Rect.new(r.x * scale, r.y * scale, r.w * scale, r.h * scale)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenRect {
+    pub left: i32 = 0i32,
+    pub top: i32 = 0i32,
+    pub right: i32 = 0i32,
+    pub bottom: i32 = 0i32,
+}
+
+pub fn ScreenRect.new(left: i32, top: i32, right: i32, bottom: i32) -> ScreenRect {
+    ScreenRect { left, top, right, bottom }
+}
+
+pub fn ScreenRect.default() -> ScreenRect {
+    ScreenRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+pub fn ScreenRect.width(r: ScreenRect) -> i32 {
+    let d = std.i32.saturating_sub(r.right, r.left)
+    if d > 0i32 { d } else { 0i32 }
+}
+
+pub fn ScreenRect.height(r: ScreenRect) -> i32 {
+    let d = std.i32.saturating_sub(r.bottom, r.top)
+    if d > 0i32 { d } else { 0i32 }
+}
+
+pub fn ScreenRect.contains(r: ScreenRect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn ScreenRect.is_empty(r: ScreenRect) -> bool {
+    r.width() == 0i32 || r.height() == 0i32
+}
+
+pub fn ScreenRect.intersects(a: ScreenRect, b: ScreenRect) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+pub fn ScreenRect.clamp_to(r: ScreenRect, bounds: ScreenRect) -> ScreenRect {
+    let left = if r.left > bounds.left { r.left } else { bounds.left }
+    let top = if r.top > bounds.top { r.top } else { bounds.top }
+    let right = if r.right < bounds.right { r.right } else { bounds.right }
+    let bottom = if r.bottom < bounds.bottom { r.bottom } else { bounds.bottom }
+    if right <= left || bottom <= top {
+        ScreenRect.new(0i32, 0i32, 0i32, 0i32)
+    } else {
+        ScreenRect.new(left, top, right, bottom)
+    }
+}
+
+pub fn ScreenRect.to_rect(r: ScreenRect) -> Rect {
+    Rect.new(
+        r.left.to_f32(),
+        r.top.to_f32(),
+        r.width().to_f32(),
+        r.height().to_f32(),
+    )
+}
+
+@derive(Eq, Show)
+pub struct MonitorInfo {
+    pub name: str,
+    pub bounds: ScreenRect,
+    pub work_area: ScreenRect,
+    pub dpi: u32,
+    pub is_primary: bool,
+}
+
+pub fn MonitorInfo.dpi_scale(mon: MonitorInfo) -> f32 {
+    let eff = if mon.dpi > 96u32 { mon.dpi } else { 96u32 }
+    eff.to_f32() / 96.0f32
+}
+
+pub fn MonitorInfo.fallback_primary() -> MonitorInfo {
+    MonitorInfo {
+        name: "\\\\.\\DISPLAY1",
+        bounds: ScreenRect.new(0i32, 0i32, 1920i32, 1080i32),
+        work_area: ScreenRect.new(0i32, 0i32, 1920i32, 1032i32),
+        dpi: 96u32,
+        is_primary: true,
+    }
+}
+
+pub fn strip_device_prefix(name: str) -> str {
+    let prefix = "\\\\.\\"
+    if name.starts_with(prefix) {
+        name[prefix.len()..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+pub fn MonitorInfo.short_name(mon: MonitorInfo) -> str {
+    strip_device_prefix(mon.name)
+}
+
+@derive(Eq, Show)
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub fn RgbaImage.empty(width: u32, height: u32) -> RgbaImage {
+    let len = width.to_u64() * height.to_u64() * 4u64
+    RgbaImage {
+        width,
+        height,
+        pixels: Vec.filled<u8>(len, 0u8),
+    }
+}
+
+@derive(Eq, Show)
+pub struct BgraSurface {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub fn BgraSurface.empty(width: u32, height: u32) -> BgraSurface {
+    let len = width.to_u64() * height.to_u64() * 4u64
+    BgraSurface {
+        width,
+        height,
+        pixels: Vec.filled<u8>(len, 0u8),
+    }
+}
+
+pub fn BgraSurface.expected_bytes(s: BgraSurface) -> Option<u64> {
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    if w > 32768u64 || h > 32768u64 {
+        return .None
+    }
+    .Some(w * h * 4u64)
+}
+
+pub fn BgraSurface.to_straight_rgba(surface: BgraSurface) -> Vec<u8> {
+    let total = surface.pixels.len()
+    let out = Vec.filled<u8>(total, 0u8)
+    let count = total / 4u64
+    for i in 0..count {
+        let base = i * 4u64
+        let b = surface.pixels[base]
+        let g = surface.pixels[base + 1]
+        let r = surface.pixels[base + 2]
+        let a = surface.pixels[base + 3]
+        if a == 0u8 {
+            out[base] = 0u8
+            out[base + 1] = 0u8
+            out[base + 2] = 0u8
+            out[base + 3] = 0u8
+        } else if a == 255u8 {
+            out[base] = r
+            out[base + 1] = g
+            out[base + 2] = b
+            out[base + 3] = 255u8
+        } else {
+            let af = a.to_f32() / 255.0f32
+            let rf = std.f32.clamp(std.f32.round(r.to_f32() / af), 0.0f32, 255.0f32)
+            let gf = std.f32.clamp(std.f32.round(g.to_f32() / af), 0.0f32, 255.0f32)
+            let bf = std.f32.clamp(std.f32.round(b.to_f32() / af), 0.0f32, 255.0f32)
+            out[base] = rf.to_u8()
+            out[base + 1] = gf.to_u8()
+            out[base + 2] = bf.to_u8()
+            out[base + 3] = a
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum SnapGuide {
+    EdgeStart,
+    Center,
+    EdgeEnd,
+    Grid,
+}
+
+@derive(Eq, Show)
+pub struct BarDragState {
+    pub bar_idx: u64,
+    pub grab_offset_px: Point,
+    pub target_monitor_name: str,
+    pub snapped_rel_pos: (i32, i32),
+    pub inferred_edge: DockEdge,
+    pub snapped_x: Option<SnapGuide>,
+    pub snapped_y: Option<SnapGuide>,
+    pub hint_label: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelMode {
+    Closed,
+    HoverPeek {
+        bar_idx: u64,
+        category_idx: u64,
+    },
+    Locked {
+        bar_idx: u64,
+        category_idx: u64,
+        focus_idx: Option<u64>,
+    },
+}
+
+pub fn PanelMode.default() -> PanelMode {
+    PanelMode.Closed
+}
+
+pub fn PanelMode.active_bar(mode: PanelMode) -> Option<u64> {
+    match mode {
+        .Closed => .None,
+        .HoverPeek { bar_idx, .. } => .Some(bar_idx),
+        .Locked { bar_idx, .. } => .Some(bar_idx),
+    }
+}
+
+pub fn PanelMode.active_category(mode: PanelMode) -> Option<u64> {
+    match mode {
+        .Closed => .None,
+        .HoverPeek { category_idx, .. } => .Some(category_idx),
+        .Locked { category_idx, .. } => .Some(category_idx),
+    }
+}
+
+pub fn PanelMode.active_target(mode: PanelMode) -> Option<(u64, u64)> {
+    match mode {
+        .Closed => .None,
+        .HoverPeek { bar_idx, category_idx } => .Some((bar_idx, category_idx)),
+        .Locked { bar_idx, category_idx, .. } => .Some((bar_idx, category_idx)),
+    }
+}
+
+pub fn PanelMode.is_open(mode: PanelMode) -> bool {
+    !(mode is .Closed)
+}
+
+pub fn PanelMode.is_locked(mode: PanelMode) -> bool {
+    mode is .Locked { .. }
+}
+
+pub fn PanelMode.focus_idx(mode: PanelMode) -> Option<u64> {
+    match mode {
+        .Locked { focus_idx, .. } => focus_idx,
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DragItem {
+    pub from_bar: u64,
+    pub from_category: u64,
+    pub item_idx: u64,
+    pub pointer_screen: Point,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExplorerEntry {
+    pub name: str,
+    pub path: str,
+    pub kind: ItemKind,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+}
+
+@derive(Eq, Show)
+pub struct ExplorerState {
+    pub bar_idx: u64,
+    pub category_idx: u64,
+    pub root_dir: str,
+    pub stack: Vec<str>,
+    pub history: Vec<str>,
+    pub history_idx: u64,
+    pub entries: Vec<ExplorerEntry>,
+    pub scroll_offset: f32,
+    pub hovered_idx: Option<u64>,
+    pub focus_idx: Option<u64>,
+    pub error: Option<str>,
+}
+
+pub fn ExplorerState.new(
+    bar_idx: u64,
+    category_idx: u64,
+    root_dir: str,
+    move entries: Vec<ExplorerEntry>,
+) -> ExplorerState {
+    let focus_idx = if entries.is_empty() { Option.None<u64> } else { Option.Some(0u64) }
+    ExplorerState {
+        bar_idx,
+        category_idx,
+        root_dir: root_dir.clone(),
+        stack: [root_dir.clone()],
+        history: [root_dir.clone()],
+        history_idx: 0u64,
+        entries,
+        scroll_offset: 0.0f32,
+        hovered_idx: .None,
+        focus_idx,
+        error: .None,
+    }
+}
+
+pub fn ExplorerState.current_dir(exp: ExplorerState) -> Option<str> {
+    if exp.history_idx < exp.history.len() {
+        .Some(exp.history[exp.history_idx].clone())
+    } else if !exp.stack.is_empty() {
+        .Some(exp.stack[exp.stack.len() - 1].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn ExplorerState.title(exp: ExplorerState) -> str {
+    if exp.current_dir() is .Some(dir) {
+        path_display_name(dir)
+    } else {
+        "Explorer"
+    }
+}
+
+pub fn ExplorerState.breadcrumbs(exp: ExplorerState) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in exp.stack {
+        out.push(path_display_name(p))
+    }
+    out
+}
+
+pub fn ExplorerState.depth(exp: ExplorerState) -> u64 {
+    exp.stack.len()
+}
+
+pub fn ExplorerState.can_go_back_in_history(exp: ExplorerState) -> bool {
+    exp.history_idx > 0u64
+}
+
+pub fn ExplorerState.can_go_back(_exp: ExplorerState) -> bool {
+    true
+}
+
+pub fn ExplorerState.can_go_forward(exp: ExplorerState) -> bool {
+    exp.history_idx + 1u64 < exp.history.len()
+}
+
+priv fn rebuild_explorer_stack(mut exp: ExplorerState, target: str) {
+    let chain: Vec<str> = [exp.root_dir.clone()]
+    if path_strip_prefix_components(target, exp.root_dir) is .Some(rel_parts) {
+        let acc = exp.root_dir.clone()
+        for part in rel_parts {
+            acc = path_join(acc, part)
+            chain.push(acc.clone())
+        }
+    } else if target != exp.root_dir {
+        chain.push(target.clone())
+    }
+    exp.stack = chain
+}
+
+pub fn ExplorerState.navigate_to(mut exp: ExplorerState, dir: str) {
+    if exp.current_dir() is .Some(cur) {
+        if cur == dir {
+            return
+        }
+    }
+    exp.history.truncate(exp.history_idx + 1u64)
+    exp.history.push(dir.clone())
+    exp.history_idx = exp.history.len() - 1u64
+    rebuild_explorer_stack(mut exp, dir)
+}
+
+pub fn ExplorerState.go_back(mut exp: ExplorerState) -> Option<str> {
+    if exp.history_idx == 0u64 {
+        return .None
+    }
+    exp.history_idx = exp.history_idx - 1u64
+    let dir = exp.history[exp.history_idx].clone()
+    rebuild_explorer_stack(mut exp, dir)
+    .Some(dir)
+}
+
+pub fn ExplorerState.go_forward(mut exp: ExplorerState) -> Option<str> {
+    if exp.history_idx + 1u64 >= exp.history.len() {
+        return .None
+    }
+    exp.history_idx = exp.history_idx + 1u64
+    let dir = exp.history[exp.history_idx].clone()
+    rebuild_explorer_stack(mut exp, dir)
+    .Some(dir)
+}
+
+pub fn ExplorerState.go_breadcrumb(mut exp: ExplorerState, seg_idx: u64) -> Option<str> {
+    if seg_idx == 0u64 || seg_idx > exp.stack.len() {
+        return .None
+    }
+    let target = exp.stack[seg_idx - 1u64].clone()
+    if exp.current_dir() is .Some(cur) {
+        if cur == target {
+            return .None
+        }
+    }
+    exp.navigate_to(target)
+    .Some(target)
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaViewerOrigin {
+    Category { bar_idx: u64, category_idx: u64 },
+    Explorer { bar_idx: u64, category_idx: u64 },
+}
+
+@derive(Eq, Show)
+pub struct MediaItemRef {
+    pub label: str,
+    pub path: str,
+    pub kind: ItemKind,
+}
+
+@derive(Eq, Show)
+pub struct MediaViewerState {
+    pub origin: MediaViewerOrigin,
+    pub playlist: Vec<MediaItemRef>,
+    pub current_idx: u64,
+    pub muted: bool,
+    pub paused: bool,
+}
+
+pub fn MediaViewerState.current(mv: MediaViewerState) -> Option<view MediaItemRef> {
+    mv.playlist.get_view(mv.current_idx)
+}
+
+pub fn MediaViewerState.can_prev(mv: MediaViewerState) -> bool {
+    mv.playlist.len() > 1u64
+}
+
+pub fn MediaViewerState.can_next(mv: MediaViewerState) -> bool {
+    mv.playlist.len() > 1u64
+}
+
+pub fn MediaViewerState.step_prev(mut mv: MediaViewerState) -> bool {
+    if mv.playlist.len() <= 1u64 {
+        return false
+    }
+    mv.current_idx = if mv.current_idx == 0u64 {
+        mv.playlist.len() - 1u64
+    } else {
+        mv.current_idx - 1u64
+    }
+    true
+}
+
+pub fn MediaViewerState.step_next(mut mv: MediaViewerState) -> bool {
+    if mv.playlist.len() <= 1u64 {
+        return false
+    }
+    mv.current_idx = (mv.current_idx + 1u64) % mv.playlist.len()
+    true
+}
+
+@derive(Eq, Show)
+pub struct MediaFrame {
+    pub image: RgbaImage,
+    pub source_dims: (u32, u32),
+    pub is_video: bool,
+    pub is_animated: bool,
+    pub muted: bool,
+    pub paused: bool,
+    pub ffmpeg_available: bool,
+}
+
+pub fn MediaFrame.source_w(f: MediaFrame) -> u32 {
+    f.source_dims.0
+}
+
+pub fn MediaFrame.source_h(f: MediaFrame) -> u32 {
+    f.source_dims.1
+}
+
+@derive(Eq, Show)
+pub struct HoverPreviewState {
+    pub path: str,
+    pub label: str,
+    pub kind: ItemKind,
+    pub item_screen_rect: Rect,
+    pub muted: bool,
+}
+
+@derive(Eq, Show)
+pub enum MenuEntry {
+    Action {
+        id: u32,
+        label: str,
+        checked: bool,
+        enabled: bool,
+        danger: bool,
+        shortcut: Option<str>,
+    },
+    Submenu {
+        label: str,
+        enabled: bool,
+        items: Vec<MenuEntry>,
+    },
+    Separator,
+}
+
+pub fn MenuEntry.action(id: u32, label: str) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked: false,
+        enabled: true,
+        danger: false,
+        shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.action_shortcut(id: u32, label: str, shortcut: str) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked: false,
+        enabled: true,
+        danger: false,
+        shortcut: .Some(shortcut.clone()),
+    }
+}
+
+pub fn MenuEntry.action_enabled(id: u32, label: str, enabled: bool) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked: false,
+        enabled,
+        danger: false,
+        shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.checked(id: u32, label: str, checked: bool) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked,
+        enabled: true,
+        danger: false,
+        shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.danger(id: u32, label: str, enabled: bool) -> MenuEntry {
+    MenuEntry.Action {
+        id,
+        label: label.clone(),
+        checked: false,
+        enabled,
+        danger: true,
+        shortcut: .None,
+    }
+}
+
+pub fn MenuEntry.submenu(label: str, move items: Vec<MenuEntry>, enabled: bool) -> MenuEntry {
+    MenuEntry.Submenu {
+        label: label.clone(),
+        enabled,
+        items,
+    }
+}
+
+pub fn MenuEntry.separator() -> MenuEntry {
+    MenuEntry.Separator
+}
+
+@derive(Copy, Eq, Show)
+pub enum DockHit {
+    Tile(u64),
+    AddCategory,
+    ScrollPrev,
+    ScrollNext,
+    DragHandle,
+    LockToggle,
+    Background,
+    None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PanelHit {
+    Item(u64),
+    Header,
+    EditToggle,
+    AddItemsButton,
+    BackButton,
+    ForwardButton,
+    Breadcrumb(u64),
+    OpenInExplorerButton,
+    ExplorerEntry(u64),
+    MediaBack,
+    MediaPrev,
+    MediaNext,
+    MediaPlayPause,
+    MediaToggleMute,
+    MediaOpenExternal,
+    MediaStage,
+    ScrollTrack,
+    Background,
+    None,
+}
+
+@derive(Eq, Show)
+pub struct UiState {
+    pub mode: PanelMode = PanelMode.Closed,
+    pub hovered_bar_idx: Option<u64> = .None,
+    pub hovered_dock_hit: Option<DockHit> = .None,
+    pub hovered_tile: Option<u64> = .None,
+    pub hovered_add_category: bool = false,
+    pub hovered_item: Option<u64> = .None,
+    pub hovered_panel_hit: Option<PanelHit> = .None,
+    pub drop_target_tile: Option<(u64, u64)> = .None,
+    pub drop_target_panel: bool = false,
+    pub edit_mode: bool = false,
+    pub scroll_offset: f32 = 0.0f32,
+    pub bar_scroll_offsets: Vec<f32> = [],
+    pub dragging_item: Option<DragItem> = .None,
+    pub dragging_tile: Option<(u64, u64)> = .None,
+    pub dragging_bar: Option<BarDragState> = .None,
+    pub status_banner: Option<str> = .None,
+    pub explorer: Option<ExplorerState> = .None,
+    pub media_viewer: Option<MediaViewerState> = .None,
+    pub hover_preview: Option<HoverPreviewState> = .None,
+}
+
+pub fn UiState.default() -> UiState {
+    UiState {
+        mode: PanelMode.Closed,
+        hovered_bar_idx: .None,
+        hovered_dock_hit: .None,
+        hovered_tile: .None,
+        hovered_add_category: false,
+        hovered_item: .None,
+        hovered_panel_hit: .None,
+        drop_target_tile: .None,
+        drop_target_panel: false,
+        edit_mode: false,
+        scroll_offset: 0.0f32,
+        bar_scroll_offsets: [],
+        dragging_item: .None,
+        dragging_tile: .None,
+        dragging_bar: .None,
+        status_banner: .None,
+        explorer: .None,
+        media_viewer: .None,
+        hover_preview: .None,
+    }
+}
+
+pub fn UiState.is_explorer_open(ui: UiState) -> bool {
+    ui.explorer.is_some()
+}
+
+pub fn UiState.is_media_viewer_open(ui: UiState) -> bool {
+    ui.media_viewer.is_some()
+}
+
+pub fn UiState.bar_scroll_offset(ui: UiState, bar_idx: u64) -> f32 {
+    if bar_idx < ui.bar_scroll_offsets.len() {
+        ui.bar_scroll_offsets[bar_idx]
+    } else {
+        0.0f32
+    }
+}
+
+pub fn UiState.set_bar_scroll_offset(mut ui: UiState, bar_idx: u64, offset: f32) {
+    loop () {
+        if ui.bar_scroll_offsets.len() > bar_idx {
+            break
+        }
+        ui.bar_scroll_offsets.push(0.0f32)
+        continue()
+    }
+    ui.bar_scroll_offsets[bar_idx] = std.f32.max(offset, 0.0f32)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DesktopIconPos {
+    pub name: str,
+    pub lv_x: i32,
+    pub lv_y: i32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DesktopIconBackup {
+    pub virtual_origin_x: i32,
+    pub virtual_origin_y: i32,
+    pub main_monitor: ScreenRect,
+    pub stashed: bool,
+    pub had_snap_to_grid: bool = false,
+    pub icons: Vec<DesktopIconPos>,
+}
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Run,
+    RunWorker,
+    RunDirect,
+    Snapshot { out_dir: str },
+    SnapshotDemo { out_dir: str },
+    RestoreIcons,
+    Version,
+    Help,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavAction {
+    Back,
+    Forward,
+    Left,
+    Right,
+    Up,
+    Down,
+    Tab,
+    ShiftTab,
+    Enter,
+    Space,
+    Backspace,
+    Escape,
+    ToggleMute,
+}
+
+@derive(Eq, Show)
+pub enum TrayCommand {
+    AddBarOnMonitor(str),
+    NewCategory,
+    ToggleHideCategorizedIcons,
+    ToggleEditMode,
+    ReloadConfig,
+    OpenConfig,
+    OpenConfigFolder,
+    ToggleAutostart,
+    Exit,
+}

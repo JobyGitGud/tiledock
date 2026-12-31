@@ -1,0 +1,95 @@
+namespace tiledock.platform.window
+
+test "unpack lparam xy preserves signed negative coordinates" {
+    let pos_lp = (240u64 << 16u64) | 120u64
+    assert unpack_lparam_xy(pos_lp.to_i64()) == (120, 240)
+
+    let neg_x: u64 = (-1920i16).to_u16().to_u64()
+    let neg_y: u64 = (-48i16).to_u16().to_u64()
+    let neg_lp = (neg_y << 16u64) | neg_x
+    assert unpack_lparam_xy(neg_lp.to_i64()) == (-1920, -48)
+}
+
+test "unpack wheel delta and xbutton navigation hooks" {
+    let up_wp = (120i16.to_u16().to_u64()) << 16u64
+    let down_wp = ((-120i16).to_u16().to_u64()) << 16u64
+    assert unpack_wheel_delta(up_wp) == 120i16
+    assert unpack_wheel_delta(down_wp) == -120i16
+
+    let xb1 = (tiledock.platform.win32.XBUTTON1_ID.to_u64()) << 16u64
+    let xb2 = (tiledock.platform.win32.XBUTTON2_ID.to_u64()) << 16u64
+    assert unpack_xbutton(xb1) == 1u16
+    assert unpack_xbutton(xb2) == 2u16
+    assert decode_xbutton_nav(xb1) == .Some(.Back)
+    assert decode_xbutton_nav(xb2) == .Some(.Forward)
+    assert decode_xbutton_nav(0u64) == .None
+}
+
+test "decode keyboard nav covers alt left alt right and controls" {
+    let none = KeyModifiers { alt: false, shift: false }
+    let alt = KeyModifiers { alt: true, shift: false }
+    let shift = KeyModifiers { alt: false, shift: true }
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_LEFT, alt) == .Some(.Back)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_RIGHT, alt) == .Some(.Forward)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_LEFT, none) == .Some(.Left)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_RIGHT, none) == .Some(.Right)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_UP, none) == .Some(.Up)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_DOWN, none) == .Some(.Down)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_TAB, none) == .Some(.Tab)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_TAB, shift) == .Some(.ShiftTab)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_RETURN, none) == .Some(.Enter)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_SPACE, none) == .Some(.Space)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_BACK, none) == .Some(.Backspace)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_ESCAPE, none) == .Some(.Escape)
+    assert decode_keyboard_nav(tiledock.platform.win32.VK_M, none) == .Some(.ToggleMute)
+    assert decode_keyboard_nav(0x41u16, none) == .None
+}
+
+test "dock zorder message classification and dib cache lifecycle" {
+    assert classify_dock_zorder_message(tiledock.platform.win32.WM_MOUSEACTIVATE)
+        == .NoActivate(tiledock.platform.win32.MA_NOACTIVATE)
+    assert classify_dock_zorder_message(tiledock.platform.win32.WM_WINDOWPOSCHANGING) == .ForceBottom
+    assert classify_dock_zorder_message(tiledock.platform.win32.WM_MOUSEMOVE) == .PassThrough
+
+    assert needs_dib_reallocation(.None, 64u32, 32u32)
+    let cached = CachedDib {
+        mem_dc: 100u64,
+        dib_bmp: 200u64,
+        old_obj: 300u64,
+        dib_bits: 400u64,
+        width: 64u32,
+        height: 32u32,
+    }
+    assert !needs_dib_reallocation(.Some(cached), 64u32, 32u32)
+    assert needs_dib_reallocation(.Some(cached), 128u32, 48u32)
+}
+
+test "bgra surface validation and premultiplied conversion" {
+    let s = tiledock.core.BgraSurface {
+        width: 2u32,
+        height: 1u32,
+        pixels: [128u8, 64u8, 32u8, 128u8, 10u8, 20u8, 30u8, 255u8],
+    }
+    assert validate_surface_for_present(s)? == 8u64
+    let rgba = s.to_straight_rgba()
+    assert rgba.len() == 8u64
+    assert rgba[3u64] == 128u8
+    assert rgba[4u64] == 30u8
+    assert rgba[5u64] == 20u8
+    assert rgba[6u64] == 10u8
+    assert rgba[7u64] == 255u8
+
+    let too_small = tiledock.core.BgraSurface {
+        width: 4u32,
+        height: 4u32,
+        pixels: [0u8, 0u8, 0u8, 0u8],
+    }
+    let rejected = try {
+        let _ = validate_surface_for_present(too_small)?
+        false
+    } catch {
+        tiledock.platform.PlatformError { kind: .Win32, .. } => true,
+        tiledock.platform.PlatformError { .. } => false,
+    }
+    assert rejected
+}

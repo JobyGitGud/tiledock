@@ -1,0 +1,244 @@
+namespace tiledock.platform.launcher
+
+pub fn is_shell_special_path(path: str) -> bool {
+    let lower = tiledock.core.to_ascii_lower(path)
+    lower.starts_with("shell:") || lower.starts_with("::{")
+}
+
+pub fn describe_shell_execute_error(code: u64) -> str {
+    if code == 0u64 {
+        "out of memory or resources"
+    } else if code == 2u64 {
+        "file not found"
+    } else if code == 3u64 {
+        "path not found"
+    } else if code == 5u64 {
+        "access denied"
+    } else if code == 8u64 {
+        "out of memory"
+    } else if code == 11u64 {
+        "invalid executable format"
+    } else if code == 26u64 {
+        "sharing violation"
+    } else if code == 27u64 {
+        "incomplete or invalid file association"
+    } else if code == 28u64 {
+        "DDE request timed out"
+    } else if code == 29u64 {
+        "DDE transaction failed"
+    } else if code == 30u64 {
+        "DDE busy"
+    } else if code == 31u64 {
+        "no application associated with file extension"
+    } else if code == 32u64 {
+        "DLL not found"
+    } else {
+        "unknown ShellExecuteW error"
+    }
+}
+
+pub fn is_script_path(path: str) -> bool {
+    match tiledock.platform.path_extension_lower(path) {
+        .Some(ext) => ext == "cmd" || ext == "bat" || ext == "ps1",
+        .None => false,
+    }
+}
+
+pub fn path_parent_win32(path: str) -> Option<str> {
+    let trimmed = trim_trailing_slashes(path)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.len() == 2u64 && trimmed.byte(1u64) == 58u8 {
+        return .None
+    }
+    let i = trimmed.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let b = trimmed.byte(i)
+        if b == 92u8 || b == 47u8 {
+            if i == 0u64 {
+                return .None
+            }
+            if i == 2u64 && trimmed.byte(1u64) == 58u8 {
+                return .Some(trimmed[0u64..3u64].clone())
+            }
+            return .Some(trimmed[0u64..i].clone())
+        }
+    }
+    .None
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0u64 {
+        let b = path.byte(end - 1u64)
+        if b == 92u8 || b == 47u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    path[0u64..end].clone()
+}
+
+pub fn format_explorer_select_arg(path: str) -> Option<str> {
+    if path.is_empty() || tiledock.platform.contains_nul(path) || path.contains("\"") {
+        return .None
+    }
+    let .Some(_) = path_parent_win32(path) else {
+        return .None
+    }
+    let trimmed = trim_trailing_slashes(path)
+    if trimmed.is_empty() {
+        return .None
+    }
+    .Some("/select,\"${trimmed}\"")
+}
+
+pub fn item_exists(item: tiledock.core.TileItem) -> bool needs { std.sys.Fs } {
+    if item.kind is .ShellSpecial || is_shell_special_path(item.path) {
+        return true
+    }
+    if item.path.is_empty() || tiledock.platform.contains_nul(item.path) {
+        return false
+    }
+    std.sys.Fs.exists(item.path) ?? false
+}
+
+pub fn resolve_launch_working_dir(item: tiledock.core.TileItem) -> Option<str> {
+    if item.kind is .ShellSpecial || is_shell_special_path(item.path) {
+        return .None
+    }
+    if !is_script_path(item.path) {
+        return .None
+    }
+    path_parent_win32(item.path)
+}
+
+@derive(Copy, Eq, Show)
+pub struct LaunchTargetCheck {
+    pub is_special: bool = false,
+    pub exists_on_disk: bool = false,
+}
+
+pub fn validate_launch_target(path: str, check: LaunchTargetCheck)
+    fails { tiledock.platform.PlatformError }
+{
+    if path.trim().is_empty() {
+        fail tiledock.platform.PlatformError.launch("Cannot launch an empty path")
+    }
+    if tiledock.platform.contains_nul(path) {
+        fail tiledock.platform.PlatformError.launch("Invalid NUL byte in launch path")
+    }
+    if !check.is_special && !check.exists_on_disk {
+        fail tiledock.platform.PlatformError.launch("Target does not exist: ${path}")
+    }
+}
+
+pub fn shell_execute_wide(
+    verb: str,
+    file_display: str,
+    wide_file: [u16],
+    wide_params: Option<[u16]>,
+    wide_dir: Option<[u16]>,
+)
+    needs { tiledock.platform.win32.Shell32 }
+    fails { tiledock.platform.PlatformError }
+{
+    if wide_file.len() <= 1u64 {
+        fail tiledock.platform.PlatformError.launch("Cannot launch an empty path")
+    }
+    let wide_verb = tiledock.platform.utf8_to_utf16_nul(verb)
+    let code = tiledock.platform.win32.Shell32.shell_execute_w(
+        0u64,
+        .Some(wide_verb),
+        wide_file,
+        wide_params,
+        wide_dir,
+        tiledock.platform.win32.SW_SHOWNORMAL,
+    )
+    if code <= 32u64 {
+        let desc = describe_shell_execute_error(code)
+        fail tiledock.platform.PlatformError.launch(
+            "ShellExecuteW failed for '${file_display}' (code ${code}: ${desc})",
+        )
+    }
+}
+
+pub fn shell_open_path(path: str)
+    needs { tiledock.platform.win32.Shell32 }
+    fails { tiledock.platform.PlatformError }
+{
+    if path.is_empty() {
+        fail tiledock.platform.PlatformError.launch("Cannot open an empty path")
+    }
+    let wide_file = tiledock.platform.utf8_to_utf16_nul_checked(path, "path")?
+    shell_execute_wide("open", path, wide_file, .None, .None)?
+}
+
+pub fn open_path_external(path: str)
+    needs { tiledock.platform.win32.Shell32, std.sys.Fs }
+    fails { tiledock.platform.PlatformError }
+{
+    let is_special = is_shell_special_path(path)
+    let exists = if is_special || path.is_empty() || tiledock.platform.contains_nul(path) {
+        false
+    } else {
+        std.sys.Fs.exists(path) ?? false
+    }
+    validate_launch_target(path, LaunchTargetCheck { is_special, exists_on_disk: exists })?
+    shell_open_path(path)?
+}
+
+pub fn launch_item(item: tiledock.core.TileItem)
+    needs { tiledock.platform.win32.Shell32, std.sys.Fs }
+    fails { tiledock.platform.PlatformError }
+{
+    let is_special = item.kind is .ShellSpecial || is_shell_special_path(item.path)
+    let exists = if is_special || item.path.is_empty() || tiledock.platform.contains_nul(item.path) {
+        false
+    } else {
+        std.sys.Fs.exists(item.path) ?? false
+    }
+    validate_launch_target(item.path, LaunchTargetCheck { is_special, exists_on_disk: exists })?
+    let wide_file = tiledock.platform.utf8_to_utf16_nul_checked(item.path, "path")?
+    match resolve_launch_working_dir(item) {
+        .Some(dir) => {
+            let wide_dir = tiledock.platform.utf8_to_utf16_nul_checked(dir, "working directory")?
+            shell_execute_wide("open", item.path, wide_file, .None, .Some(wide_dir))?
+        }
+        .None => {
+            shell_execute_wide("open", item.path, wide_file, .None, .None)?
+        }
+    }
+}
+
+pub fn open_file_location(path: str)
+    needs { tiledock.platform.win32.Shell32, std.sys.Fs }
+    fails { tiledock.platform.PlatformError }
+{
+    if path.is_empty() {
+        fail tiledock.platform.PlatformError.launch("Cannot reveal an empty path")
+    }
+    if tiledock.platform.contains_nul(path) {
+        fail tiledock.platform.PlatformError.launch("Invalid NUL byte in launch path")
+    }
+    if is_shell_special_path(path) {
+        shell_open_path(path)?
+        return
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail tiledock.platform.PlatformError.launch("Cannot reveal missing path: ${path}")
+    }
+    match format_explorer_select_arg(path) {
+        .Some(params) => {
+            let wide_explorer = tiledock.platform.utf8_to_utf16_nul("explorer.exe")
+            let wide_params = tiledock.platform.utf8_to_utf16_nul_checked(params, "parameters")?
+            shell_execute_wide("open", "explorer.exe", wide_explorer, .Some(wide_params), .None)?
+        }
+        .None => {
+            shell_open_path(path)?
+        }
+    }
+}
